@@ -4745,7 +4745,9 @@ impl JetDiffApp {
                     ),
             );
         }
-        right = right.child(theme_btn);
+        right = right
+            .child(theme_btn)
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border));
 
         match &self.update_state {
             UpdateState::Idle => {
@@ -6648,41 +6650,43 @@ impl JetDiffApp {
         };
 
         let commit_focused = self.commit_input.focus_handle(cx).is_focused(window);
-        let composer_card = div()
+        let commit_box = div()
             .w_full()
-            .rounded(px(10.0))
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(if commit_focused {
-                theme.border_focus
-            } else {
-                theme.border_strong
-            })
-            .when(!theme.is_dark, |el| el.shadow_sm())
-            .overflow_hidden()
+            .flex_shrink_0()
+            .bg(theme.panel_bg)
+            .border_t_1()
+            .border_color(theme.border)
+            .px(px(10.0))
+            .py(px(10.0))
             .flex()
             .flex_col()
-            .child(self.commit_input.clone())
+            .gap(px(8.0))
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(if theme.is_dark {
-                        gpui::rgb(0x14171e).into()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(if commit_focused {
+                        theme.border_focus
                     } else {
-                        theme.panel_bg
+                        theme.border_strong
                     })
+                    .overflow_hidden()
+                    .child(self.commit_input.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .id("amend-toggle")
-                            .px(px(4.0))
+                            .px(px(2.0))
                             .py(px(2.0))
-                            .rounded(px(5.0))
+                            .rounded(px(4.0))
                             .hover(|s| s.bg(theme.list_hover))
                             .flex()
                             .items_center()
@@ -6732,76 +6736,58 @@ impl JetDiffApp {
                     )
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded_full()
-                            .bg(theme.surface_elevated)
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(theme.text_muted)
                             .child(commit_scope_summary),
                     ),
             )
             .child(
                 div()
-                    .px(px(8.0))
-                    .pb(px(8.0))
-                    .pt(px(6.0))
-                    .bg(if theme.is_dark {
-                        gpui::rgb(0x14171e).into()
-                    } else {
-                        theme.panel_bg
-                    })
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .id("btn-commit")
                             .flex_1()
                             .h(px(30.0))
-                            .px(px(12.0))
-                            .rounded(px(7.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
                             .bg(theme.button_primary)
-                            .border_1()
-                            .border_color(gpui::rgba(0xffffff22))
                             .hover(|s| s.bg(theme.button_primary_hover))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(6.0))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(gpui::white())
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::ui_helpers::GittyTooltip::new(
+                                        "Commit selected changes",
+                                        Some("⌘↵"),
+                                    )
+                                })
+                                .into()
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     this.trigger_commit(false, window, cx);
                                 }),
                             )
-                            .child(if self.amend_checked { "Amend" } else { "Commit" })
-                            .child(
-                                div()
-                                    .px(px(4.5))
-                                    .py(px(0.5))
-                                    .rounded(px(4.0))
-                                    .bg(gpui::rgba(0xffffff24))
-                                    .text_size(px(10.0))
-                                    .text_color(gpui::rgba(0xffffffd8))
-                                    .child("⌘↵"),
-                            ),
+                            .child(if self.amend_checked { "Amend" } else { "Commit" }),
                     )
                     .child(
                         div()
                             .id("btn-commit-push")
+                            .flex_1()
                             .h(px(30.0))
-                            .px(px(11.0))
-                            .rounded(px(7.0))
-                            .bg(if theme.is_dark {
-                                theme.surface_elevated
-                            } else {
-                                theme.button_bg
-                            })
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(theme.button_bg)
                             .border_1()
                             .border_color(theme.border_strong)
                             .hover(|s| s.bg(theme.button_hover))
@@ -6809,10 +6795,10 @@ impl JetDiffApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
+                            .whitespace_nowrap()
                             .tooltip(|_, cx| {
                                 cx.new(|_| {
                                     crate::ui_helpers::GittyTooltip::new(
@@ -6828,22 +6814,9 @@ impl JetDiffApp {
                                     this.trigger_commit(true, window, cx);
                                 }),
                             )
-                            .child(
-                                svg()
-                                    .data(icons::PUSH)
-                                    .size(px(13.0))
-                                    .text_color(theme.text_secondary),
-                            )
-                            .child("Push"),
+                            .child("Commit & Push"),
                     ),
             );
-
-        let commit_box = div()
-            .w_full()
-            .flex_shrink_0()
-            .bg(theme.panel_bg)
-            .p(px(10.0))
-            .child(composer_card);
 
         div()
             .w(px(self.sidebar_width))

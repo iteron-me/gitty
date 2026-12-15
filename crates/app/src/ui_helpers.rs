@@ -289,6 +289,14 @@ pub fn icon_button(
         theme.text_bright
     };
 
+    let hover_bg = if active {
+        theme.list_selected
+    } else if theme.is_dark {
+        theme.button_hover.opacity(0.65)
+    } else {
+        theme.button_hover
+    };
+
     div()
         .id(id)
         .group(group.clone())
@@ -296,13 +304,7 @@ pub fn icon_button(
         .h(px(25.0))
         .rounded(px(6.0))
         .bg(bg)
-        .hover(|s| {
-            s.bg(if active {
-                theme.list_selected
-            } else {
-                theme.button_hover
-            })
-        })
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_center()
@@ -337,10 +339,12 @@ pub fn header_icon_action_button(
     } else {
         gpui::transparent_black()
     };
-    let border = if active {
-        theme.border_focus
+    let hover_bg = if active {
+        theme.list_selected
+    } else if theme.is_dark {
+        theme.button_hover.opacity(0.65)
     } else {
-        gpui::transparent_black()
+        theme.button_hover
     };
     let icon_fg = if active {
         theme.text_bright
@@ -357,20 +361,7 @@ pub fn header_icon_action_button(
         .px(px(6.0))
         .rounded(px(6.0))
         .bg(bg)
-        .border_1()
-        .border_color(border)
-        .hover(|s| {
-            s.bg(if active {
-                theme.list_selected
-            } else {
-                theme.button_hover
-            })
-            .border_color(if active {
-                theme.border_focus
-            } else {
-                theme.border_strong
-            })
-        })
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_center()
