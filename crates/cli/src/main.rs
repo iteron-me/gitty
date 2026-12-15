@@ -197,10 +197,9 @@ fn find_gitty_binary() -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 fn print_help() {
