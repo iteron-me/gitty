@@ -169,10 +169,12 @@ pub struct LaunchOptions {
 #[derive(Debug, Clone)]
 enum ConfirmAction {
     RollbackFile {
+        repo_rel: String,
         repo_root: PathBuf,
         file: ChangedFile,
     },
     DeleteFile {
+        repo_rel: String,
         repo_root: PathBuf,
         file: ChangedFile,
     },
@@ -357,6 +359,7 @@ pub struct JetDiffApp {
     // Async generation counters (prevent stale background updates)
     open_gen: u64,
     status_gen: u64,
+    authors_gen: u64,
     diff_gen: u64,
     log_gen: u64,
     log_files_gen: u64,
@@ -367,6 +370,7 @@ pub struct JetDiffApp {
     auto_save_gen: u64,
     toast_gen: u64,
     toast_last_seen: Option<String>,
+    suppress_watcher_until: Option<std::time::Instant>,
     initial_select_file: Option<String>,
     initial_compare_top_two: bool,
 
@@ -417,7 +421,7 @@ impl JetDiffApp {
                 && !this.committing
                 && !this.is_code_editor_dirty()
             {
-                this.refresh_repo_async(true, cx);
+                this.refresh_status_fast_async(None, true, cx);
             }
         }));
 
@@ -642,6 +646,7 @@ impl JetDiffApp {
             context_menu: None,
             open_gen: 0,
             status_gen: 0,
+            authors_gen: 0,
             diff_gen: 0,
             log_gen: 0,
             log_files_gen: 0,
@@ -652,6 +657,7 @@ impl JetDiffApp {
             auto_save_gen: 0,
             toast_gen: 0,
             toast_last_seen: None,
+            suppress_watcher_until: None,
             initial_select_file: opts.select_file,
             initial_compare_top_two: opts.compare_top_two,
             _subscriptions: subscriptions,
@@ -693,8 +699,15 @@ impl JetDiffApp {
                             app.open_repository_path(path, cx);
                             cx.activate(true);
                         }
-                        if watcher_triggered && !app.committing && !app.is_code_editor_dirty() {
-                            app.refresh_repo_async(true, cx);
+                        let watcher_suppressed = app
+                            .suppress_watcher_until
+                            .is_some_and(|until| std::time::Instant::now() < until);
+                        if watcher_triggered
+                            && !watcher_suppressed
+                            && !app.committing
+                            && !app.is_code_editor_dirty()
+                        {
+                            app.refresh_status_fast_async(None, true, cx);
                         }
                     });
                     if ok.is_err() {
@@ -916,11 +929,253 @@ impl JetDiffApp {
         Some((root, repo_rel.to_string(), file.clone()))
     }
 
+    fn load_log_authors_async(&mut self, log_root: PathBuf, cx: &mut Context<Self>) {
+        self.authors_gen = self.authors_gen.wrapping_add(1);
+        let epoch = self.authors_gen;
+        cx.spawn(async move |this, cx| {
+            let (authors, git_me) = cx
+                .background_executor()
+                .spawn(async move { list_authors(&log_root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.authors_gen != epoch {
+                    return;
+                }
+                app.log_authors = authors;
+                app.log_git_me = git_me;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_sub_repo_status_updates(
+        &mut self,
+        updates: HashMap<String, Vec<ChangedFile>>,
+        reload_selected_diff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let old_known: HashSet<String> = self.all_changed_file_keys().into_iter().collect();
+
+        for (rel, files) in updates {
+            if rel.is_empty() {
+                self.changed_files = files.clone();
+            }
+            self.sub_repo_files.insert(rel, files);
+        }
+
+        let mut new_keys: HashSet<String> = HashSet::new();
+        let mut first_key: Option<String> = None;
+        for sr in &self.sub_repos {
+            if let Some(files) = self.sub_repo_files.get(&sr.rel_path) {
+                for f in files {
+                    let k = make_file_key(&sr.rel_path, &f.path);
+                    if first_key.is_none() {
+                        first_key = Some(k.clone());
+                    }
+                    if !old_known.contains(&k) && !f.status.is_unversioned() {
+                        self.checked_files.insert(k.clone());
+                    }
+                    new_keys.insert(k);
+                }
+            }
+        }
+
+        self.checked_files.retain(|k| new_keys.contains(k));
+        self.partial_hunk_selections
+            .retain(|k, _| new_keys.contains(k));
+        self.rebuild_file_trees();
+
+        let still_exists = self
+            .selected_file_path
+            .as_ref()
+            .is_some_and(|k| new_keys.contains(k));
+
+        let next_sel = if still_exists {
+            self.selected_file_path.clone()
+        } else if let Some(init_f) = self.initial_select_file.take()
+            && new_keys.contains(&init_f)
+        {
+            Some(init_f)
+        } else {
+            first_key
+        };
+
+        let changed_selection = next_sel != self.selected_file_path;
+        self.selected_file_path = next_sel;
+
+        if self.selected_file_path.is_none() {
+            self.diff_loaded = None;
+            self.active_hunk = None;
+        } else if changed_selection || reload_selected_diff || self.diff_loaded.is_none() {
+            self.load_selected_commit_diff_async(cx);
+        }
+        cx.notify();
+    }
+
+    /// Ultra-fast status-only refresh: skips `discover_sub_repos`, `git shortlog` (authors),
+    /// branches, worktrees, and stashes. If `target_repo_rel` is `Some`, spawns only a single
+    /// `git status` process on that repository; otherwise queries known sub-repos in parallel.
+    fn refresh_status_fast_async(
+        &mut self,
+        target_repo_rel: Option<String>,
+        reload_selected_diff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sub_repos.is_empty() {
+            self.refresh_repo_async(reload_selected_diff, cx);
+            return;
+        }
+        let targets: Vec<SubRepoInfo> = match target_repo_rel {
+            Some(ref rel) => self
+                .sub_repos
+                .iter()
+                .filter(|sr| sr.rel_path == *rel)
+                .cloned()
+                .collect(),
+            None => self.sub_repos.clone(),
+        };
+        if targets.is_empty() {
+            self.refresh_repo_async(reload_selected_diff, cx);
+            return;
+        }
+
+        let sub_rel_set: HashSet<String> = self
+            .sub_repos
+            .iter()
+            .filter(|r| !r.is_root)
+            .map(|r| r.rel_path.clone())
+            .collect();
+
+        self.status_gen = self.status_gen.wrapping_add(1);
+        let epoch = self.status_gen;
+
+        cx.spawn(async move |this, cx| {
+            let updates = cx
+                .background_executor()
+                .spawn(async move {
+                    let results: Vec<(String, Vec<ChangedFile>)> = if targets.len() == 1 {
+                        let sr = &targets[0];
+                        let mut fs = status(&sr.root).unwrap_or_default();
+                        if sr.is_root && !sub_rel_set.is_empty() {
+                            fs.retain(|f| {
+                                !(f.status.is_unversioned()
+                                    && sub_rel_set.contains(f.path.trim_end_matches('/')))
+                            });
+                        }
+                        vec![(sr.rel_path.clone(), fs)]
+                    } else {
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = targets
+                                .iter()
+                                .map(|sr| {
+                                    let sub_rel_ref = &sub_rel_set;
+                                    s.spawn(move || {
+                                        let mut fs = status(&sr.root).unwrap_or_default();
+                                        if sr.is_root && !sub_rel_ref.is_empty() {
+                                            fs.retain(|f| {
+                                                !(f.status.is_unversioned()
+                                                    && sub_rel_ref
+                                                        .contains(f.path.trim_end_matches('/')))
+                                            });
+                                        }
+                                        (sr.rel_path.clone(), fs)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .filter_map(|h| h.join().ok())
+                                .collect()
+                        })
+                    };
+                    results.into_iter().collect::<HashMap<String, Vec<ChangedFile>>>()
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.status_gen != epoch {
+                    return;
+                }
+                app.apply_sub_repo_status_updates(updates, reload_selected_diff, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Immediately remove a file from the sidebar UI (optimistic update for Rollback / Delete)
+    /// so user actions feel instantaneous (< 1ms) while git runs in the background.
+    fn optimistic_remove_file(&mut self, repo_rel: &str, file_path: &str, cx: &mut Context<Self>) {
+        let key = make_file_key(repo_rel, file_path);
+
+        // Pick a sensible neighbor before mutating so selection doesn't jump to the top of the tree.
+        let ordered_keys = self.all_changed_file_keys();
+        let next_neighbor = ordered_keys
+            .iter()
+            .position(|k| k == &key)
+            .and_then(|idx| {
+                ordered_keys
+                    .get(idx + 1)
+                    .or_else(|| idx.checked_sub(1).and_then(|p| ordered_keys.get(p)))
+                    .cloned()
+            });
+
+        if let Some(files) = self.sub_repo_files.get_mut(repo_rel) {
+            files.retain(|f| f.path != file_path);
+        }
+        if repo_rel.is_empty() {
+            self.changed_files.retain(|f| f.path != file_path);
+        }
+        self.checked_files.remove(&key);
+        self.partial_hunk_selections.remove(&key);
+        self.rebuild_file_trees();
+
+        if self.selected_file_path.as_deref() == Some(key.as_str()) {
+            self.selected_file_path = next_neighbor;
+            if self.selected_file_path.is_some() {
+                self.load_selected_commit_diff_async(cx);
+            } else {
+                self.diff_loaded = None;
+                self.active_hunk = None;
+                self.code_editor = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Immediately update a file's status in the sidebar UI (optimistic update for Add to Git / tracked Delete).
+    fn optimistic_update_file_status(
+        &mut self,
+        repo_rel: &str,
+        file_path: &str,
+        new_status: FileStatus,
+        check_file: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = make_file_key(repo_rel, file_path);
+        if let Some(files) = self.sub_repo_files.get_mut(repo_rel)
+            && let Some(f) = files.iter_mut().find(|f| f.path == file_path)
+        {
+            f.status = new_status;
+        }
+        if repo_rel.is_empty()
+            && let Some(f) = self.changed_files.iter_mut().find(|f| f.path == file_path)
+        {
+            f.status = new_status;
+        }
+        if check_file {
+            self.checked_files.insert(key);
+        }
+        self.rebuild_file_trees();
+        cx.notify();
+    }
+
     fn refresh_repo_async(&mut self, reload_selected_diff: bool, cx: &mut Context<Self>) {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
         let log_repo_rel = self.log_repo_rel.clone();
+        let need_authors = self.log_authors.is_empty() || self.active_view == ActiveView::Log;
         self.status_gen = self.status_gen.wrapping_add(1);
         let epoch = self.status_gen;
 
@@ -928,55 +1183,91 @@ impl JetDiffApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let info = repo_info(&root)?;
-                    let worktrees = list_worktrees(&root).unwrap_or_default();
-                    let sub_repos = discover_sub_repos(&root);
+                    // Run independent discovery & metadata queries concurrently via thread scope
+                    let (info_res, worktrees, sub_repos) = std::thread::scope(|s| {
+                        let h_info = s.spawn(|| repo_info(&root));
+                        let h_wt = s.spawn(|| list_worktrees(&root).unwrap_or_default());
+                        let h_sub = s.spawn(|| discover_sub_repos(&root));
+                        (
+                            h_info.join().unwrap_or_else(|_| repo_info(&root)),
+                            h_wt.join().unwrap_or_default(),
+                            h_sub.join().unwrap_or_default(),
+                        )
+                    });
+                    let info = info_res?;
 
                     let sub_rel_set: HashSet<&str> = sub_repos
                         .iter()
                         .filter(|r| !r.is_root)
                         .map(|r| r.rel_path.as_str())
                         .collect();
-                    let mut sub_files_map: HashMap<String, Vec<ChangedFile>> = HashMap::new();
-                    let mut all_stashes: Vec<RepoStashEntry> = Vec::new();
-                    for sr in &sub_repos {
-                        let mut fs = status(&sr.root).unwrap_or_default();
-                        // Hide untracked nested-repo folder stubs from the root repo
-                        // (tracked submodule gitlinks like `M libs/im_sdk` remain visible!).
-                        if sr.is_root && !sub_rel_set.is_empty() {
-                            fs.retain(|f| {
-                                !(f.status.is_unversioned()
-                                    && sub_rel_set.contains(f.path.trim_end_matches('/')))
-                            });
-                        }
-                        sub_files_map.insert(sr.rel_path.clone(), fs);
-
-                        if let Ok(sr_stashes) = list_stashes(&sr.root) {
-                            for entry in sr_stashes {
-                                all_stashes.push(RepoStashEntry {
-                                    repo_rel: sr.rel_path.clone(),
-                                    repo_name: sr.name.clone(),
-                                    repo_root: sr.root.clone(),
-                                    entry,
-                                });
-                            }
-                        }
-                    }
-                    let root_files = sub_files_map.get("").cloned().unwrap_or_default();
 
                     let log_root = sub_repos
                         .iter()
                         .find(|r| r.rel_path == log_repo_rel)
                         .map(|r| r.root.clone())
                         .unwrap_or_else(|| root.clone());
-                    let branches = list_branches(&log_root).unwrap_or(BranchList {
-                        current: Some(info.branch.clone()),
-                        local: Vec::new(),
-                        remote: Vec::new(),
-                        tags: Vec::new(),
+
+                    let (sub_results, branches, top_dirs) = std::thread::scope(|s| {
+                        let sub_handles: Vec<_> = sub_repos
+                            .iter()
+                            .map(|sr| {
+                                let sub_rel_ref = &sub_rel_set;
+                                s.spawn(move || {
+                                    let mut fs = status(&sr.root).unwrap_or_default();
+                                    if sr.is_root && !sub_rel_ref.is_empty() {
+                                        fs.retain(|f| {
+                                            !(f.status.is_unversioned()
+                                                && sub_rel_ref
+                                                    .contains(f.path.trim_end_matches('/')))
+                                        });
+                                    }
+                                    let stashes: Vec<RepoStashEntry> = list_stashes(&sr.root)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|entry| RepoStashEntry {
+                                            repo_rel: sr.rel_path.clone(),
+                                            repo_name: sr.name.clone(),
+                                            repo_root: sr.root.clone(),
+                                            entry,
+                                        })
+                                        .collect();
+                                    (sr.rel_path.clone(), fs, stashes)
+                                })
+                            })
+                            .collect();
+
+                        let h_branches = s.spawn(|| {
+                            list_branches(&log_root).unwrap_or(BranchList {
+                                current: Some(info.branch.clone()),
+                                local: Vec::new(),
+                                remote: Vec::new(),
+                                tags: Vec::new(),
+                            })
+                        });
+                        let h_dirs = s.spawn(|| list_top_level_dirs(&log_root));
+
+                        let sub_res: Vec<_> = sub_handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect();
+                        let br = h_branches.join().unwrap_or(BranchList {
+                            current: Some(info.branch.clone()),
+                            local: Vec::new(),
+                            remote: Vec::new(),
+                            tags: Vec::new(),
+                        });
+                        let dirs = h_dirs.join().unwrap_or_default();
+                        (sub_res, br, dirs)
                     });
-                    let (authors, git_me) = list_authors(&log_root);
-                    let top_dirs = list_top_level_dirs(&log_root);
+
+                    let mut sub_files_map: HashMap<String, Vec<ChangedFile>> = HashMap::new();
+                    let mut all_stashes: Vec<RepoStashEntry> = Vec::new();
+                    for (rel, fs, stashes) in sub_results {
+                        sub_files_map.insert(rel, fs);
+                        all_stashes.extend(stashes);
+                    }
+                    let root_files = sub_files_map.get("").cloned().unwrap_or_default();
 
                     anyhow::Ok((
                         info,
@@ -986,9 +1277,8 @@ impl JetDiffApp {
                         root_files,
                         all_stashes,
                         branches,
-                        authors,
-                        git_me,
                         top_dirs,
+                        log_root,
                     ))
                 })
                 .await;
@@ -1006,16 +1296,16 @@ impl JetDiffApp {
                         root_files,
                         all_stashes,
                         branches,
-                        authors,
-                        git_me,
                         top_dirs,
+                        log_root,
                     )) => {
                         app.repo_info = Some(info);
                         app.worktrees = worktrees;
                         app.branches = branches;
-                        app.log_authors = authors;
-                        app.log_git_me = git_me;
                         app.log_top_level_dirs = top_dirs;
+                        if need_authors {
+                            app.load_log_authors_async(log_root, cx);
+                        }
 
                         app.stashes = all_stashes;
                         // Keep all stashes collapsed by default; prune keys that no longer exist
@@ -1838,8 +2128,17 @@ impl JetDiffApp {
 
     fn execute_confirmed_action(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
         match action {
-            ConfirmAction::RollbackFile { repo_root, file } => {
+            ConfirmAction::RollbackFile {
+                repo_rel,
+                repo_root,
+                file,
+            } => {
                 let path_label = file.path.clone();
+                // Instant optimistic removal (< 1ms) so sidebar reacts immediately
+                self.optimistic_remove_file(&repo_rel, &file.path, cx);
+                self.suppress_watcher_until =
+                    Some(std::time::Instant::now() + Duration::from_millis(650));
+                let target_rel = repo_rel.clone();
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
@@ -1852,13 +2151,14 @@ impl JetDiffApp {
                                     is_error: false,
                                     message: format!("Rolled back {path_label}"),
                                 });
-                                app.refresh_repo_async(true, cx);
+                                app.refresh_status_fast_async(Some(target_rel), false, cx);
                             }
                             Err(err) => {
                                 app.status_banner = Some(StatusBanner {
                                     is_error: true,
                                     message: err.to_string(),
                                 });
+                                app.refresh_status_fast_async(Some(target_rel), true, cx);
                             }
                         }
                         cx.notify();
@@ -1866,8 +2166,28 @@ impl JetDiffApp {
                 })
                 .detach();
             }
-            ConfirmAction::DeleteFile { repo_root, file } => {
+            ConfirmAction::DeleteFile {
+                repo_rel,
+                repo_root,
+                file,
+            } => {
                 let path_label = file.path.clone();
+                let removes_from_list =
+                    file.status.is_unversioned() || file.status == FileStatus::Added;
+                if removes_from_list {
+                    self.optimistic_remove_file(&repo_rel, &file.path, cx);
+                } else {
+                    self.optimistic_update_file_status(
+                        &repo_rel,
+                        &file.path,
+                        FileStatus::Deleted,
+                        false,
+                        cx,
+                    );
+                }
+                self.suppress_watcher_until =
+                    Some(std::time::Instant::now() + Duration::from_millis(650));
+                let target_rel = repo_rel.clone();
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
@@ -1880,13 +2200,18 @@ impl JetDiffApp {
                                     is_error: false,
                                     message: format!("Deleted {path_label}"),
                                 });
-                                app.refresh_repo_async(true, cx);
+                                app.refresh_status_fast_async(
+                                    Some(target_rel),
+                                    !removes_from_list,
+                                    cx,
+                                );
                             }
                             Err(err) => {
                                 app.status_banner = Some(StatusBanner {
                                     is_error: true,
                                     message: err.to_string(),
                                 });
+                                app.refresh_status_fast_async(Some(target_rel), true, cx);
                             }
                         }
                         cx.notify();
@@ -1900,6 +2225,16 @@ impl JetDiffApp {
                 ..
             } => {
                 let ref_label = stash_ref.clone();
+                // Instant optimistic removal from Stash sidebar
+                self.stashes.retain(|s| {
+                    !(s.repo_root == repo_root && s.entry.reference == stash_ref)
+                });
+                self.active_stash_key = None;
+                self.expanded_stashes.clear();
+                self.stash_files_cache.clear();
+                self.selected_stash_file = None;
+                self.stash_diff_loaded = None;
+                cx.notify();
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
@@ -1912,11 +2247,6 @@ impl JetDiffApp {
                                     is_error: false,
                                     message: format!("Dropped {ref_label}"),
                                 });
-                                app.active_stash_key = None;
-                                app.expanded_stashes.clear();
-                                app.stash_files_cache.clear();
-                                app.selected_stash_file = None;
-                                app.stash_diff_loaded = None;
                                 app.refresh_repo_async(false, cx);
                             }
                             Err(err) => {
@@ -1924,6 +2254,7 @@ impl JetDiffApp {
                                     is_error: true,
                                     message: err.to_string(),
                                 });
+                                app.refresh_repo_async(false, cx);
                             }
                         }
                         cx.notify();
@@ -2004,23 +2335,28 @@ impl JetDiffApp {
                                     is_error: false,
                                     message: format!("Reverted hunk #{} (⌘Z to undo)", hunk_id + 1),
                                 });
-                                app.refresh_repo_async(false, cx);
+                                app.suppress_watcher_until =
+                                    Some(std::time::Instant::now() + Duration::from_millis(500));
+                                let (rel, _) = split_file_key(&file_key);
+                                app.refresh_status_fast_async(Some(rel.to_string()), false, cx);
                             }
                             Err(err) => {
                                 let msg = err.to_string();
+                                let (rel, _) = split_file_key(&file_key);
+                                let rel_owned = rel.to_string();
                                 if msg.contains("changed on disk") {
                                     app.status_banner = Some(StatusBanner {
                                         is_error: false,
                                         message: "File updated externally — diff refreshed"
                                             .to_string(),
                                     });
-                                    app.refresh_repo_async(true, cx);
+                                    app.refresh_status_fast_async(Some(rel_owned), true, cx);
                                 } else {
                                     app.status_banner = Some(StatusBanner {
                                         is_error: true,
                                         message: msg,
                                     });
-                                    app.refresh_repo_async(true, cx);
+                                    app.refresh_status_fast_async(Some(rel_owned), true, cx);
                                 }
                             }
                         }
@@ -2707,7 +3043,10 @@ impl JetDiffApp {
                                 app.load_commit_blame_async(cx);
                             }
                         }
-                        app.refresh_repo_async(false, cx);
+                        app.suppress_watcher_until =
+                            Some(std::time::Instant::now() + Duration::from_millis(500));
+                        let (rel, _) = split_file_key(&selected_key);
+                        app.refresh_status_fast_async(Some(rel.to_string()), false, cx);
                     }
                     Err(err) => {
                         app.status_banner = Some(StatusBanner {
@@ -2752,7 +3091,10 @@ impl JetDiffApp {
                             is_error: false,
                             message: format!("Undid revert on {path_label}"),
                         });
-                        app.refresh_repo_async(false, cx);
+                        app.suppress_watcher_until =
+                            Some(std::time::Instant::now() + Duration::from_millis(500));
+                        let (rel, _) = split_file_key(&file_key);
+                        app.refresh_status_fast_async(Some(rel.to_string()), false, cx);
                     }
                     Err(err) => {
                         app.status_banner = Some(StatusBanner {
@@ -3366,11 +3708,17 @@ impl JetDiffApp {
 
     fn add_file_to_git_async(
         &mut self,
+        repo_rel: String,
         repo_root: PathBuf,
         rel_path: String,
         cx: &mut Context<Self>,
     ) {
         let label = rel_path.clone();
+        // Instant optimistic move from Unversioned Files -> Changes (Added + checked)
+        self.optimistic_update_file_status(&repo_rel, &rel_path, FileStatus::Added, true, cx);
+        self.suppress_watcher_until =
+            Some(std::time::Instant::now() + Duration::from_millis(650));
+        let target_rel = repo_rel.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -3383,13 +3731,14 @@ impl JetDiffApp {
                             is_error: false,
                             message: format!("Added to Git: {label}"),
                         });
-                        app.refresh_repo_async(true, cx);
+                        app.refresh_status_fast_async(Some(target_rel), false, cx);
                     }
                     Err(err) => {
                         app.status_banner = Some(StatusBanner {
                             is_error: true,
                             message: err.to_string(),
                         });
+                        app.refresh_status_fast_async(Some(target_rel), true, cx);
                     }
                 }
                 cx.notify();
@@ -4921,8 +5270,10 @@ impl JetDiffApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                if let Some((repo_root, _, f)) = this.selected_file_and_repo() {
+                                if let Some((repo_root, repo_rel, f)) = this.selected_file_and_repo()
+                                {
                                     this.confirm_modal = Some(ConfirmAction::RollbackFile {
+                                        repo_rel,
                                         repo_root,
                                         file: f,
                                     });
@@ -7647,10 +7998,13 @@ impl JetDiffApp {
             .min((vh - menu_h - 8.0).max(metrics::TOP_BAR_HEIGHT + 4.0))
             .max(metrics::TOP_BAR_HEIGHT + 4.0);
 
+        let rel_add = menu.repo_rel.clone();
         let root_add = menu.repo_root.clone();
         let path_add = menu.file.path.clone();
+        let rel_rb = menu.repo_rel.clone();
         let root_rb = menu.repo_root.clone();
         let file_rb = menu.file.clone();
+        let rel_del = menu.repo_rel.clone();
         let root_del = menu.repo_root.clone();
         let file_del = menu.file.clone();
         let root_stash = menu.repo_root.clone();
@@ -7744,7 +8098,12 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
-                        this.add_file_to_git_async(root_add.clone(), path_add.clone(), cx);
+                        this.add_file_to_git_async(
+                            rel_add.clone(),
+                            root_add.clone(),
+                            path_add.clone(),
+                            cx,
+                        );
                         cx.stop_propagation();
                     }),
                 ),
@@ -7763,6 +8122,7 @@ impl JetDiffApp {
                     cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
                         this.confirm_modal = Some(ConfirmAction::RollbackFile {
+                            repo_rel: rel_rb.clone(),
                             repo_root: root_rb.clone(),
                             file: file_rb.clone(),
                         });
@@ -7787,6 +8147,7 @@ impl JetDiffApp {
                     cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
                         this.confirm_modal = Some(ConfirmAction::DeleteFile {
+                            repo_rel: rel_del.clone(),
                             repo_root: root_del.clone(),
                             file: file_del.clone(),
                         });
@@ -8267,9 +8628,13 @@ impl Render for JetDiffApp {
             }))
             .on_action(cx.listener(|this, _: &RollbackSelected, _, cx| {
                 if this.active_view == ActiveView::Commit
-                    && let Some((repo_root, _, file)) = this.selected_file_and_repo()
+                    && let Some((repo_root, repo_rel, file)) = this.selected_file_and_repo()
                 {
-                    this.confirm_modal = Some(ConfirmAction::RollbackFile { repo_root, file });
+                    this.confirm_modal = Some(ConfirmAction::RollbackFile {
+                        repo_rel,
+                        repo_root,
+                        file,
+                    });
                     cx.notify();
                 }
             }))

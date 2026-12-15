@@ -1215,8 +1215,10 @@ pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
 
     let mut candidate_rel_paths: Vec<String> = Vec::new();
 
-    // 1. Official Git submodules (`git submodule status --recursive`)
-    if let Ok(out) = run_git_string(&canonical_root, &["submodule", "status", "--recursive"], true) {
+    // 1. Official Git submodules (`git submodule status --recursive`), skipped when `.gitmodules` is absent
+    if canonical_root.join(".gitmodules").is_file()
+        && let Ok(out) = run_git_string(&canonical_root, &["submodule", "status", "--recursive"], true)
+    {
         for line in out.lines() {
             // Format: `[ +-U]<sha1> <path> [(describe)]`
             let trimmed = line.trim_start_matches([' ', '+', '-', 'U']);
