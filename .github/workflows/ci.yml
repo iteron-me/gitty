@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  check-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure git identity for integration tests
+        shell: pwsh
+        run: |
+          git config --global user.name "CI Tester"
+          git config --global user.email "ci@gitty.local"
+          git config --global init.defaultBranch main
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build and package Windows installer & portable ZIP
+        shell: pwsh
+        run: ./scripts/package_windows.ps1
+      - name: Smoke-test silent Windows installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist/Gitty-*-windows-x64-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw "Installer not found" }
+          $installDir = Join-Path $env:RUNNER_TEMP "gitty-installed"
+          Write-Host "Running silent install to $installDir..."
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent installer exited with $($p.ExitCode)" }
+          $gui = Join-Path $installDir "Gitty.exe"
+          $cli = Join-Path $installDir "gitty.exe"
+          if (-not (Test-Path $gui)) { throw "Missing installed $gui" }
+          if (-not (Test-Path $cli)) { throw "Missing installed $cli" }
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { throw "Installed gitty.exe --version failed" }
+          Write-Host "Silent Windows install verified cleanly!"
+      - name: Upload Windows CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitty-windows-ci
+          path: |
+            dist/Gitty-*-windows-x64-setup.exe
+            dist/Gitty-*-windows-x64-portable.zip
+            dist/Gitty-*-windows-x64-*.sha256
+          retention-days: 7

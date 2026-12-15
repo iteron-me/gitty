@@ -18,8 +18,19 @@ use crate::types::{
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety guard
 
+#[cfg(target_os = "windows")]
+fn configure_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_no_window(_cmd: &mut Command) {}
+
 fn git_cmd(repo_root: &Path, read_only: bool) -> Command {
     let mut cmd = Command::new("git");
+    configure_no_window(&mut cmd);
     cmd.current_dir(repo_root);
     // Ensure UTF-8 / CJK paths are emitted verbatim without octal escaping.
     cmd.args(["-c", "core.quotepath=false"]);
@@ -86,7 +97,9 @@ pub fn discover_repo_root(path: &Path) -> Result<PathBuf> {
     } else {
         path
     };
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    configure_no_window(&mut cmd);
+    let output = cmd
         .current_dir(start)
         .args(["rev-parse", "--show-toplevel"])
         .env("GIT_OPTIONAL_LOCKS", "0")

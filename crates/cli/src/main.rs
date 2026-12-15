@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize)]
 struct IpcRequest {
     open_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,7 +26,14 @@ fn socket_path() -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    std::env::temp_dir().join(format!("gitty-{sanitized}.sock"))
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("gitty-{sanitized}.sock"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("gitty-{sanitized}.port"))
+    }
 }
 
 fn resolve_target_path(arg: Option<String>) -> Result<PathBuf> {
@@ -54,6 +63,7 @@ fn try_send_ipc(path: &Path) -> bool {
 
     let req = IpcRequest {
         open_path: path.to_path_buf(),
+        token: None,
     };
     let Ok(mut payload) = serde_json::to_string(&req) else {
         return false;
@@ -75,7 +85,49 @@ fn try_send_ipc(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn try_send_ipc(_path: &Path) -> bool {
+fn try_send_ipc(path: &Path) -> bool {
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+
+    let port_file = socket_path();
+    let Ok(raw) = std::fs::read_to_string(&port_file) else {
+        return false;
+    };
+    let mut parts = raw.split_whitespace();
+    let Some(port) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+        return false;
+    };
+    let Some(token) = parts.next().filter(|t| !t.is_empty()) else {
+        return false;
+    };
+
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(500))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+
+    let req = IpcRequest {
+        open_path: path.to_path_buf(),
+        token: Some(token.to_string()),
+    };
+    let Ok(mut payload) = serde_json::to_string(&req) else {
+        return false;
+    };
+    payload.push('\n');
+    if stream.write_all(payload.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    if reader.read_line(&mut resp).is_ok()
+        && let Ok(parsed) = serde_json::from_str::<IpcResponse>(&resp)
+    {
+        return parsed.ok;
+    }
     false
 }
 
@@ -87,33 +139,68 @@ fn find_gitty_binary() -> Option<PathBuf> {
         }
     }
 
-    // 1. Inside Gitty.app bundle (Contents/Resources/bin/gitty -> Contents/MacOS/Gitty) or sibling gitty-gui
+    // 1. Inside Gitty.app bundle (Contents/Resources/bin/gitty -> Contents/MacOS/Gitty)
+    //    or sibling GUI binary (gitty-gui / Gitty.exe / gitty-gui.exe)
     if let Ok(exe) = std::env::current_exe() {
         let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(dir) = resolved.parent() {
-            let bundle_bin = dir.join("../../MacOS/Gitty");
-            if bundle_bin.is_file() {
-                return Some(bundle_bin);
+            #[cfg(target_os = "macos")]
+            {
+                let bundle_bin = dir.join("../../MacOS/Gitty");
+                if bundle_bin.is_file() {
+                    return Some(bundle_bin);
+                }
             }
-            let sibling_gui = dir.join("gitty-gui");
-            if sibling_gui.is_file() {
-                return Some(sibling_gui);
+            #[cfg(target_os = "windows")]
+            for name in ["Gitty.exe", "gitty-gui.exe"] {
+                let sibling = dir.join(name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let sibling_gui = dir.join("gitty-gui");
+                if sibling_gui.is_file() {
+                    return Some(sibling_gui);
+                }
             }
         }
     }
 
-    // 2. Installed macOS app bundle locations
-    let candidates = [
-        PathBuf::from("/Applications/Gitty.app/Contents/MacOS/Gitty"),
-        dirs_home()
-            .map(|h| h.join("Applications/Gitty.app/Contents/MacOS/Gitty"))
-            .unwrap_or_default(),
-    ];
-    candidates.into_iter().find(|c| c.is_file())
+    // 2. Installed platform bundle / application directories
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            PathBuf::from("/Applications/Gitty.app/Contents/MacOS/Gitty"),
+            dirs_home()
+                .map(|h| h.join("Applications/Gitty.app/Contents/MacOS/Gitty"))
+                .unwrap_or_default(),
+        ];
+        candidates.into_iter().find(|c| c.is_file())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local_app.join("Programs\\Gitty\\Gitty.exe"));
+            candidates.push(local_app.join("Gitty\\Gitty.exe"));
+        }
+        if let Some(prog_files) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+            candidates.push(prog_files.join("Gitty\\Gitty.exe"));
+        }
+        candidates.into_iter().find(|c| c.is_file())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
 }
 
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 fn print_help() {

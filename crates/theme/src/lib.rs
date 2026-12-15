@@ -9,7 +9,12 @@ static ACTIVE_IS_DARK: AtomicBool = AtomicBool::new(true);
 
 /// Embedded JetBrains Mono font family extracted from Android Studio.
 pub const CODE_FONT_FAMILY: &str = "JetBrains Mono";
+#[cfg(target_os = "macos")]
 pub const UI_FONT_FAMILY: &str = ".SystemUIFont";
+#[cfg(target_os = "windows")]
+pub const UI_FONT_FAMILY: &str = "Segoe UI";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const UI_FONT_FAMILY: &str = "sans-serif";
 
 pub const JETBRAINS_MONO_REGULAR: &[u8] =
     include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");

@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app_view;
 mod code_editor;
 mod diff_pane;
@@ -16,12 +21,13 @@ use gpui::{
 use jetdiff_theme::register_embedded_fonts;
 
 use crate::app_view::{
-    ActiveView, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage, HideApp, JetDiffApp,
-    LaunchOptions, MinimizeWindow, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction,
-    RefreshRepo, RollbackSelected, SaveInlineEdits, SwitchToCommit, SwitchToLog, ThemePreference,
-    ToggleFind, ToggleMaximizeDiff, UndoAction, ZoomIn, ZoomOut, ZoomReset,
-    normalize_optional_initial_path,
+    ActiveView, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage, JetDiffApp,
+    LaunchOptions, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction, RefreshRepo,
+    RollbackSelected, SaveInlineEdits, SwitchToCommit, SwitchToLog, ThemePreference, ToggleFind,
+    ToggleMaximizeDiff, UndoAction, ZoomIn, ZoomOut, ZoomReset, normalize_optional_initial_path,
 };
+#[cfg(target_os = "macos")]
+use crate::app_view::{HideApp, MinimizeWindow};
 
 fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
     let mut path: Option<PathBuf> = None;
@@ -106,6 +112,7 @@ fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn bind_jetbrains_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f7", NextDiff, None),
@@ -131,6 +138,34 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("cmd-h", HideApp, None),
+    ]);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bind_jetbrains_shortcuts(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f7", NextDiff, None),
+        KeyBinding::new("shift-f7", PrevDiff, None),
+        KeyBinding::new("ctrl-d", ToggleMaximizeDiff, None),
+        KeyBinding::new("ctrl-alt-z", RollbackSelected, None),
+        KeyBinding::new("ctrl-k", FocusCommitMessage, None),
+        KeyBinding::new("ctrl-enter", ExecuteCommit, None),
+        KeyBinding::new("ctrl-f", ToggleFind, None),
+        KeyBinding::new("escape", EscapeAction, None),
+        KeyBinding::new("ctrl-1", SwitchToCommit, None),
+        KeyBinding::new("ctrl-2", SwitchToLog, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-o", OpenRepository, None),
+        KeyBinding::new("ctrl-r", RefreshRepo, None),
+        KeyBinding::new("ctrl-s", SaveInlineEdits, None),
+        KeyBinding::new("ctrl-z", UndoAction, None),
+        KeyBinding::new("ctrl-shift-z", RedoAction, None),
+        KeyBinding::new("ctrl-y", RedoAction, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
     ]);
 }
 
@@ -169,14 +204,28 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
             let opts = launch_opts.clone();
-            let opening = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
+            let titlebar = {
+                #[cfg(target_os = "macos")]
+                {
+                    Some(TitlebarOptions {
                         title: Some("Gitty".into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(12.0), px(13.0))),
-                    }),
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Some(TitlebarOptions {
+                        title: Some("Gitty".into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    })
+                }
+            };
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar,
                     focus: true,
                     show: true,
                     ..Default::default()

@@ -3901,8 +3901,9 @@ impl JetDiffApp {
 
         // Welcome mode (no repository open yet): clean minimal titlebar
         if self.repo_root.is_none() {
+            let left_pad = if cfg!(target_os = "macos") { 78.0 } else { 14.0 };
             let left_empty = div()
-                .pl(px(78.0))
+                .pl(px(left_pad))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -3953,8 +3954,9 @@ impl JetDiffApp {
         let behind = self.repo_info.as_ref().map(|i| i.behind).unwrap_or(0);
 
         // Left: macOS traffic-light margin + repo/branch switcher (also lets you switch Recent Repos / Open…)
+        let left_pad = if cfg!(target_os = "macos") { 76.0 } else { 12.0 };
         let mut left = div()
-            .pl(px(76.0))
+            .pl(px(left_pad))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -7866,7 +7868,7 @@ impl JetDiffApp {
                         let full = root_open.join(&file_open.path);
                         cx.background_executor()
                             .spawn(async move {
-                                let _ = Command::new("open").arg(full).status();
+                                let _ = launch_macos_preview(&full, "open");
                             })
                             .detach();
                         cx.notify();
@@ -7875,7 +7877,17 @@ impl JetDiffApp {
                 ),
             )
             .child(
-                menu_item("ctx-reveal-finder", icons::FOLDER, "Reveal in Finder", None, None)
+                menu_item(
+                    "ctx-reveal-finder",
+                    icons::FOLDER,
+                    if cfg!(target_os = "windows") {
+                        "Reveal in Explorer"
+                    } else {
+                        "Reveal in Finder"
+                    },
+                    None,
+                    None,
+                )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -7883,7 +7895,7 @@ impl JetDiffApp {
                             let full = root_reveal.join(&file_reveal.path);
                             cx.background_executor()
                                 .spawn(async move {
-                                    let _ = Command::new("open").args(["-R"]).arg(full).status();
+                                    let _ = launch_macos_preview(&full, "reveal");
                                 })
                                 .detach();
                             cx.notify();
@@ -8498,13 +8510,25 @@ impl JetDiffApp {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn configure_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_no_window(_cmd: &mut Command) {}
+
 fn extract_blob_to_preview_file(
     repo_root: &std::path::Path,
     rev: &str,
     rel_path: &str,
 ) -> anyhow::Result<PathBuf> {
     let spec = format!("{rev}:{rel_path}");
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    configure_no_window(&mut cmd);
+    let out = cmd
         .current_dir(repo_root)
         .args(["cat-file", "blob", &spec])
         .output()?;
@@ -8527,21 +8551,48 @@ fn extract_blob_to_preview_file(
 }
 
 fn launch_macos_preview(path: &std::path::Path, mode: &str) -> anyhow::Result<()> {
-    match mode {
-        "quicklook" => {
-            Command::new("qlmanage")
-                .arg("-p")
-                .arg(path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
+    #[cfg(target_os = "macos")]
+    {
+        match mode {
+            "quicklook" => {
+                Command::new("qlmanage")
+                    .arg("-p")
+                    .arg(path)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()?;
+            }
+            "reveal" => {
+                Command::new("open").args(["-R"]).arg(path).spawn()?;
+            }
+            _ => {
+                Command::new("open").arg(path).spawn()?;
+            }
         }
-        "reveal" => {
-            Command::new("open").args(["-R"]).arg(path).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match mode {
+            "reveal" => {
+                let mut cmd = Command::new("explorer");
+                cmd.arg(format!("/select,{}", path.display()));
+                cmd.spawn()?;
+            }
+            _ => {
+                let mut cmd = Command::new("cmd");
+                configure_no_window(&mut cmd);
+                cmd.args(["/C", "start", ""]).arg(path).spawn()?;
+            }
         }
-        _ => {
-            Command::new("open").arg(path).spawn()?;
-        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = if mode == "reveal" {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        Command::new("xdg-open").arg(target).spawn()?;
     }
     Ok(())
 }
@@ -8670,6 +8721,20 @@ fn flatten_commit_tree_rows(
     }
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn cli_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "gitty.exe"
+    } else {
+        "gitty"
+    }
+}
+
 struct CliInstallOutcome {
     dest: PathBuf,
     updated_shell_profile: bool,
@@ -8682,7 +8747,8 @@ fn cli_search_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    #[cfg(not(target_os = "windows"))]
+    if let Some(home) = user_home_dir() {
         dirs.push(home.join(".local/bin"));
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -8696,8 +8762,9 @@ fn cli_search_dirs() -> Vec<PathBuf> {
 }
 
 fn is_cli_present_in_dirs(dirs: &[PathBuf]) -> bool {
+    let name = cli_binary_name();
     dirs.iter().any(|dir| {
-        let candidate = dir.join("gitty");
+        let candidate = dir.join(name);
         // `is_file()` follows symlinks, so dangling symlinks return false and trigger reinstall.
         candidate.is_file()
     })
@@ -8707,11 +8774,12 @@ fn is_gitty_cli_installed() -> bool {
     is_cli_present_in_dirs(&cli_search_dirs())
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn link_cli_into_dir(
     gitty_src: &std::path::Path,
     bin_dir: &std::path::Path,
 ) -> std::io::Result<PathBuf> {
-    let dest = bin_dir.join("gitty");
+    let dest = bin_dir.join(cli_binary_name());
     if dest.exists() || dest.symlink_metadata().is_ok() {
         std::fs::remove_file(&dest)?;
     }
@@ -8726,6 +8794,7 @@ fn link_cli_into_dir(
     Ok(dest)
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn ensure_zshrc_has_local_bin(home: &std::path::Path) -> bool {
     let zshrc = home.join(".zshrc");
     let zprofile = home.join(".zprofile");
@@ -8748,70 +8817,115 @@ fn ensure_zshrc_has_local_bin(home: &std::path::Path) -> bool {
     file.write_all(snippet.as_bytes()).is_ok()
 }
 
+#[cfg(target_os = "windows")]
+fn add_dir_to_windows_user_path(dir: &std::path::Path) -> anyhow::Result<bool> {
+    let dir_str = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$dir = '{dir_str}'; \
+         $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         $parts = if ($cur) {{ $cur -split ';' | Where-Object {{ $_ -ne '' }} }} else {{ @() }}; \
+         if ($parts -notcontains $dir) {{ \
+           $next = ($parts + $dir) -join ';'; \
+           [Environment]::SetEnvironmentVariable('Path', $next, 'User'); \
+           Write-Output 'UPDATED' \
+         }} else {{ Write-Output 'EXISTS' }}"
+    );
+    let mut cmd = Command::new("powershell");
+    configure_no_window(&mut cmd);
+    let out = cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "failed to update user PATH: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).contains("UPDATED"))
+}
+
 fn install_gitty_cli() -> anyhow::Result<CliInstallOutcome> {
     let exe = std::env::current_exe()?;
     let exe_dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot determine executable directory"))?;
 
-    // Check bundle location `Contents/Resources/bin/gitty` first, then sibling `gitty`
+    let cli_name = cli_binary_name();
+    // Check bundle location `Contents/Resources/bin/gitty` first, then sibling `gitty` / `gitty.exe`
     let candidates = [
-        exe_dir.join("../Resources/bin/gitty"),
-        exe_dir.join("gitty"),
+        exe_dir.join("../Resources/bin").join(cli_name),
+        exe_dir.join(cli_name),
     ];
     let gitty_src = candidates
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "gitty CLI binary not found near {}. Reinstall Gitty.app or build the workspace.",
+                "{cli_name} CLI binary not found near {}. Reinstall Gitty or build the workspace.",
                 exe_dir.display()
             )
         })?;
     let gitty_src = std::fs::canonicalize(&gitty_src).unwrap_or(gitty_src);
 
-    // 1. Prefer standard macOS PATH directories if already user-writable (zero shell-config edits).
-    #[cfg(target_os = "macos")]
-    for system_dir in [
-        std::path::Path::new("/opt/homebrew/bin"),
-        std::path::Path::new("/usr/local/bin"),
-    ] {
-        if system_dir.is_dir()
-            && let Ok(dest) = link_cli_into_dir(&gitty_src, system_dir)
-        {
-            return Ok(CliInstallOutcome {
-                dest,
-                updated_shell_profile: false,
-            });
-        }
+    #[cfg(target_os = "windows")]
+    {
+        let bin_dir = gitty_src
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir.to_path_buf());
+        let updated = add_dir_to_windows_user_path(&bin_dir)?;
+        return Ok(CliInstallOutcome {
+            dest: gitty_src,
+            updated_shell_profile: updated,
+        });
     }
 
-    // 2. Fallback to ~/.local/bin (always user-writable) and ensure ~/.zshrc adds it to PATH.
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
-    let bin_dir = home.join(".local/bin");
-    std::fs::create_dir_all(&bin_dir)?;
-    let dest = link_cli_into_dir(&gitty_src, &bin_dir)?;
-    let already_in_path = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d == bin_dir))
-        .unwrap_or(false);
-    let updated_shell_profile = if already_in_path {
-        false
-    } else {
-        ensure_zshrc_has_local_bin(&home)
-    };
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 1. Prefer standard macOS PATH directories if already user-writable (zero shell-config edits).
+        #[cfg(target_os = "macos")]
+        for system_dir in [
+            std::path::Path::new("/opt/homebrew/bin"),
+            std::path::Path::new("/usr/local/bin"),
+        ] {
+            if system_dir.is_dir()
+                && let Ok(dest) = link_cli_into_dir(&gitty_src, system_dir)
+            {
+                return Ok(CliInstallOutcome {
+                    dest,
+                    updated_shell_profile: false,
+                });
+            }
+        }
 
-    Ok(CliInstallOutcome {
-        dest,
-        updated_shell_profile,
-    })
+        // 2. Fallback to ~/.local/bin (always user-writable) and ensure ~/.zshrc adds it to PATH.
+        let home = user_home_dir()
+            .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
+        let bin_dir = home.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir)?;
+        let dest = link_cli_into_dir(&gitty_src, &bin_dir)?;
+        let already_in_path = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).any(|d| d == bin_dir))
+            .unwrap_or(false);
+        let updated_shell_profile = if already_in_path {
+            false
+        } else {
+            ensure_zshrc_has_local_bin(&home)
+        };
+
+        Ok(CliInstallOutcome {
+            dest,
+            updated_shell_profile,
+        })
+    }
 }
 
 fn gitty_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join(".config/gitty/config"))
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        return Some(appdata.join("gitty").join("config"));
+    }
+    user_home_dir().map(|h| h.join(".config/gitty/config"))
 }
 
 fn load_gitty_config() -> (ThemePreference, Vec<PathBuf>) {
@@ -8855,7 +8969,7 @@ fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf]) {
 
 fn shorten_home_path(p: &std::path::Path) -> String {
     let s = p.to_string_lossy();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = user_home_dir() {
         let h = home.to_string_lossy();
         if let Some(rest) = s.strip_prefix(h.as_ref()) {
             return format!("~{rest}");
@@ -8907,7 +9021,7 @@ mod cli_install_tests {
         let fake_cli = root.join("bundled-gitty");
         std::fs::write(&fake_cli, b"#!/bin/sh\n").unwrap();
         let dest = link_cli_into_dir(&fake_cli, &bin_dir).unwrap();
-        assert_eq!(dest, bin_dir.join("gitty"));
+        assert_eq!(dest, bin_dir.join(cli_binary_name()));
         assert!(is_cli_present_in_dirs(std::slice::from_ref(&bin_dir)));
 
         let _ = std::fs::remove_dir_all(&root);
