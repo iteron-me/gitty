@@ -208,6 +208,7 @@ struct StatusBanner {
 #[derive(Debug, Clone)]
 enum UpdateState {
     Idle,
+    Checking,
     Available(crate::updater::UpdateRelease),
     Downloading(crate::updater::UpdateRelease),
     Ready(crate::updater::PreparedUpdate),
@@ -4205,6 +4206,52 @@ impl JetDiffApp {
         .detach();
     }
 
+    fn check_for_update_manual_async(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.update_state, UpdateState::Idle) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_update() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Some(release)) => {
+                        let tag = release.tag.clone();
+                        app.update_state = UpdateState::Available(release);
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Update available: {tag}"),
+                        });
+                    }
+                    Ok(None) => {
+                        app.update_state = UpdateState::Idle;
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!(
+                                "Gitty v{} is up to date",
+                                crate::updater::CURRENT_VERSION
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        app.update_state = UpdateState::Idle;
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("Update check failed: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_update_download_async(&mut self, cx: &mut Context<Self>) {
         let UpdateState::Available(release) = self.update_state.clone() else {
             return;
@@ -4295,7 +4342,53 @@ impl JetDiffApp {
             .flex_shrink_0();
 
         match &self.update_state {
-            UpdateState::Idle => {}
+            UpdateState::Idle => {
+                let ver_label = format!("v{}", crate::updater::CURRENT_VERSION);
+                let tip = format!(
+                    "Gitty v{} · Click to check for updates",
+                    crate::updater::CURRENT_VERSION
+                );
+                right = right.child(
+                    div()
+                        .id("top-version-check-update")
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(theme.list_hover).text_color(theme.text_secondary))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .tooltip(move |_, cx| {
+                            let tip_text = tip.clone();
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip_text, None))
+                                .into()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.check_for_update_manual_async(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(ver_label),
+                );
+            }
+            UpdateState::Checking => {
+                right = right.child(
+                    div()
+                        .id("top-update-checking")
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("Checking…"),
+                );
+            }
             UpdateState::Available(release) => {
                 let tag = release.tag.clone();
                 let tip = format!(
@@ -4886,10 +4979,28 @@ impl JetDiffApp {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(18.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_bright)
-                                    .child("Welcome to Gitty"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(18.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_bright)
+                                            .child("Welcome to Gitty"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("v{}", crate::updater::CURRENT_VERSION)),
+                                    ),
                             )
                             .child(
                                 div()
