@@ -2,7 +2,7 @@
 
 # Gitty
 
-**轻量、原生、1:1 类 JetBrains 体验的 macOS Git 审核与管理工具 —— 基于 Rust + GPUI 构建。**
+**面向 macOS 的原生 Git 客户端，复刻 JetBrains Git 工作流，基于 Rust 与 GPUI 构建。**
 
 [English](README.md) | 简体中文
 
@@ -12,7 +12,7 @@
 
 </div>
 
-Gitty 将开发者最熟悉的 **JetBrains IDE Git 工作流**（Changes 审核、左右对照 Diff、Blame、Stash 与 Git Log）提炼为一个独立、极简的原生 macOS 应用 —— 无需打开臃肿的 IDE，也不依赖 Electron。非常适合配合 AI Coding 工具高频审 Diff，在终端输入 `gitty .` 即可秒开，享受 120fps 的原生 Metal 渲染体验。
+Gitty 将 **JetBrains IDE 的核心 Git 体验**（Changes 审核、左右对照 Diff、Blame、Stash 与 Git Log）独立为轻量级原生 macOS 应用，采用 Metal GPU 渲染，摆脱重型 IDE 与 Electron 的资源开销，专为高频 Diff 审查、终端协作及 AI 辅助开发场景设计。
 
 ![Gitty 暗色模式左右 Diff](docs/screenshots/diff-dark.png)
 
@@ -67,11 +67,7 @@ Gitty 将开发者最熟悉的 **JetBrains IDE Git 工作流**（Changes 审核�
    ```bash
    xattr -cr /Applications/Gitty.app
    ```
-4. *（可选）* 安装 `gitty` 命令行工具，随时在终端用 `gitty .` 打开当前仓库：
-   ```bash
-   mkdir -p ~/.local/bin
-   ln -sf /Applications/Gitty.app/Contents/Resources/bin/gitty ~/.local/bin/gitty
-   ```
+4. **一键安装命令行工具（`gitty .`）**：打开 Gitty 时会自动检测本机是否已安装 `gitty` 命令；若未安装，右上角会显示终端图标（`>_`），点击即可自动安装，安装完成后图标自动消失。
 
 ### 源码构建
 

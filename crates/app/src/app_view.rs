@@ -2852,15 +2852,23 @@ impl JetDiffApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { install_gitty_to_local_bin() })
+                .spawn(async move { install_gitty_cli() })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match res {
-                    Ok(dest) => {
+                    Ok(outcome) => {
                         app.cli_installed = true;
+                        let suffix = if outcome.updated_shell_profile {
+                            " (open a new terminal to use `gitty`)"
+                        } else {
+                            ""
+                        };
                         app.status_banner = Some(StatusBanner {
                             is_error: false,
-                            message: format!("Installed gitty CLI → {}", dest.display()),
+                            message: format!(
+                                "Installed `gitty` CLI → {}{suffix}",
+                                outcome.dest.display()
+                            ),
                         });
                     }
                     Err(err) => {
@@ -3844,21 +3852,49 @@ impl JetDiffApp {
 
         if !self.cli_installed {
             right = right.child(
-                icon_button(
-                    "top-install-cli",
-                    icons::TERMINAL,
-                    false,
-                    "Install `gitty` CLI to ~/.local/bin",
-                    None,
-                    &theme,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.install_cli_command(cx);
-                        cx.stop_propagation();
-                    }),
-                ),
+                div()
+                    .id("top-install-cli")
+                    .relative()
+                    .w(px(26.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::ui_helpers::GittyTooltip::new(
+                                "Install `gitty` CLI (click to enable `gitty .` in terminal)",
+                                None,
+                            )
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.install_cli_command(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::TERMINAL)
+                            .size(px(14.5))
+                            .text_color(theme.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .right(px(3.0))
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(theme.border_focus),
+                    ),
             );
         }
         right = right.child(theme_btn);
@@ -8634,13 +8670,85 @@ fn flatten_commit_tree_rows(
     }
 }
 
-fn is_gitty_cli_installed() -> bool {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .is_some_and(|h| h.join(".local/bin/gitty").exists())
+struct CliInstallOutcome {
+    dest: PathBuf,
+    updated_shell_profile: bool,
 }
 
-fn install_gitty_to_local_bin() -> anyhow::Result<PathBuf> {
+fn cli_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/bin"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+fn is_cli_present_in_dirs(dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        let candidate = dir.join("gitty");
+        // `is_file()` follows symlinks, so dangling symlinks return false and trigger reinstall.
+        candidate.is_file()
+    })
+}
+
+fn is_gitty_cli_installed() -> bool {
+    is_cli_present_in_dirs(&cli_search_dirs())
+}
+
+fn link_cli_into_dir(
+    gitty_src: &std::path::Path,
+    bin_dir: &std::path::Path,
+) -> std::io::Result<PathBuf> {
+    let dest = bin_dir.join("gitty");
+    if dest.exists() || dest.symlink_metadata().is_ok() {
+        std::fs::remove_file(&dest)?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(gitty_src, &dest)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(gitty_src, &dest)?;
+    }
+    Ok(dest)
+}
+
+fn ensure_zshrc_has_local_bin(home: &std::path::Path) -> bool {
+    let zshrc = home.join(".zshrc");
+    let zprofile = home.join(".zprofile");
+    for profile in [&zshrc, &zprofile] {
+        if let Ok(content) = std::fs::read_to_string(profile)
+            && content.contains(".local/bin")
+        {
+            return false;
+        }
+    }
+    use std::io::Write;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&zshrc)
+    else {
+        return false;
+    };
+    let snippet = "\n# Added by Gitty\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
+    file.write_all(snippet.as_bytes()).is_ok()
+}
+
+fn install_gitty_cli() -> anyhow::Result<CliInstallOutcome> {
     let exe = std::env::current_exe()?;
     let exe_dir = exe
         .parent()
@@ -8656,30 +8764,48 @@ fn install_gitty_to_local_bin() -> anyhow::Result<PathBuf> {
         .find(|p| p.is_file())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "gitty CLI binary not found near {}. Build workspace or run scripts/install.sh.",
+                "gitty CLI binary not found near {}. Reinstall Gitty.app or build the workspace.",
                 exe_dir.display()
             )
         })?;
     let gitty_src = std::fs::canonicalize(&gitty_src).unwrap_or(gitty_src);
 
+    // 1. Prefer standard macOS PATH directories if already user-writable (zero shell-config edits).
+    #[cfg(target_os = "macos")]
+    for system_dir in [
+        std::path::Path::new("/opt/homebrew/bin"),
+        std::path::Path::new("/usr/local/bin"),
+    ] {
+        if system_dir.is_dir()
+            && let Ok(dest) = link_cli_into_dir(&gitty_src, system_dir)
+        {
+            return Ok(CliInstallOutcome {
+                dest,
+                updated_shell_profile: false,
+            });
+        }
+    }
+
+    // 2. Fallback to ~/.local/bin (always user-writable) and ensure ~/.zshrc adds it to PATH.
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
     let bin_dir = home.join(".local/bin");
     std::fs::create_dir_all(&bin_dir)?;
-    let dest = bin_dir.join("gitty");
-    if dest.exists() || dest.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&dest);
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&gitty_src, &dest)?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::copy(&gitty_src, &dest)?;
-    }
-    Ok(dest)
+    let dest = link_cli_into_dir(&gitty_src, &bin_dir)?;
+    let already_in_path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d == bin_dir))
+        .unwrap_or(false);
+    let updated_shell_profile = if already_in_path {
+        false
+    } else {
+        ensure_zshrc_has_local_bin(&home)
+    };
+
+    Ok(CliInstallOutcome {
+        dest,
+        updated_shell_profile,
+    })
 }
 
 fn gitty_config_path() -> Option<PathBuf> {
@@ -8747,4 +8873,66 @@ pub fn normalize_optional_initial_path(raw: Option<PathBuf>) -> Option<PathBuf> 
     let cwd = std::env::current_dir().ok()?;
     let root = discover_repo_root(&cwd).ok()?;
     Some(std::fs::canonicalize(&root).unwrap_or(root))
+}
+
+#[cfg(test)]
+mod cli_install_tests {
+    use super::*;
+
+    #[test]
+    fn detects_missing_dangling_and_valid_cli_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "gitty-cli-detect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Empty directory -> not installed
+        assert!(!is_cli_present_in_dirs(std::slice::from_ref(&bin_dir)));
+
+        // 2. Dangling symlink -> treated as not installed
+        #[cfg(unix)]
+        {
+            let missing_target = root.join("nonexistent-gitty");
+            std::os::unix::fs::symlink(&missing_target, bin_dir.join("gitty")).unwrap();
+            assert!(!is_cli_present_in_dirs(std::slice::from_ref(&bin_dir)));
+        }
+
+        // 3. Valid binary target -> link_cli_into_dir replaces dangling link & detection succeeds
+        let fake_cli = root.join("bundled-gitty");
+        std::fs::write(&fake_cli, b"#!/bin/sh\n").unwrap();
+        let dest = link_cli_into_dir(&fake_cli, &bin_dir).unwrap();
+        assert_eq!(dest, bin_dir.join("gitty"));
+        assert!(is_cli_present_in_dirs(std::slice::from_ref(&bin_dir)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_zshrc_appends_local_bin_idempotently() {
+        let home = std::env::temp_dir().join(format!(
+            "gitty-zshrc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+
+        assert!(ensure_zshrc_has_local_bin(&home));
+        let content = std::fs::read_to_string(home.join(".zshrc")).unwrap();
+        assert!(content.contains(".local/bin"));
+
+        // Second call should be a no-op
+        assert!(!ensure_zshrc_has_local_bin(&home));
+        assert_eq!(std::fs::read_to_string(home.join(".zshrc")).unwrap(), content);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

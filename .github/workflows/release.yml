@@ -79,11 +79,7 @@ jobs:
                ```bash
                xattr -cr /Applications/Gitty.app
                ```
-            4. *(Optional)* Install the `gitty` CLI to open any repository from your terminal:
-               ```bash
-               mkdir -p ~/.local/bin
-               ln -sf /Applications/Gitty.app/Contents/Resources/bin/gitty ~/.local/bin/gitty
-               ```
+            4. **CLI (`gitty .`)**: If `gitty` is not installed yet, click the terminal icon (`>_`) in Gitty's top-right bar to install it automatically.
           files: |
             dist/Gitty-*.dmg
             dist/Gitty-*.dmg.sha256

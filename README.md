@@ -2,7 +2,7 @@
 
 # Gitty
 
-**A fast, minimalist, JetBrains-inspired Git client for macOS — built with Rust & GPUI.**
+**A native macOS Git client modeled after the JetBrains Git workflow, built with Rust and GPUI.**
 
 English | [简体中文](README.zh-CN.md)
 
@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 </div>
 
-Gitty brings the familiar **JetBrains IDE Git workflow** (Changes, Side-by-Side Diff, Blame, Stash, and Git Log) into a focused, native macOS app — without the memory footprint of a full IDE or Electron. Launch instantly from your terminal (`gitty .`) to review diffs, edit inline, stage hunks, and commit at 120fps.
+Gitty extracts the core **JetBrains Git workflow** — Changes, Side-by-Side Diff, Blame, Stash, and Git Log — into a standalone native macOS application powered by Metal GPU rendering. Designed for fast diff review and everyday Git operations without the overhead of a full IDE or Electron, it pairs naturally with terminal-first and AI-assisted development workflows.
 
 ![Gitty Side-by-Side Diff in Dark Mode](docs/screenshots/diff-dark.png)
 
@@ -67,11 +67,7 @@ Gitty brings the familiar **JetBrains IDE Git workflow** (Changes, Side-by-Side 
    ```bash
    xattr -cr /Applications/Gitty.app
    ```
-4. *(Optional)* Install the `gitty` CLI to open any repo from your terminal (`gitty .`):
-   ```bash
-   mkdir -p ~/.local/bin
-   ln -sf /Applications/Gitty.app/Contents/Resources/bin/gitty ~/.local/bin/gitty
-   ```
+4. **One-Click CLI Tool (`gitty .`)**: On launch, if the `gitty` command isn't installed yet, a terminal icon (`>_`) appears in the top-right bar — click it to install the CLI automatically (the icon disappears once installed).
 
 ### Build from Source
 
