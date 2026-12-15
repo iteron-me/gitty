@@ -2,17 +2,18 @@
 
 # Gitty
 
-**面向 macOS 的原生 Git 客户端，复刻 JetBrains Git 工作流，基于 Rust 与 GPUI 构建。**
+**面向 macOS 与 Windows 的原生 Git 客户端，复刻 JetBrains Git 工作流，基于 Rust 与 GPUI 构建。**
 
 [English](README.md) | 简体中文
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](#安装)
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows)](#安装)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-orange?logo=rust)](#源码构建)
 [![Release](https://img.shields.io/github/v/release/iteron-me/gitty?label=Release)](https://github.com/iteron-me/gitty/releases)
 
 </div>
 
-Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Blame、Stash 与 Git Log）独立为轻量级原生 macOS 应用，基于 Metal GPU 渲染，无需启动重型 IDE 或 Electron。
+Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Blame、Stash 与 Git Log）独立为轻量级原生桌面应用，基于 GPU 渲染，无需启动重型 IDE 或 Electron。
 
 ![Gitty 左右对照 Diff（暗色 / 亮色模式）](docs/screenshots/hero-split.png)
 
@@ -32,7 +33,7 @@ Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Bla
 
 ## 安装
 
-### DMG（macOS Apple Silicon）
+### macOS（Apple Silicon）
 
 1. 前往 [GitHub Releases](https://github.com/iteron-me/gitty/releases) 下载 `.dmg`，将 **Gitty.app** 拖入 **Applications**。
 2. 首次启动如遇 macOS 安全拦截（自签名构建），执行一次：
@@ -41,10 +42,19 @@ Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Bla
    ```
 3. **命令行工具（`gitty .`）**：点击右上角 `>_` 图标即可一键安装 `gitty` 命令。
 
+### Windows（x64）
+
+1. 前往 [GitHub Releases](https://github.com/iteron-me/gitty/releases) 下载 `Gitty-v*-windows-x64-setup.exe` 安装（自动将 `gitty` 加入 `PATH`），或下载免安装 `.zip`。
+2. 需本机已安装 [Git for Windows](https://git-scm.com/download/win)。
+
 ### 源码构建
 
-需要 Rust stable（`edition = "2024"`）与 macOS 13+。
+需要 Rust stable（`edition = "2024"`）。
 
 ```bash
+# macOS
 ./scripts/bundle_macos.sh && ./scripts/install.sh
+
+# Windows (PowerShell)
+./scripts/package_windows.ps1
 ```

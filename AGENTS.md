@@ -41,7 +41,7 @@ Whenever the user asks to release a version (for example: **"发布 v0.1.0 版�
      - `git push origin main`
      - `git push origin <TAG>`
 4. **CI & Release Verification**:
-   - Pushing `v*` automatically triggers `.github/workflows/release.yml` on GitHub Actions (`macos-15`), which runs `cargo test --workspace`, builds `Gitty.app`, packages `Gitty-<TAG>-macos-arm64.dmg` + `.sha256`, and publishes the GitHub Release.
+   - Pushing `v*` automatically triggers `.github/workflows/release.yml` on GitHub Actions (`macos-15` + `windows-latest`), which runs `cargo test --workspace`, packages `Gitty-<TAG>-macos-arm64.dmg`, `Gitty-<TAG>-windows-x64-setup.exe`, `Gitty-<TAG>-windows-x64-portable.zip` + `.sha256`, and publishes them to the GitHub Release.
    - Report the pushed commit SHA, tag name, and direct links:
      - Actions: `https://github.com/iteron-me/gitty/actions`
      - Release: `https://github.com/iteron-me/gitty/releases/tag/<TAG>`

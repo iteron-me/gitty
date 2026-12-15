@@ -2,17 +2,18 @@
 
 # Gitty
 
-**A native macOS Git client modeled after the JetBrains Git workflow, built with Rust and GPUI.**
+**A native Git client for macOS & Windows modeled after the JetBrains Git workflow, built with Rust and GPUI.**
 
 English | [简体中文](README.zh-CN.md)
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](#installation)
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows)](#installation)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-orange?logo=rust)](#build-from-source)
 [![Release](https://img.shields.io/github/v/release/iteron-me/gitty?label=Release)](https://github.com/iteron-me/gitty/releases)
 
 </div>
 
-Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, Blame, Stash, and Git Log — into a standalone native macOS app powered by Metal GPU rendering, without the overhead of a full IDE or Electron.
+Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, Blame, Stash, and Git Log — into a standalone native desktop app powered by GPU rendering, without the overhead of a full IDE or Electron.
 
 ![Gitty Side-by-Side Diff (Dark & Light)](docs/screenshots/hero-split.png)
 
@@ -32,7 +33,7 @@ Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, B
 
 ## Installation
 
-### DMG (macOS Apple Silicon)
+### macOS (Apple Silicon)
 
 1. Download the latest `.dmg` from [GitHub Releases](https://github.com/iteron-me/gitty/releases) and drag **Gitty.app** to **Applications**.
 2. If macOS Gatekeeper warns on first launch (ad-hoc signed build), run:
@@ -41,10 +42,19 @@ Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, B
    ```
 3. **CLI (`gitty .`)**: Click the `>_` icon in the top-right bar to install the `gitty` command.
 
+### Windows (x64)
+
+1. Download and run `Gitty-v*-windows-x64-setup.exe` from [GitHub Releases](https://github.com/iteron-me/gitty/releases) (automatically adds `gitty` CLI to `PATH`), or extract the portable `.zip`.
+2. Requires [Git for Windows](https://git-scm.com/download/win) on `PATH`.
+
 ### Build from Source
 
-Requires Rust stable (`edition = "2024"`) and macOS 13+.
+Requires Rust stable (`edition = "2024"`).
 
 ```bash
+# macOS
 ./scripts/bundle_macos.sh && ./scripts/install.sh
+
+# Windows (PowerShell)
+./scripts/package_windows.ps1
 ```
