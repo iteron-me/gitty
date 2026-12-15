@@ -291,10 +291,15 @@ pub fn icon_button(
 
     let hover_bg = if active {
         theme.list_selected
-    } else if theme.is_dark {
-        theme.button_hover.opacity(0.65)
     } else {
         theme.button_hover
+    };
+    let active_bg = if active {
+        theme.list_selected
+    } else if theme.is_dark {
+        theme.border_strong
+    } else {
+        gpui::rgb(0xd6dce8).into()
     };
 
     div()
@@ -305,6 +310,7 @@ pub fn icon_button(
         .rounded(px(6.0))
         .bg(bg)
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .flex()
         .items_center()
         .justify_center()
@@ -341,10 +347,15 @@ pub fn header_icon_action_button(
     };
     let hover_bg = if active {
         theme.list_selected
-    } else if theme.is_dark {
-        theme.button_hover.opacity(0.65)
     } else {
         theme.button_hover
+    };
+    let active_bg = if active {
+        theme.list_selected
+    } else if theme.is_dark {
+        theme.border_strong
+    } else {
+        gpui::rgb(0xd6dce8).into()
     };
     let icon_fg = if active {
         theme.text_bright
@@ -362,6 +373,7 @@ pub fn header_icon_action_button(
         .rounded(px(6.0))
         .bg(bg)
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .flex()
         .items_center()
         .justify_center()

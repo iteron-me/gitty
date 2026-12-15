@@ -6650,6 +6650,11 @@ impl JetDiffApp {
         };
 
         let commit_focused = self.commit_input.focus_handle(cx).is_focused(window);
+        let commit_shortcut = if cfg!(target_os = "macos") {
+            "⌘↵"
+        } else {
+            "Ctrl↵"
+        };
         let commit_box = div()
             .w_full()
             .flex_shrink_0()
@@ -6664,7 +6669,7 @@ impl JetDiffApp {
             .child(
                 div()
                     .w_full()
-                    .rounded(px(6.0))
+                    .rounded(px(8.0))
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(if commit_focused {
@@ -6686,7 +6691,7 @@ impl JetDiffApp {
                             .id("amend-toggle")
                             .px(px(2.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded(px(5.0))
                             .hover(|s| s.bg(theme.list_hover))
                             .flex()
                             .items_center()
@@ -6751,15 +6756,16 @@ impl JetDiffApp {
                         div()
                             .id("btn-commit")
                             .flex_1()
-                            .h(px(30.0))
+                            .h(px(31.0))
                             .px(px(10.0))
-                            .rounded(px(6.0))
+                            .rounded(px(8.0))
                             .bg(theme.button_primary)
                             .hover(|s| s.bg(theme.button_primary_hover))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(6.0))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(gpui::white())
@@ -6778,15 +6784,25 @@ impl JetDiffApp {
                                     this.trigger_commit(false, window, cx);
                                 }),
                             )
-                            .child(if self.amend_checked { "Amend" } else { "Commit" }),
+                            .child(if self.amend_checked { "Amend" } else { "Commit" })
+                            .child(
+                                div()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(gpui::rgba(0xffffff24))
+                                    .text_size(px(10.0))
+                                    .text_color(gpui::rgba(0xffffffdc))
+                                    .child(commit_shortcut),
+                            ),
                     )
                     .child(
                         div()
                             .id("btn-commit-push")
                             .flex_1()
-                            .h(px(30.0))
+                            .h(px(31.0))
                             .px(px(10.0))
-                            .rounded(px(6.0))
+                            .rounded(px(8.0))
                             .bg(theme.button_bg)
                             .border_1()
                             .border_color(theme.border_strong)
@@ -6795,6 +6811,7 @@ impl JetDiffApp {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
@@ -6813,6 +6830,12 @@ impl JetDiffApp {
                                 cx.listener(|this, _, window, cx| {
                                     this.trigger_commit(true, window, cx);
                                 }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::PUSH)
+                                    .size(px(13.0))
+                                    .text_color(theme.git_added),
                             )
                             .child("Commit & Push"),
                     ),
