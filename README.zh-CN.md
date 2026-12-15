@@ -14,7 +14,7 @@
 
 Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Blame、Stash 与 Git Log）独立为轻量级原生 macOS 应用，基于 Metal GPU 渲染，无需启动重型 IDE 或 Electron。
 
-![Gitty 左右对照 Diff](docs/screenshots/diff-dark.png)
+![Gitty 左右对照 Diff（暗色 / 亮色模式）](docs/screenshots/hero-split.png)
 
 ## 特性
 
@@ -39,7 +39,7 @@ Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Bla
    ```bash
    xattr -cr /Applications/Gitty.app
    ```
-3. **命令行工具（`gitty .`）**：若未安装 CLI，打开 Gitty 后点击右上角 `>_` 图标即可自动安装，安装完成后图标消失。
+3. **命令行工具（`gitty .`）**：点击右上角 `>_` 图标即可一键安装 `gitty` 命令。
 
 ### 源码构建
 

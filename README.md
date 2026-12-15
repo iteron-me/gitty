@@ -14,7 +14,7 @@ English | [简体中文](README.zh-CN.md)
 
 Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, Blame, Stash, and Git Log — into a standalone native macOS app powered by Metal GPU rendering, without the overhead of a full IDE or Electron.
 
-![Gitty Side-by-Side Diff](docs/screenshots/diff-dark.png)
+![Gitty Side-by-Side Diff (Dark & Light)](docs/screenshots/hero-split.png)
 
 ## Features
 
@@ -39,7 +39,7 @@ Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, B
    ```bash
    xattr -cr /Applications/Gitty.app
    ```
-3. **CLI (`gitty .`)**: Click the `>_` icon in Gitty's top-right bar to install the `gitty` command automatically (the icon disappears once installed).
+3. **CLI (`gitty .`)**: Click the `>_` icon in the top-right bar to install the `gitty` command.
 
 ### Build from Source
 
