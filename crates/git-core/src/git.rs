@@ -850,6 +850,54 @@ pub fn fetch(repo_root: &Path) -> Result<String> {
     Ok("Fetched all remotes".to_string())
 }
 
+/// Switch to an existing local branch (`git checkout <branch>`).
+pub fn checkout_branch(repo_root: &Path, branch: &str) -> Result<()> {
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        bail!("invalid branch name: '{branch}'");
+    }
+    run_git_bytes(repo_root, &["checkout", branch], false)?;
+    Ok(())
+}
+
+/// Check out a remote branch (e.g. `origin/feature-x`): switches to existing local `feature-x`
+/// if present, otherwise creates a tracking local branch via `git checkout --track <remote>`.
+pub fn checkout_remote_branch(repo_root: &Path, remote_branch: &str) -> Result<String> {
+    let remote = remote_branch.trim();
+    if remote.is_empty() || remote.starts_with('-') {
+        bail!("invalid remote branch: '{remote}'");
+    }
+    let local_name = remote
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or(remote);
+    let local_exists = git_cmd(repo_root, true)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{local_name}"),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if local_exists {
+        run_git_bytes(repo_root, &["checkout", local_name], false)?;
+    } else {
+        run_git_bytes(repo_root, &["checkout", "--track", remote], false)?;
+    }
+    Ok(local_name.to_string())
+}
+
+/// Create and immediately switch to a new branch from HEAD (`git checkout -b <name>`).
+pub fn create_and_checkout_branch(repo_root: &Path, new_branch: &str) -> Result<()> {
+    let name = new_branch.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid branch name: '{name}'");
+    }
+    run_git_bytes(repo_root, &["checkout", "-b", name], false)?;
+    Ok(())
+}
+
 /// List local branches, remote branches, and tags for the Log view sidebar.
 pub fn list_branches(repo_root: &Path) -> Result<BranchList> {
     let current = run_git_string(repo_root, &["symbolic-ref", "--short", "HEAD"], true)
@@ -2152,5 +2200,21 @@ fn three() { println!(\"3-NEW\"); }
         stash_pop(root, "stash@{0}").unwrap();
         assert!(list_stashes(root).unwrap().is_empty());
         assert!(root.join("scratch.txt").exists());
+    }
+
+    #[test]
+    fn test_branch_create_and_checkout() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "initial"], false).unwrap();
+
+        let default_branch = repo_info(root).unwrap().branch;
+        create_and_checkout_branch(root, "feat/quick-checkout").unwrap();
+        assert_eq!(repo_info(root).unwrap().branch, "feat/quick-checkout");
+
+        checkout_branch(root, &default_branch).unwrap();
+        assert_eq!(repo_info(root).unwrap().branch, default_branch);
     }
 }

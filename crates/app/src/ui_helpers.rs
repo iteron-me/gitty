@@ -262,7 +262,7 @@ impl Render for GittyTooltip {
     }
 }
 
-/// Modern 26x24 crisp SVG icon button with instant hover tooltip and consistent active styling.
+/// Modern 27x25 crisp SVG icon button with instant hover feedback, tooltip, and consistent active styling.
 pub fn icon_button(
     id: impl Into<SharedString>,
     icon_svg: &'static [u8],
@@ -271,6 +271,8 @@ pub fn icon_button(
     shortcut: Option<&'static str>,
     theme: &JetBrainsDarkTheme,
 ) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let group: SharedString = format!("btn-{id}").into();
     let bg = if active {
         theme.list_selected
     } else {
@@ -281,9 +283,15 @@ pub fn icon_button(
     } else {
         theme.text_secondary
     };
+    let hover_fg = if active {
+        theme.border_focus
+    } else {
+        theme.text_bright
+    };
 
     div()
-        .id(id.into())
+        .id(id)
+        .group(group.clone())
         .w(px(27.0))
         .h(px(25.0))
         .rounded(px(6.0))
@@ -292,30 +300,37 @@ pub fn icon_button(
             s.bg(if active {
                 theme.list_selected
             } else {
-                theme.list_hover
+                theme.button_hover
             })
-            .text_color(theme.text_bright)
         })
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(fg)
         .tooltip(move |_window, cx| cx.new(|_| GittyTooltip::new(tooltip_label, shortcut)).into())
-        .child(svg().data(icon_svg).size(px(15.0)).text_color(fg))
+        .child(
+            svg()
+                .data(icon_svg)
+                .size(px(15.0))
+                .text_color(fg)
+                .group_hover(group, |s| s.text_color(hover_fg)),
+        )
 }
 
-/// Top-bar icon-only action button with optional subtle count badge (Pull / Push / Git Graph).
+/// Top-bar icon-only action button with optional subtle count badge and semantic icon tint (Pull / Push).
 #[allow(clippy::too_many_arguments)]
 pub fn header_icon_action_button(
     id: impl Into<SharedString>,
     icon_svg: &'static [u8],
     badge: Option<String>,
     active: bool,
+    icon_tint: Option<gpui::Hsla>,
     tooltip_label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
     theme: &JetBrainsDarkTheme,
 ) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let group: SharedString = format!("hdr-{id}").into();
     let tooltip_label: SharedString = tooltip_label.into();
     let bg = if active {
         theme.list_selected
@@ -330,11 +345,13 @@ pub fn header_icon_action_button(
     let icon_fg = if active {
         theme.text_bright
     } else {
-        theme.text_secondary
+        icon_tint.unwrap_or(theme.text_secondary)
     };
+    let hover_icon_fg = icon_tint.unwrap_or(theme.text_bright);
 
     let mut btn = div()
-        .id(id.into())
+        .id(id)
+        .group(group.clone())
         .h(px(26.0))
         .min_w(px(28.0))
         .px(px(6.0))
@@ -346,7 +363,12 @@ pub fn header_icon_action_button(
             s.bg(if active {
                 theme.list_selected
             } else {
-                theme.list_hover
+                theme.button_hover
+            })
+            .border_color(if active {
+                theme.border_focus
+            } else {
+                theme.border_strong
             })
         })
         .flex()
@@ -358,17 +380,23 @@ pub fn header_icon_action_button(
             let label = tooltip_label.clone();
             cx.new(move |_| GittyTooltip::new(label, shortcut)).into()
         })
-        .child(svg().data(icon_svg).size(px(15.5)).text_color(icon_fg));
+        .child(
+            svg()
+                .data(icon_svg)
+                .size(px(15.0))
+                .text_color(icon_fg)
+                .group_hover(group, |s| s.text_color(hover_icon_fg)),
+        );
 
     if let Some(count) = badge {
         btn = btn.child(
             div()
                 .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if active {
                     theme.text_bright
                 } else {
-                    theme.git_modified
+                    icon_tint.unwrap_or(theme.git_modified)
                 })
                 .child(count),
         );

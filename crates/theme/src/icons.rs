@@ -37,9 +37,10 @@ pub const MAXIMIZE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 
 pub const RESTORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 6.5H9.5V2.8"/><path d="M9.5 6.5L13.5 2.5"/><path d="M2.8 9.5h3.7v3.7"/><path d="M6.5 9.5L2.5 13.5"/></svg>"##;
 
-pub const PULL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.8v7.8"/><path d="M4.8 7.6L8 10.8l3.2-3.2"/><path d="M3 13.2h10"/></svg>"##;
+// Android Studio / JetBrains diagonal VCS arrows: Pull (↙) & Push (↗)
+pub const PULL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12.2 3.8L4 12"/><path d="M9.8 12H4V6.2"/></svg>"##;
 
-pub const PUSH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10.8V2.8"/><path d="M4.8 5.8L8 2.6l3.2 3.2"/><path d="M3 13.2h10"/></svg>"##;
+pub const PUSH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 12.2L12 4"/><path d="M6.2 4H12v5.8"/></svg>"##;
 
 pub const GIT_GRAPH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.2" cy="4.4" r="2.1"/><circle cx="11" cy="5.8" r="2.1"/><path d="M5.2 6.5v6.7"/><path d="M11 7.9v0.7a2.2 2.2 0 0 1-2.2 2.2H5.2"/></svg>"##;
 

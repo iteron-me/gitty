@@ -18,13 +18,14 @@ use jetdiff_diff_engine::{DiffOptions, SideRow, compute_diff};
 use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
     FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
-    WorktreeInfo, add_file_to_git, build_file_tree, collect_dir_keys, collect_node_paths,
-    commit_partial, compute_group_check_state, delete_file_from_repo, discover_repo_root,
-    discover_sub_repos, fetch, file_patch_text, git_blame, git_log, last_commit_message,
-    list_authors, list_branches, list_stashes, list_top_level_dirs, list_worktrees,
-    multi_commit_changed_files, pull, push, read_commit_diff_contents, read_stash_file_contents,
-    read_working_diff_contents, repo_info, revert_hunk_on_disk, rollback_file, stash_apply,
-    stash_changed_files, stash_drop, stash_pop, stash_push, status, write_working_file_on_disk,
+    WorktreeInfo, add_file_to_git, build_file_tree, checkout_branch, checkout_remote_branch,
+    collect_dir_keys, collect_node_paths, commit_partial, compute_group_check_state,
+    create_and_checkout_branch, delete_file_from_repo, discover_repo_root, discover_sub_repos,
+    fetch, file_patch_text, git_blame, git_log, last_commit_message, list_authors, list_branches,
+    list_stashes, list_top_level_dirs, list_worktrees, multi_commit_changed_files, pull, push,
+    read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents, repo_info,
+    revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
+    stash_push, status, write_working_file_on_disk,
 };
 use jetdiff_syntax::highlight_file;
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
@@ -228,6 +229,11 @@ pub struct JetDiffApp {
     repo_info: Option<RepoInfo>,
     worktrees: Vec<WorktreeInfo>,
     worktree_menu_open: bool,
+    branch_menu_open: bool,
+    branch_new_mode: bool,
+    branch_filter_input: Entity<TextInput>,
+    branch_new_input: Entity<TextInput>,
+    branch_scroll: ScrollHandle,
     /// Root repo (index 0) + all discovered Git submodules / nested `.git` sub-repositories.
     sub_repos: Vec<SubRepoInfo>,
     /// Changed files keyed by `repo_rel` (`""` for root repo, `"libs/im_sdk"` for sub-repo).
@@ -379,6 +385,7 @@ pub struct JetDiffApp {
     commit_blame_gen: u64,
     log_blame_gen: u64,
     auto_save_gen: u64,
+    live_hl_gen: u64,
     toast_gen: u64,
     toast_last_seen: Option<String>,
     suppress_watcher_until: Option<std::time::Instant>,
@@ -410,6 +417,8 @@ impl JetDiffApp {
         let log_author_input = cx.new(|cx| TextInput::new("Search users…", false, cx));
         let log_query_input = cx.new(|cx| TextInput::new("Text or hash…", false, cx));
         let log_path_input = cx.new(|cx| TextInput::new("Filter by path…", false, cx));
+        let branch_filter_input = cx.new(|cx| TextInput::new("Filter branches…", false, cx));
+        let branch_new_input = cx.new(|cx| TextInput::new("New branch name…", false, cx));
 
         let (saved_theme_pref, saved_recent_repos) = load_gitty_config();
         let theme_pref = opts.initial_theme.unwrap_or(saved_theme_pref);
@@ -517,6 +526,37 @@ impl JetDiffApp {
             ));
         }
 
+        subscriptions.push(cx.subscribe_in(
+            &branch_filter_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => cx.notify(),
+                TextInputEvent::Escape => {
+                    this.branch_menu_open = false;
+                    this.branch_new_mode = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &branch_new_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => {
+                    this.submit_create_branch(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.branch_new_mode = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Changed => cx.notify(),
+            },
+        ));
+
         let focus_handle = cx.focus_handle();
         let right_editor_focus = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -533,6 +573,11 @@ impl JetDiffApp {
             repo_info: None,
             worktrees: Vec::new(),
             worktree_menu_open: false,
+            branch_menu_open: false,
+            branch_new_mode: false,
+            branch_filter_input,
+            branch_new_input,
+            branch_scroll: ScrollHandle::new(),
             sub_repos: Vec::new(),
             sub_repo_files: HashMap::new(),
             sub_repo_trees: HashMap::new(),
@@ -668,6 +713,7 @@ impl JetDiffApp {
             commit_blame_gen: 0,
             log_blame_gen: 0,
             auto_save_gen: 0,
+            live_hl_gen: 0,
             toast_gen: 0,
             toast_last_seen: None,
             suppress_watcher_until: None,
@@ -1483,18 +1529,22 @@ impl JetDiffApp {
                 .background_executor()
                 .spawn(async move {
                     let pair = read_working_diff_contents(&root, &file)?;
-                    let diff = if pair.is_binary {
-                        compute_diff("", "", opts, &expanded)
+                    let (diff, left_hl, right_hl) = if pair.is_binary {
+                        (compute_diff("", "", opts, &expanded), Vec::new(), Vec::new())
                     } else {
-                        compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)
-                    };
-                    let (left_hl, right_hl) = if pair.is_binary {
-                        (Vec::new(), Vec::new())
-                    } else {
-                        (
-                            highlight_file(&pair.path, &pair.old_text),
-                            highlight_file(&pair.path, &pair.new_text),
-                        )
+                        std::thread::scope(|s| {
+                            let h_diff =
+                                s.spawn(|| compute_diff(&pair.old_text, &pair.new_text, opts, &expanded));
+                            let h_left = s.spawn(|| highlight_file(&pair.path, &pair.old_text));
+                            let h_right = s.spawn(|| highlight_file(&pair.path, &pair.new_text));
+                            (
+                                h_diff
+                                    .join()
+                                    .unwrap_or_else(|_| compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)),
+                                h_left.join().unwrap_or_default(),
+                                h_right.join().unwrap_or_default(),
+                            )
+                        })
                     };
                     anyhow::Ok(LoadedDiff::from_parts(
                         pair,
@@ -2382,6 +2432,142 @@ impl JetDiffApp {
         }
     }
 
+    fn checkout_local_branch_async(&mut self, branch: String, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        self.branch_menu_open = false;
+        self.branch_new_mode = false;
+        let label = branch.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Checking out {label}…"),
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { checkout_branch(&root, &branch) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Switched to branch {label}"),
+                        });
+                        app.suppress_watcher_until =
+                            Some(std::time::Instant::now() + Duration::from_millis(650));
+                        app.refresh_repo_async(true, cx);
+                        app.load_log_async(cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn checkout_remote_branch_async(&mut self, remote_branch: String, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        self.branch_menu_open = false;
+        self.branch_new_mode = false;
+        let label = remote_branch.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Checking out {label}…"),
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { checkout_remote_branch(&root, &remote_branch) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(local_name) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Switched to branch {local_name}"),
+                        });
+                        app.suppress_watcher_until =
+                            Some(std::time::Instant::now() + Duration::from_millis(650));
+                        app.refresh_repo_async(true, cx);
+                        app.load_log_async(cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_create_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let name = self.branch_new_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.branch_menu_open = false;
+        self.branch_new_mode = false;
+        self.branch_new_input.update(cx, |i, cx| i.clear(cx));
+        window.focus(&self.focus_handle, cx);
+
+        let label = name.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Creating branch {label}…"),
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { create_and_checkout_branch(&root, &name) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Created & switched to {label}"),
+                        });
+                        app.suppress_watcher_until =
+                            Some(std::time::Instant::now() + Duration::from_millis(650));
+                        app.refresh_repo_async(true, cx);
+                        app.load_log_async(cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn run_remote_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
         let Some(root) = self.repo_root.clone() else {
             return;
@@ -2606,9 +2792,39 @@ impl JetDiffApp {
             opts,
             &self.expanded_folds,
         ));
-        let new_hl = Arc::new(highlight_file(&loaded.pair.path, &new_text));
-        loaded.right_highlights = new_hl;
+        let path_for_hl = loaded.pair.path.clone();
+        let line_count = new_diff.new_line_count;
+        if line_count <= 220 {
+            let new_hl = Arc::new(highlight_file(&path_for_hl, &new_text));
+            loaded.right_highlights = new_hl;
+        }
         loaded.update_diff(new_diff);
+        if line_count > 220 {
+            let selected_key = self.selected_file_path.clone().unwrap_or_default();
+            self.live_hl_gen = self.live_hl_gen.wrapping_add(1);
+            let epoch = self.live_hl_gen;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(55))
+                    .await;
+                let hl = cx
+                    .background_executor()
+                    .spawn(async move { Arc::new(highlight_file(&path_for_hl, &new_text)) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.live_hl_gen != epoch {
+                        return;
+                    }
+                    if app.selected_file_path.as_deref() == Some(selected_key.as_str())
+                        && let Some(curr) = &mut app.diff_loaded
+                    {
+                        curr.right_highlights = hl;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.ensure_right_caret_visible();
         self.schedule_silent_auto_save(cx);
         cx.notify();
@@ -3590,18 +3806,22 @@ impl JetDiffApp {
                 .spawn(async move {
                     let pair =
                         read_commit_diff_contents(&root, base_ref.as_deref(), &target_ref, &file)?;
-                    let diff = if pair.is_binary {
-                        compute_diff("", "", opts, &expanded)
+                    let (diff, lhl, rhl) = if pair.is_binary {
+                        (compute_diff("", "", opts, &expanded), Vec::new(), Vec::new())
                     } else {
-                        compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)
-                    };
-                    let (lhl, rhl) = if pair.is_binary {
-                        (Vec::new(), Vec::new())
-                    } else {
-                        (
-                            highlight_file(&pair.path, &pair.old_text),
-                            highlight_file(&pair.path, &pair.new_text),
-                        )
+                        std::thread::scope(|s| {
+                            let h_diff =
+                                s.spawn(|| compute_diff(&pair.old_text, &pair.new_text, opts, &expanded));
+                            let h_left = s.spawn(|| highlight_file(&pair.path, &pair.old_text));
+                            let h_right = s.spawn(|| highlight_file(&pair.path, &pair.new_text));
+                            (
+                                h_diff
+                                    .join()
+                                    .unwrap_or_else(|_| compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)),
+                                h_left.join().unwrap_or_default(),
+                                h_right.join().unwrap_or_default(),
+                            )
+                        })
                     };
                     anyhow::Ok(LoadedDiff::from_parts(
                         pair,
@@ -4178,18 +4398,22 @@ impl JetDiffApp {
                 .spawn(async move {
                     let pair =
                         read_stash_file_contents(&stash.repo_root, &stash.entry.reference, &file)?;
-                    let diff = if pair.is_binary {
-                        compute_diff("", "", opts, &expanded)
+                    let (diff, lhl, rhl) = if pair.is_binary {
+                        (compute_diff("", "", opts, &expanded), Vec::new(), Vec::new())
                     } else {
-                        compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)
-                    };
-                    let (lhl, rhl) = if pair.is_binary {
-                        (Vec::new(), Vec::new())
-                    } else {
-                        (
-                            highlight_file(&pair.path, &pair.old_text),
-                            highlight_file(&pair.path, &pair.new_text),
-                        )
+                        std::thread::scope(|s| {
+                            let h_diff =
+                                s.spawn(|| compute_diff(&pair.old_text, &pair.new_text, opts, &expanded));
+                            let h_left = s.spawn(|| highlight_file(&pair.path, &pair.old_text));
+                            let h_right = s.spawn(|| highlight_file(&pair.path, &pair.new_text));
+                            (
+                                h_diff
+                                    .join()
+                                    .unwrap_or_else(|_| compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)),
+                                h_left.join().unwrap_or_default(),
+                                h_right.join().unwrap_or_default(),
+                            )
+                        })
                     };
                     anyhow::Ok(LoadedDiff::from_parts(
                         pair,
@@ -4486,7 +4710,7 @@ impl JetDiffApp {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.list_hover))
+                    .hover(|s| s.bg(theme.button_hover))
                     .tooltip(|_, cx| {
                         cx.new(|_| {
                             crate::ui_helpers::GittyTooltip::new(
@@ -4536,7 +4760,7 @@ impl JetDiffApp {
                         .h(px(22.0))
                         .px(px(6.0))
                         .rounded(px(5.0))
-                        .hover(|s| s.bg(theme.list_hover).text_color(theme.text_secondary))
+                        .hover(|s| s.bg(theme.button_hover).text_color(theme.text_bright))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -4698,14 +4922,19 @@ impl JetDiffApp {
                         .child("Gitty"),
                 );
 
-            return div()
-                .id("gitty-titlebar")
+            let drag_spacer = div()
+                .id("gitty-titlebar-drag-welcome")
+                .flex_1()
+                .h_full()
                 .window_control_area(WindowControlArea::Drag)
                 .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
                     if ev.click_count >= 2 {
                         window.titlebar_double_click();
                     }
-                })
+                });
+
+            return div()
+                .id("gitty-titlebar")
                 .h(px(metrics::TOP_BAR_HEIGHT))
                 .w_full()
                 .flex_shrink_0()
@@ -4714,8 +4943,8 @@ impl JetDiffApp {
                 .border_color(theme.border)
                 .flex()
                 .items_center()
-                .justify_between()
                 .child(left_empty)
+                .child(drag_spacer)
                 .child(right)
                 .into_any_element();
         }
@@ -4772,78 +5001,139 @@ impl JetDiffApp {
             "Git Pull".to_string()
         };
 
-        // Left: macOS traffic-light margin + repo/branch switcher (also lets you switch Recent Repos / Open…)
+        // Left: macOS traffic-light margin + distinct Repo switcher & Branch checkout switcher
         let left_pad = if cfg!(target_os = "macos") { 76.0 } else { 12.0 };
         let mut left = div()
             .pl(px(left_pad))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(4.0))
             .min_w_0();
 
-        left = left.child(
-            div()
-                .id("worktree-switcher-btn")
-                .h(px(24.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
-                .bg(if self.worktree_menu_open {
-                    theme.surface_elevated
-                } else {
-                    gpui::transparent_black()
-                })
-                .hover(|s| s.bg(theme.list_hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .tooltip(|_, cx| {
-                    cx.new(|_| {
-                        crate::ui_helpers::GittyTooltip::new("Switch / Open Repository", Some("⌘O"))
+        left = left
+            .child(
+                div()
+                    .id("worktree-switcher-btn")
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(if self.worktree_menu_open {
+                        theme.button_hover
+                    } else {
+                        gpui::transparent_black()
                     })
-                    .into()
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.worktree_menu_open = !this.worktree_menu_open;
-                        this.context_menu = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    svg()
-                        .data(icons::BRANCH)
-                        .size(px(13.5))
-                        .text_color(theme.border_focus),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_bright)
-                        .child(active_name),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child("/"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.badge_branch_fg)
-                        .child(branch_name),
-                )
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(theme.text_muted)
-                        .child("▾"),
-                ),
-        );
+                    .hover(|s| s.bg(theme.button_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::ui_helpers::GittyTooltip::new(
+                                "Switch / Open Repository",
+                                Some("⌘O"),
+                            )
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.worktree_menu_open = !this.worktree_menu_open;
+                            this.branch_menu_open = false;
+                            this.branch_new_mode = false;
+                            this.context_menu = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::FOLDER)
+                            .size(px(13.5))
+                            .text_color(theme.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_bright)
+                            .child(active_name),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::CHEVRON_DOWN)
+                            .size(px(11.0))
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.border_strong)
+                    .child("/"),
+            )
+            .child(
+                div()
+                    .id("branch-switcher-btn")
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(if self.branch_menu_open {
+                        theme.button_hover
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme.button_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::ui_helpers::GittyTooltip::new(
+                                "Git Branches (Checkout / New Branch)",
+                                None,
+                            )
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.branch_menu_open = !this.branch_menu_open;
+                            this.branch_new_mode = false;
+                            this.worktree_menu_open = false;
+                            this.context_menu = None;
+                            if this.branch_menu_open {
+                                this.branch_filter_input.update(cx, |i, cx| i.clear(cx));
+                                let fh = this.branch_filter_input.focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::BRANCH)
+                            .size(px(13.5))
+                            .text_color(theme.border_focus),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.badge_branch_fg)
+                            .child(branch_name),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::CHEVRON_DOWN)
+                            .size(px(11.0))
+                            .text_color(theme.text_muted),
+                    ),
+            );
 
         // Quick worktree pills ONLY when linked worktrees exist
         if self.worktrees.len() > 1 {
@@ -5043,15 +5333,16 @@ impl JetDiffApp {
             );
 
         left = left
-            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(theme.border))
             .child(view_switcher)
-            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(theme.border))
             .child(
                 header_icon_action_button(
                     "top-pull",
                     icons::PULL,
                     pull_badge,
                     false,
+                    Some(theme.git_modified),
                     pull_tooltip,
                     None,
                     &theme,
@@ -5070,6 +5361,7 @@ impl JetDiffApp {
                     icons::PUSH,
                     push_badge,
                     false,
+                    Some(theme.git_added),
                     push_tooltip,
                     None,
                     &theme,
@@ -5083,14 +5375,21 @@ impl JetDiffApp {
                 ),
             );
 
-        div()
-            .id("gitty-titlebar")
+        // Dedicated drag spacer between left & right controls so macOS WindowControlArea::Drag
+        // never swallows hover or pointer feedback on interactive titlebar buttons!
+        let drag_spacer = div()
+            .id("gitty-titlebar-drag")
+            .flex_1()
+            .h_full()
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
                 if ev.click_count >= 2 {
                     window.titlebar_double_click();
                 }
-            })
+            });
+
+        div()
+            .id("gitty-titlebar")
             .h(px(metrics::TOP_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
@@ -5099,8 +5398,8 @@ impl JetDiffApp {
             .border_color(theme.border)
             .flex()
             .items_center()
-            .justify_between()
             .child(left)
+            .child(drag_spacer)
             .child(right)
             .into_any_element()
     }
@@ -8350,6 +8649,359 @@ impl JetDiffApp {
         )
     }
 
+    fn render_branch_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.branch_menu_open {
+            return None;
+        }
+        let theme = self.theme;
+        let query = self
+            .branch_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_ascii_lowercase();
+        let current_branch = self
+            .repo_info
+            .as_ref()
+            .map(|i| i.branch.as_str())
+            .unwrap_or("");
+
+        let local_branches: Vec<&String> = self
+            .branches
+            .local
+            .iter()
+            .filter(|b| query.is_empty() || b.to_ascii_lowercase().contains(&query))
+            .collect();
+        let remote_branches: Vec<&String> = self
+            .branches
+            .remote
+            .iter()
+            .filter(|b| {
+                !b.ends_with("/HEAD")
+                    && (query.is_empty() || b.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
+
+        let mut list_items: Vec<AnyElement> = Vec::new();
+
+        // Action row: + New Branch… (or inline input when active)
+        if self.branch_new_mode {
+            list_items.push(
+                div()
+                    .mx(px(6.0))
+                    .my(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().flex_1().child(self.branch_new_input.clone()))
+                    .child(
+                        div()
+                            .id("branch-create-confirm")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(theme.button_primary)
+                            .hover(|s| s.bg(theme.button_primary_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_create_branch(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Create"),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            list_items.push(
+                div()
+                    .id("branch-new-trigger")
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(theme.button_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.branch_new_mode = true;
+                            this.branch_new_input.update(cx, |i, cx| i.clear(cx));
+                            let fh = this.branch_new_input.focus_handle(cx);
+                            window.focus(&fh, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::ADD_VCS)
+                            .size(px(13.0))
+                            .text_color(theme.border_focus),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_bright)
+                            .child("New Branch…"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        list_items.push(
+            div()
+                .h(px(1.0))
+                .my(px(4.0))
+                .mx(px(6.0))
+                .bg(theme.border)
+                .into_any_element(),
+        );
+
+        // Local branches
+        if !local_branches.is_empty() {
+            list_items.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child(format!("LOCAL ({})", local_branches.len()))
+                    .into_any_element(),
+            );
+            for (bi, br) in local_branches.into_iter().enumerate() {
+                let is_cur = br.as_str() == current_branch;
+                let branch_owned = br.clone();
+                list_items.push(
+                    div()
+                        .id(SharedString::from(format!("branch-local-{bi}")))
+                        .mx(px(4.0))
+                        .px(px(8.0))
+                        .py(px(5.5))
+                        .rounded(px(5.0))
+                        .bg(if is_cur {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| {
+                            s.bg(if is_cur {
+                                theme.list_selected
+                            } else {
+                                theme.button_hover
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if !is_cur {
+                                    this.checkout_local_branch_async(branch_owned.clone(), cx);
+                                } else {
+                                    this.branch_menu_open = false;
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(
+                                    svg()
+                                        .data(icons::BRANCH)
+                                        .size(px(12.5))
+                                        .text_color(if is_cur {
+                                            theme.border_focus
+                                        } else {
+                                            theme.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(if is_cur {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_cur {
+                                            theme.text_bright
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(br.clone()),
+                                ),
+                        )
+                        .when(is_cur, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.border_focus)
+                                    .child("HEAD"),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // Remote branches
+        if !remote_branches.is_empty() {
+            list_items.push(
+                div()
+                    .h(px(1.0))
+                    .my(px(4.0))
+                    .mx(px(6.0))
+                    .bg(theme.border)
+                    .into_any_element(),
+            );
+            list_items.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child(format!("REMOTE ({})", remote_branches.len()))
+                    .into_any_element(),
+            );
+            for (ri, rbr) in remote_branches.into_iter().take(60).enumerate() {
+                let remote_owned = rbr.clone();
+                list_items.push(
+                    div()
+                        .id(SharedString::from(format!("branch-remote-{ri}")))
+                        .mx(px(4.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(theme.button_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.checkout_remote_branch_async(remote_owned.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::BRANCH)
+                                .size(px(12.0))
+                                .text_color(theme.badge_remote_fg),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_secondary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(rbr.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let left_offset = if cfg!(target_os = "macos") { 172.0 } else { 112.0 };
+        let panel = div()
+            .id("branch-switcher-panel")
+            .absolute()
+            .top(px(metrics::TOP_BAR_HEIGHT + 2.0))
+            .left(px(left_offset))
+            .w(px(310.0))
+            .max_h(px(420.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(6.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(div().flex_1().child(self.branch_filter_input.clone()))
+                    .child(
+                        icon_button(
+                            "branch-menu-fetch",
+                            icons::REFRESH,
+                            false,
+                            "Fetch All Remotes",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.run_remote_action("fetch", cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("branch-switcher-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.branch_scroll)
+                    .flex()
+                    .flex_col()
+                    .children(list_items),
+            );
+
+        Some(
+            div()
+                .id("branch-switcher-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.branch_menu_open = false;
+                        this.branch_new_mode = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
     fn render_stash_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.stash_dialog_open {
             return None;
@@ -9178,6 +9830,9 @@ impl Render for JetDiffApp {
                     this.log_open_filter_menu = None;
                 } else if this.worktree_menu_open {
                     this.worktree_menu_open = false;
+                } else if this.branch_menu_open {
+                    this.branch_menu_open = false;
+                    this.branch_new_mode = false;
                 } else if this.diff_search_open {
                     this.diff_search_open = false;
                     window.focus(&this.focus_handle, cx);
@@ -9251,6 +9906,9 @@ impl Render for JetDiffApp {
 
         if let Some(dropdown) = self.render_worktree_dropdown(cx) {
             root = root.child(dropdown);
+        }
+        if let Some(branch_dropdown) = self.render_branch_dropdown(cx) {
+            root = root.child(branch_dropdown);
         }
         if let Some(ctx_menu) = self.render_context_menu(window, cx) {
             root = root.child(ctx_menu);
