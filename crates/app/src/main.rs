@@ -14,9 +14,10 @@ mod watcher;
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+use gpui::point;
 use gpui::{
-    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px,
-    size,
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use jetdiff_theme::register_embedded_fonts;
 

@@ -8874,10 +8874,10 @@ fn install_gitty_cli() -> anyhow::Result<CliInstallOutcome> {
             .map(PathBuf::from)
             .unwrap_or_else(|| exe_dir.to_path_buf());
         let updated = add_dir_to_windows_user_path(&bin_dir)?;
-        return Ok(CliInstallOutcome {
+        Ok(CliInstallOutcome {
             dest: gitty_src,
             updated_shell_profile: updated,
-        });
+        })
     }
 
     #[cfg(not(target_os = "windows"))]
