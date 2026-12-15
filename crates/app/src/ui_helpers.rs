@@ -312,10 +312,11 @@ pub fn header_icon_action_button(
     icon_svg: &'static [u8],
     badge: Option<String>,
     active: bool,
-    tooltip_label: &'static str,
+    tooltip_label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
     theme: &JetBrainsDarkTheme,
 ) -> Stateful<Div> {
+    let tooltip_label: SharedString = tooltip_label.into();
     let bg = if active {
         theme.list_selected
     } else {
@@ -353,7 +354,10 @@ pub fn header_icon_action_button(
         .justify_center()
         .gap(px(4.0))
         .cursor_pointer()
-        .tooltip(move |_window, cx| cx.new(|_| GittyTooltip::new(tooltip_label, shortcut)).into())
+        .tooltip(move |_window, cx| {
+            let label = tooltip_label.clone();
+            cx.new(move |_| GittyTooltip::new(label, shortcut)).into()
+        })
         .child(svg().data(icon_svg).size(px(15.5)).text_color(icon_fg));
 
     if let Some(count) = badge {

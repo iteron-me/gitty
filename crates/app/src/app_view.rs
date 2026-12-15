@@ -369,6 +369,7 @@ pub struct JetDiffApp {
     // Async generation counters (prevent stale background updates)
     open_gen: u64,
     status_gen: u64,
+    meta_gen: u64,
     authors_gen: u64,
     diff_gen: u64,
     log_gen: u64,
@@ -657,6 +658,7 @@ impl JetDiffApp {
             context_menu: None,
             open_gen: 0,
             status_gen: 0,
+            meta_gen: 0,
             authors_gen: 0,
             diff_gen: 0,
             log_gen: 0,
@@ -1106,7 +1108,7 @@ impl JetDiffApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                if app.status_gen != epoch {
+                if app.meta_gen != epoch {
                     return;
                 }
                 app.apply_sub_repo_status_updates(updates, reload_selected_diff, cx);
@@ -1188,8 +1190,8 @@ impl JetDiffApp {
         };
         let log_repo_rel = self.log_repo_rel.clone();
         let need_authors = self.log_authors.is_empty() || self.active_view == ActiveView::Log;
-        self.status_gen = self.status_gen.wrapping_add(1);
-        let epoch = self.status_gen;
+        self.meta_gen = self.meta_gen.wrapping_add(1);
+        let epoch = self.meta_gen;
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1296,7 +1298,7 @@ impl JetDiffApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                if app.status_gen != epoch {
+                if app.meta_gen != epoch {
                     return;
                 }
                 match result {
@@ -2384,41 +2386,172 @@ impl JetDiffApp {
         let Some(root) = self.repo_root.clone() else {
             return;
         };
+        let sub_repos = self.sub_repos.clone();
+        let targets: Vec<SubRepoInfo> = if sub_repos.len() > 1 {
+            match action {
+                "push" => {
+                    // Bottom-up order: push sub-repositories with unpushed commits FIRST, then root repo.
+                    let mut ahead_repos: Vec<SubRepoInfo> = sub_repos
+                        .iter()
+                        .filter(|r| !r.is_root && r.ahead > 0)
+                        .cloned()
+                        .collect();
+                    if let Some(root_sr) = sub_repos.iter().find(|r| r.is_root && r.ahead > 0) {
+                        ahead_repos.push(root_sr.clone());
+                    }
+                    if ahead_repos.is_empty() {
+                        // Fallback when branch has no upstream yet: push root repo.
+                        sub_repos
+                            .iter()
+                            .filter(|r| r.is_root)
+                            .cloned()
+                            .collect()
+                    } else {
+                        ahead_repos
+                    }
+                }
+                "pull" => {
+                    let is_on_branch =
+                        |r: &SubRepoInfo| !r.branch.starts_with("detached@") && r.branch != "HEAD";
+                    let behind_repos: Vec<SubRepoInfo> = sub_repos
+                        .iter()
+                        .filter(|r| r.behind > 0 && is_on_branch(r))
+                        .cloned()
+                        .collect();
+                    if behind_repos.is_empty() {
+                        sub_repos
+                            .into_iter()
+                            .filter(|r| is_on_branch(r))
+                            .collect()
+                    } else {
+                        behind_repos
+                    }
+                }
+                _ => sub_repos,
+            }
+        } else {
+            vec![SubRepoInfo {
+                rel_path: String::new(),
+                name: root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo")
+                    .to_string(),
+                root: root.clone(),
+                branch: self
+                    .repo_info
+                    .as_ref()
+                    .map(|i| i.branch.clone())
+                    .unwrap_or_default(),
+                ahead: self.repo_info.as_ref().map(|i| i.ahead).unwrap_or(0),
+                behind: self.repo_info.as_ref().map(|i| i.behind).unwrap_or(0),
+                is_root: true,
+            }]
+        };
+
+        let running_msg = if targets.len() > 1 {
+            format!("Running git {action} across {} repos…", targets.len())
+        } else {
+            format!("Running git {action}…")
+        };
         self.status_banner = Some(StatusBanner {
             is_error: false,
-            message: format!("Running git {action}…"),
+            message: running_msg,
         });
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let outcomes = cx
                 .background_executor()
                 .spawn(async move {
-                    match action {
-                        "fetch" => fetch(&root),
-                        "pull" => pull(&root),
-                        "push" => push(&root),
-                        _ => Ok(String::new()),
+                    let mut pushed_rels: Vec<String> = Vec::new();
+                    let mut ok_names: Vec<String> = Vec::new();
+                    let mut ok_msgs: Vec<String> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+
+                    for sr in &targets {
+                        let res = match action {
+                            "fetch" => fetch(&sr.root),
+                            "pull" => pull(&sr.root),
+                            "push" => push(&sr.root),
+                            _ => Ok(String::new()),
+                        };
+                        match res {
+                            Ok(msg) => {
+                                pushed_rels.push(sr.rel_path.clone());
+                                ok_names.push(sr.name.clone());
+                                ok_msgs.push(msg);
+                            }
+                            Err(err) => {
+                                errors.push(format!("{}: {err}", sr.name));
+                            }
+                        }
                     }
+                    (pushed_rels, ok_names, ok_msgs, errors)
                 })
                 .await;
+
             let _ = this.update(cx, |app, cx| {
-                match res {
-                    Ok(msg) => {
-                        app.status_banner = Some(StatusBanner {
-                            is_error: false,
-                            message: msg,
-                        });
-                        app.refresh_repo_async(false, cx);
-                        app.load_log_async(cx);
+                let (done_rels, ok_names, ok_msgs, errors) = outcomes;
+                if action == "push" && !done_rels.is_empty() {
+                    // Optimistically clear `ahead` on repos that succeeded so the badge disappears immediately.
+                    for sr in &mut app.sub_repos {
+                        if done_rels.contains(&sr.rel_path) {
+                            sr.ahead = 0;
+                        }
                     }
-                    Err(err) => {
-                        app.status_banner = Some(StatusBanner {
-                            is_error: true,
-                            message: err.to_string(),
-                        });
+                    if done_rels.iter().any(|r| r.is_empty())
+                        && let Some(info) = &mut app.repo_info
+                    {
+                        info.ahead = 0;
+                    }
+                } else if action == "pull" && !done_rels.is_empty() {
+                    for sr in &mut app.sub_repos {
+                        if done_rels.contains(&sr.rel_path) {
+                            sr.behind = 0;
+                        }
+                    }
+                    if done_rels.iter().any(|r| r.is_empty())
+                        && let Some(info) = &mut app.repo_info
+                    {
+                        info.behind = 0;
                     }
                 }
+
+                if errors.is_empty() {
+                    let message = if ok_names.len() > 1 {
+                        let verb = match action {
+                            "push" => "Pushed",
+                            "pull" => "Pulled",
+                            _ => "Fetched",
+                        };
+                        format!("{verb} {} repos ({})", ok_names.len(), ok_names.join(", "))
+                    } else {
+                        ok_msgs
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| format!("git {action} completed"))
+                    };
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message,
+                    });
+                } else {
+                    let prefix = if !ok_names.is_empty() {
+                        format!("Succeeded ({}), failed: ", ok_names.join(", "))
+                    } else {
+                        String::new()
+                    };
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("{prefix}{}", errors.join(" | ")),
+                    });
+                }
+
+                app.suppress_watcher_until =
+                    Some(std::time::Instant::now() + Duration::from_millis(650));
+                app.refresh_repo_async(false, cx);
+                app.load_log_async(cx);
                 cx.notify();
             });
         })
@@ -4341,6 +4474,55 @@ impl JetDiffApp {
             .gap(px(5.0))
             .flex_shrink_0();
 
+        if !self.cli_installed {
+            right = right.child(
+                div()
+                    .id("top-install-cli")
+                    .relative()
+                    .w(px(26.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::ui_helpers::GittyTooltip::new(
+                                "Install `gitty` CLI (click to enable `gitty .` in terminal)",
+                                None,
+                            )
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.install_cli_command(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::TERMINAL)
+                            .size(px(14.5))
+                            .text_color(theme.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .right(px(3.0))
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(theme.border_focus),
+                    ),
+            );
+        }
+        right = right.child(theme_btn);
+
         match &self.update_state {
             UpdateState::Idle => {
                 let ver_label = format!("v{}", crate::updater::CURRENT_VERSION);
@@ -4500,55 +4682,6 @@ impl JetDiffApp {
             }
         }
 
-        if !self.cli_installed {
-            right = right.child(
-                div()
-                    .id("top-install-cli")
-                    .relative()
-                    .w(px(26.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.list_hover))
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            crate::ui_helpers::GittyTooltip::new(
-                                "Install `gitty` CLI (click to enable `gitty .` in terminal)",
-                                None,
-                            )
-                        })
-                        .into()
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.install_cli_command(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        svg()
-                            .data(icons::TERMINAL)
-                            .size(px(14.5))
-                            .text_color(theme.text_secondary),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(3.0))
-                            .right(px(3.0))
-                            .w(px(5.0))
-                            .h(px(5.0))
-                            .rounded_full()
-                            .bg(theme.border_focus),
-                    ),
-            );
-        }
-        right = right.child(theme_btn);
-
         // Welcome mode (no repository open yet): clean minimal titlebar
         if self.repo_root.is_none() {
             let left_pad = if cfg!(target_os = "macos") { 78.0 } else { 14.0 };
@@ -4600,8 +4733,44 @@ impl JetDiffApp {
             .as_ref()
             .map(|i| i.branch.clone())
             .unwrap_or_default();
-        let ahead = self.repo_info.as_ref().map(|i| i.ahead).unwrap_or(0);
-        let behind = self.repo_info.as_ref().map(|i| i.behind).unwrap_or(0);
+        let ahead: usize = if self.sub_repos.is_empty() {
+            self.repo_info.as_ref().map(|i| i.ahead).unwrap_or(0)
+        } else {
+            self.sub_repos.iter().map(|r| r.ahead).sum()
+        };
+        let behind: usize = if self.sub_repos.is_empty() {
+            self.repo_info.as_ref().map(|i| i.behind).unwrap_or(0)
+        } else {
+            self.sub_repos.iter().map(|r| r.behind).sum()
+        };
+
+        let push_tooltip: String = if self.sub_repos.len() > 1 && ahead > 0 {
+            let parts: Vec<String> = self
+                .sub_repos
+                .iter()
+                .filter(|r| r.ahead > 0)
+                .map(|r| format!("{}: {}", r.name, r.ahead))
+                .collect();
+            format!("Git Push · {} unpushed ({})", ahead, parts.join(", "))
+        } else if ahead > 0 {
+            format!("Git Push · {ahead} unpushed")
+        } else {
+            "Git Push".to_string()
+        };
+
+        let pull_tooltip: String = if self.sub_repos.len() > 1 && behind > 0 {
+            let parts: Vec<String> = self
+                .sub_repos
+                .iter()
+                .filter(|r| r.behind > 0)
+                .map(|r| format!("{}: {}", r.name, r.behind))
+                .collect();
+            format!("Git Pull · {} behind ({})", behind, parts.join(", "))
+        } else if behind > 0 {
+            format!("Git Pull · {behind} behind")
+        } else {
+            "Git Pull".to_string()
+        };
 
         // Left: macOS traffic-light margin + repo/branch switcher (also lets you switch Recent Repos / Open…)
         let left_pad = if cfg!(target_os = "macos") { 76.0 } else { 12.0 };
@@ -4883,7 +5052,7 @@ impl JetDiffApp {
                     icons::PULL,
                     pull_badge,
                     false,
-                    "Git Pull",
+                    pull_tooltip,
                     None,
                     &theme,
                 )
@@ -4901,7 +5070,7 @@ impl JetDiffApp {
                     icons::PUSH,
                     push_badge,
                     false,
-                    "Git Push",
+                    push_tooltip,
                     None,
                     &theme,
                 )

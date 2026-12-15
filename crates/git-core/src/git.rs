@@ -1198,9 +1198,13 @@ pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
         .and_then(|n| n.to_str())
         .unwrap_or("repo")
         .to_string();
-    let root_branch = repo_info(&canonical_root)
-        .map(|i| i.branch)
-        .unwrap_or_else(|_| "HEAD".to_string());
+    let root_meta = repo_info(&canonical_root).ok();
+    let root_branch = root_meta
+        .as_ref()
+        .map(|i| i.branch.clone())
+        .unwrap_or_else(|| "HEAD".to_string());
+    let root_ahead = root_meta.as_ref().map(|i| i.ahead).unwrap_or(0);
+    let root_behind = root_meta.as_ref().map(|i| i.behind).unwrap_or(0);
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     seen.insert(canonical_root.clone());
@@ -1210,6 +1214,8 @@ pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
         name: root_name,
         root: canonical_root.clone(),
         branch: root_branch,
+        ahead: root_ahead,
+        behind: root_behind,
         is_root: true,
     }];
 
@@ -1289,14 +1295,20 @@ pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
         if !seen.insert(canon.clone()) {
             continue;
         }
-        let branch = repo_info(&canon)
-            .map(|i| i.branch)
-            .unwrap_or_else(|_| "HEAD".to_string());
+        let sub_meta = repo_info(&canon).ok();
+        let branch = sub_meta
+            .as_ref()
+            .map(|i| i.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let ahead = sub_meta.as_ref().map(|i| i.ahead).unwrap_or(0);
+        let behind = sub_meta.as_ref().map(|i| i.behind).unwrap_or(0);
         repos.push(SubRepoInfo {
             name: rel.clone(),
             rel_path: rel,
             root: canon,
             branch,
+            ahead,
+            behind,
             is_root: false,
         });
     }

@@ -199,6 +199,8 @@ pub struct SubRepoInfo {
     pub root: PathBuf,
     /// Current branch name (or short HEAD).
     pub branch: String,
+    pub ahead: usize,
+    pub behind: usize,
     pub is_root: bool,
 }
 
