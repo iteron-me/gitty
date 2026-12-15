@@ -10,6 +10,7 @@ mod ipc;
 mod log_pane;
 mod text_input;
 mod ui_helpers;
+mod updater;
 mod watcher;
 
 use std::path::PathBuf;

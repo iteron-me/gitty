@@ -205,6 +205,14 @@ struct StatusBanner {
     message: String,
 }
 
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Available(crate::updater::UpdateRelease),
+    Downloading(crate::updater::UpdateRelease),
+    Ready(crate::updater::PreparedUpdate),
+}
+
 pub struct JetDiffApp {
     focus_handle: FocusHandle,
     theme: JetBrainsDarkTheme,
@@ -312,6 +320,7 @@ pub struct JetDiffApp {
     /// Undo stack for instant one-click hunk reverts: `(repo_root, file_key, rel_path, previous_disk_text)`.
     hunk_revert_undo: Vec<(PathBuf, String, String, String)>,
     cli_installed: bool,
+    update_state: UpdateState,
 
     // Log View State
     show_branches_panel: bool,
@@ -600,6 +609,7 @@ impl JetDiffApp {
             log_right_origin_x: Rc::new(Cell::new(0.0)),
             hunk_revert_undo: Vec::new(),
             cli_installed: is_gitty_cli_installed(),
+            update_state: UpdateState::Idle,
             show_branches_panel: true,
             log_repo_rel: String::new(),
             branches: BranchList {
@@ -721,6 +731,7 @@ impl JetDiffApp {
         if let Some(p) = opts.initial_path {
             app.open_repository_path(p, cx);
         }
+        app.schedule_update_check(cx);
         app
     }
 
@@ -4172,6 +4183,90 @@ impl JetDiffApp {
         .detach();
     }
 
+    fn schedule_update_check(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Wait briefly after startup so initial UI paint & repo load stay instant.
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_update() })
+                .await;
+            if let Ok(Some(release)) = res {
+                let _ = this.update(cx, |app, cx| {
+                    if matches!(app.update_state, UpdateState::Idle) {
+                        app.update_state = UpdateState::Available(release);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_update_download_async(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = self.update_state.clone() else {
+            return;
+        };
+        let tag = release.tag.clone();
+        self.update_state = UpdateState::Downloading(release.clone());
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Downloading Gitty {tag}…"),
+        });
+        cx.notify();
+
+        let fallback_release = release.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::updater::download_and_prepare_update(&release) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(prepared) => {
+                        let ready_tag = prepared.tag.clone();
+                        app.update_state = UpdateState::Ready(prepared);
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!(
+                                "Gitty {ready_tag} ready — click Restart to install"
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        app.update_state = UpdateState::Available(fallback_release);
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("Update failed: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Ready(prepared) = self.update_state.clone() else {
+            return;
+        };
+        match crate::updater::spawn_apply_and_restart(&prepared, self.repo_root.as_deref()) {
+            Ok(()) => {
+                cx.quit();
+            }
+            Err(err) => {
+                self.status_banner = Some(StatusBanner {
+                    is_error: true,
+                    message: format!("Restart update failed: {err}"),
+                });
+                cx.notify();
+            }
+        }
+    }
+
     // ─── Top Bar Rendering ───────────────────────────────────────────────────
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4196,8 +4291,121 @@ impl JetDiffApp {
             .pr(px(12.0))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .flex_shrink_0();
+
+        match &self.update_state {
+            UpdateState::Idle => {}
+            UpdateState::Available(release) => {
+                let tag = release.tag.clone();
+                let tip = format!(
+                    "Update available: {} (current v{}) — Click to download & install",
+                    release.tag,
+                    crate::updater::CURRENT_VERSION
+                );
+                right = right.child(
+                    div()
+                        .id("top-update-available")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(11.0))
+                        .bg(theme.border_focus.opacity(0.15))
+                        .border_1()
+                        .border_color(theme.border_focus.opacity(0.40))
+                        .hover(|s| s.bg(theme.border_focus.opacity(0.26)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.border_focus)
+                        .tooltip(move |_, cx| {
+                            let tip_text = tip.clone();
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip_text, None))
+                                .into()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.start_update_download_async(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::PULL)
+                                .size(px(12.0))
+                                .text_color(theme.border_focus),
+                        )
+                        .child(tag),
+                );
+            }
+            UpdateState::Downloading(release) => {
+                let tip = format!("Downloading & verifying {}…", release.tag);
+                right = right.child(
+                    div()
+                        .id("top-update-downloading")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(11.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .tooltip(move |_, cx| {
+                            let tip_text = tip.clone();
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip_text, None))
+                                .into()
+                        })
+                        .child("Updating…"),
+                );
+            }
+            UpdateState::Ready(prepared) => {
+                let tip = format!("Restart Gitty to finish installing {}", prepared.tag);
+                right = right.child(
+                    div()
+                        .id("top-update-restart")
+                        .h(px(22.0))
+                        .px(px(9.0))
+                        .rounded(px(11.0))
+                        .bg(theme.git_added.opacity(0.18))
+                        .border_1()
+                        .border_color(theme.git_added.opacity(0.48))
+                        .hover(|s| s.bg(theme.git_added.opacity(0.28)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.git_added)
+                        .tooltip(move |_, cx| {
+                            let tip_text = tip.clone();
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip_text, None))
+                                .into()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.apply_update_and_restart(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::REFRESH)
+                                .size(px(12.0))
+                                .text_color(theme.git_added),
+                        )
+                        .child("Restart"),
+                );
+            }
+        }
 
         if !self.cli_installed {
             right = right.child(
