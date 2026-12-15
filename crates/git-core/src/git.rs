@@ -1,0 +1,2129 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use jetdiff_diff_engine::{DiffHunk, DiffOptions, build_partial_content, compute_diff, revert_hunk_in_text};
+use tempfile::NamedTempFile;
+
+use crate::graph::compute_commit_graph;
+use crate::types::{
+    AuthorInfo, BlameLine, BranchList, ChangedFile, CommitEntry, CommitOutcome, FileContentPair,
+    FileStatus, LogFilter, MultiCommitFile, PartialFileCommit, RefBadge, RefKind, RepoInfo,
+    StashEntry, SubRepoInfo, WorktreeInfo,
+};
+
+const MAX_TEXT_PREVIEW_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety guard
+
+fn git_cmd(repo_root: &Path, read_only: bool) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_root);
+    // Ensure UTF-8 / CJK paths are emitted verbatim without octal escaping.
+    cmd.args(["-c", "core.quotepath=false"]);
+    if read_only {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    cmd
+}
+
+fn run_git_bytes(repo_root: &Path, args: &[&str], read_only: bool) -> Result<Vec<u8>> {
+    let output = git_cmd(repo_root, read_only)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to spawn git {:?}", args))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(output.stdout)
+}
+
+fn run_git_string(repo_root: &Path, args: &[&str], read_only: bool) -> Result<String> {
+    let bytes = run_git_bytes(repo_root, args, read_only)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Validate that a relative repo path does not escape `repo_root` via `..`, absolute
+/// components, or intermediate symlinked directories.
+fn safe_repo_join(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        bail!("refusing absolute path inside repo: {rel_path}");
+    }
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            bail!("refusing unsafe path traversal: {rel_path}");
+        }
+    }
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let joined = canonical_root.join(rel);
+
+    // Walk up to the nearest existing ancestor directory and verify it resolves inside canonical_root.
+    let mut ancestor = joined.parent();
+    while let Some(dir) = ancestor {
+        if dir.exists() {
+            let canon_dir = fs::canonicalize(dir)?;
+            if !canon_dir.starts_with(&canonical_root) {
+                bail!("refusing symlinked path outside repository: {rel_path}");
+            }
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    Ok(joined)
+}
+
+/// Walk upwards from `path` (file or directory) to locate the Git worktree root.
+pub fn discover_repo_root(path: &Path) -> Result<PathBuf> {
+    let start = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let output = Command::new("git")
+        .current_dir(start)
+        .args(["rev-parse", "--show-toplevel"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .with_context(|| format!("failed to discover git repo from {}", start.display()))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("not a git repository ({}): {}", start.display(), err.trim());
+    }
+    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let pb = PathBuf::from(root);
+    Ok(fs::canonicalize(&pb).unwrap_or(pb))
+}
+
+/// Query high-level repository metadata (branch, HEAD, ahead/behind).
+pub fn repo_info(repo_root: &Path) -> Result<RepoInfo> {
+    let has_commits = git_cmd(repo_root, true)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let head_short = if has_commits {
+        run_git_string(repo_root, &["rev-parse", "--short", "HEAD"], true)
+            .ok()
+            .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+
+    let branch = run_git_string(repo_root, &["symbolic-ref", "--short", "HEAD"], true)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| {
+            head_short
+                .as_ref()
+                .map(|h| format!("detached@{h}"))
+                .unwrap_or_else(|| "HEAD".to_string())
+        });
+
+    let (ahead, behind) = if has_commits {
+        run_git_string(
+            repo_root,
+            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            true,
+        )
+        .ok()
+        .and_then(|out| {
+            let mut parts = out.split_whitespace();
+            let a = parts.next()?.parse::<usize>().ok()?;
+            let b = parts.next()?.parse::<usize>().ok()?;
+            Some((a, b))
+        })
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+
+    Ok(RepoInfo {
+        root: repo_root.to_path_buf(),
+        branch,
+        head_short,
+        ahead,
+        behind,
+        has_commits,
+    })
+}
+
+/// Discover all linked worktrees belonging to the same Git repository.
+pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
+    let raw = run_git_string(repo_root, &["worktree", "list", "--porcelain"], true)?;
+    let mut worktrees = Vec::new();
+
+    let mut path: Option<PathBuf> = None;
+    let mut head = String::new();
+    let mut branch: Option<String> = None;
+    let mut is_detached = false;
+    let mut is_bare = false;
+
+    let flush = |worktrees: &mut Vec<WorktreeInfo>,
+                 path: &mut Option<PathBuf>,
+                 head: &mut String,
+                 branch: &mut Option<String>,
+                 is_detached: &mut bool,
+                 is_bare: &mut bool| {
+        if let Some(p) = path.take() {
+            let canonical = fs::canonicalize(&p).unwrap_or(p);
+            let is_main = worktrees.is_empty();
+            worktrees.push(WorktreeInfo {
+                path: canonical,
+                head: std::mem::take(head),
+                branch: branch.take(),
+                is_detached: *is_detached,
+                is_bare: *is_bare,
+                is_main,
+            });
+            *is_detached = false;
+            *is_bare = false;
+        }
+    };
+
+    for line in raw.lines() {
+        if line.is_empty() {
+            flush(
+                &mut worktrees,
+                &mut path,
+                &mut head,
+                &mut branch,
+                &mut is_detached,
+                &mut is_bare,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            flush(
+                &mut worktrees,
+                &mut path,
+                &mut head,
+                &mut branch,
+                &mut is_detached,
+                &mut is_bare,
+            );
+            path = Some(PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            head = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch = Some(
+                rest.strip_prefix("refs/heads/")
+                    .unwrap_or(rest)
+                    .to_string(),
+            );
+        } else if line == "detached" {
+            is_detached = true;
+        } else if line == "bare" {
+            is_bare = true;
+        }
+    }
+    flush(
+        &mut worktrees,
+        &mut path,
+        &mut head,
+        &mut branch,
+        &mut is_detached,
+        &mut is_bare,
+    );
+
+    Ok(worktrees)
+}
+
+/// Query all working-tree changes in Non-Staging mental model (changes vs HEAD + untracked).
+/// Uses `-z` NUL-delimited output so spaces, quotes, and CJK filenames parse losslessly.
+pub fn status(repo_root: &Path) -> Result<Vec<ChangedFile>> {
+    let raw = run_git_bytes(repo_root, &["status", "--porcelain=v1", "-z", "-uall"], true)?;
+    let mut files = Vec::new();
+    let mut i = 0usize;
+
+    while i < raw.len() {
+        let Some(nul_pos) = raw[i..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let entry = &raw[i..i + nul_pos];
+        i += nul_pos + 1;
+
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+
+        // For renames/copies in porcelain v1 `-z`, the NEXT NUL-terminated token is the old path.
+        let mut old_path = None;
+        if (matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C'))
+            && let Some(next_nul) = raw[i..].iter().position(|&b| b == 0)
+        {
+            let old_bytes = &raw[i..i + next_nul];
+            old_path = Some(String::from_utf8_lossy(old_bytes).into_owned());
+            i += next_nul + 1;
+        }
+
+        let status = classify_xy(x, y);
+        files.push(ChangedFile {
+            path,
+            old_path,
+            status,
+        });
+    }
+
+    // Sort: tracked changes before untracked, then path alphabetical
+    files.sort_by(|a, b| {
+        a.status
+            .is_unversioned()
+            .cmp(&b.status.is_unversioned())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Ok(files)
+}
+
+fn classify_xy(x: char, y: char) -> FileStatus {
+    if matches!(
+        (x, y),
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+    ) {
+        return FileStatus::Conflicted;
+    }
+    if x == '?' && y == '?' {
+        return FileStatus::Untracked;
+    }
+    if x == 'R' || y == 'R' {
+        return FileStatus::Renamed;
+    }
+    if x == 'D' || y == 'D' {
+        return FileStatus::Deleted;
+    }
+    if x == 'A' {
+        return FileStatus::Added;
+    }
+    FileStatus::Modified
+}
+
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let check_len = bytes.len().min(8192);
+    bytes[..check_len].contains(&0)
+}
+
+/// Read the HEAD version (left) and working tree version (right) of a changed file.
+pub fn read_working_diff_contents(repo_root: &Path, file: &ChangedFile) -> Result<FileContentPair> {
+    let old_bytes = match file.status {
+        FileStatus::Untracked | FileStatus::Added => Vec::new(),
+        _ => {
+            let head_path = file.old_path.as_deref().unwrap_or(&file.path);
+            let spec = format!("HEAD:{head_path}");
+            run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).unwrap_or_default()
+        }
+    };
+
+    let new_bytes = match file.status {
+        FileStatus::Deleted => Vec::new(),
+        _ => {
+            let disk_path = safe_repo_join(repo_root, &file.path)?;
+            match fs::symlink_metadata(&disk_path) {
+                Ok(meta) if meta.file_type().is_symlink() => fs::read_link(&disk_path)
+                    .map(|p| p.to_string_lossy().into_owned().into_bytes())
+                    .unwrap_or_default(),
+                Ok(_) => fs::read(&disk_path).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        }
+    };
+
+    build_content_pair(&file.path, file.old_path.clone(), old_bytes, new_bytes)
+}
+
+/// Read blob contents for a file across two commits (`base_ref` -> `target_ref`).
+/// If `base_ref` is `None`, treats left side as empty (e.g., root commit).
+pub fn read_commit_diff_contents(
+    repo_root: &Path,
+    base_ref: Option<&str>,
+    target_ref: &str,
+    file: &ChangedFile,
+) -> Result<FileContentPair> {
+    validate_rev(target_ref)?;
+    if let Some(b) = base_ref {
+        validate_rev(b)?;
+    }
+
+    let old_bytes = match (base_ref, file.status) {
+        (Some(base), status) if status != FileStatus::Added => {
+            let p = file.old_path.as_deref().unwrap_or(&file.path);
+            let spec = format!("{base}:{p}");
+            run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+
+    let new_bytes = if file.status == FileStatus::Deleted {
+        Vec::new()
+    } else {
+        let spec = format!("{target_ref}:{}", file.path);
+        run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).unwrap_or_default()
+    };
+
+    build_content_pair(&file.path, file.old_path.clone(), old_bytes, new_bytes)
+}
+
+const MAX_IMAGE_PREVIEW_BYTES: usize = 15 * 1024 * 1024;
+
+fn is_previewable_raster_image(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff")
+    )
+}
+
+fn build_content_pair(
+    path: &str,
+    old_path: Option<String>,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+) -> Result<FileContentPair> {
+    let old_size = old_bytes.len();
+    let new_size = new_bytes.len();
+    let is_image = is_previewable_raster_image(path);
+    let is_binary = is_image
+        || is_binary_bytes(&old_bytes)
+        || is_binary_bytes(&new_bytes)
+        || old_size > MAX_TEXT_PREVIEW_BYTES
+        || new_size > MAX_TEXT_PREVIEW_BYTES;
+
+    let (old_text, new_text, old_image_bytes, new_image_bytes) = if is_image {
+        let ob = (!old_bytes.is_empty() && old_size <= MAX_IMAGE_PREVIEW_BYTES).then_some(old_bytes);
+        let nb = (!new_bytes.is_empty() && new_size <= MAX_IMAGE_PREVIEW_BYTES).then_some(new_bytes);
+        (String::new(), String::new(), ob, nb)
+    } else if is_binary {
+        (String::new(), String::new(), None, None)
+    } else {
+        (
+            String::from_utf8_lossy(&old_bytes).into_owned(),
+            String::from_utf8_lossy(&new_bytes).into_owned(),
+            None,
+            None,
+        )
+    };
+
+    Ok(FileContentPair {
+        path: path.to_string(),
+        old_path,
+        old_text,
+        new_text,
+        is_binary,
+        old_size,
+        new_size,
+        old_image_bytes,
+        new_image_bytes,
+    })
+}
+
+/// Revert a single hunk on disk safely (verifies file did not change externally,
+/// refuses to overwrite symlinks, preserves Unix file permissions, and writes atomically).
+pub fn revert_hunk_on_disk(
+    repo_root: &Path,
+    file: &ChangedFile,
+    old_text: &str,
+    new_text: &str,
+    hunk: &DiffHunk,
+) -> Result<String> {
+    let disk_path = safe_repo_join(repo_root, &file.path)?;
+    let existing_meta = fs::symlink_metadata(&disk_path).ok();
+    if let Some(meta) = &existing_meta {
+        if meta.file_type().is_symlink() {
+            bail!("cannot revert individual hunks on symlink {}", file.path);
+        }
+        // Guard against clobbering concurrent external edits on disk
+        if let Ok(current_bytes) = fs::read(&disk_path) {
+            let current_text = String::from_utf8_lossy(&current_bytes);
+            if current_text != new_text {
+                bail!(
+                    "file {} changed on disk since diff was loaded; please refresh and retry",
+                    file.path
+                );
+            }
+        }
+    }
+
+    let updated = revert_hunk_in_text(old_text, new_text, hunk);
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = NamedTempFile::new_in(disk_path.parent().unwrap_or(repo_root))?;
+    tmp.write_all(updated.as_bytes())?;
+    tmp.flush()?;
+    if let Some(meta) = existing_meta {
+        let _ = fs::set_permissions(tmp.path(), meta.permissions());
+    }
+    tmp.persist(&disk_path)
+        .map_err(|e| anyhow!("failed to persist reverted file {}: {}", file.path, e.error))?;
+    Ok(updated)
+}
+
+/// Atomically save edited text content to a working-tree file (preserving Unix permissions
+/// and blocking symlink escapes).
+pub fn write_working_file_on_disk(repo_root: &Path, rel_path: &str, content: &str) -> Result<()> {
+    let disk_path = safe_repo_join(repo_root, rel_path)?;
+    let existing_meta = fs::symlink_metadata(&disk_path).ok();
+    if let Some(meta) = &existing_meta
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing to overwrite symlink {}", rel_path);
+    }
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = NamedTempFile::new_in(disk_path.parent().unwrap_or(repo_root))?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.flush()?;
+    if let Some(meta) = existing_meta {
+        let _ = fs::set_permissions(tmp.path(), meta.permissions());
+    }
+    tmp.persist(&disk_path)
+        .map_err(|e| anyhow!("failed to save {}: {}", rel_path, e.error))?;
+    Ok(())
+}
+
+/// Roll back a single changed file to HEAD (or remove if untracked/newly added).
+pub fn rollback_file(repo_root: &Path, file: &ChangedFile) -> Result<()> {
+    let disk_path = safe_repo_join(repo_root, &file.path)?;
+    let meta = fs::symlink_metadata(&disk_path).ok();
+    match file.status {
+        FileStatus::Untracked => {
+            if let Some(m) = meta {
+                if m.file_type().is_dir() && !m.file_type().is_symlink() {
+                    fs::remove_dir_all(&disk_path)?;
+                } else {
+                    fs::remove_file(&disk_path)?;
+                }
+            }
+        }
+        FileStatus::Added => {
+            // Unstage if staged, then remove from disk (including broken symlinks)
+            let _ = run_git_bytes(repo_root, &["rm", "-f", "--cached", "--", &file.path], false);
+            if meta.is_some() {
+                fs::remove_file(&disk_path)?;
+            }
+        }
+        FileStatus::Renamed => {
+            if let Some(old) = &file.old_path {
+                let _ = run_git_bytes(repo_root, &["reset", "HEAD", "--", &file.path, old], false);
+                run_git_bytes(repo_root, &["checkout", "HEAD", "--", old], false)?;
+            }
+            if meta.is_some() {
+                fs::remove_file(&disk_path)?;
+            }
+        }
+        FileStatus::Modified | FileStatus::Deleted | FileStatus::Conflicted => {
+            run_git_bytes(repo_root, &["checkout", "HEAD", "--", &file.path], false)?;
+        }
+    }
+    Ok(())
+}
+
+fn head_file_mode(repo_root: &Path, path: &str) -> String {
+    if let Ok(out) = run_git_string(repo_root, &["ls-tree", "HEAD", "--", path], true)
+        && let Some(mode) = out.split_whitespace().next()
+        && matches!(mode, "100644" | "100755" | "120000")
+    {
+        return mode.to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(repo_root.join(path))
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return "100755".to_string();
+        }
+    }
+    "100644".to_string()
+}
+
+fn hash_object_bytes(repo_root: &Path, bytes: &[u8]) -> Result<String> {
+    let mut child = git_cmd(repo_root, false)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn git hash-object")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Surgical Partial Commit using an isolated temporary `GIT_INDEX_FILE`.
+///
+/// - Never mutates `.git/index` until commit succeeds.
+/// - Runs standard `git commit` so hooks (`pre-commit`, `commit-msg`), GPG signing,
+///   and `.gitconfig` work 100% natively.
+/// - Supports file-level selection AND per-hunk selection within any modified file!
+/// - Supports `--amend` and optional `push_after`.
+pub fn commit_partial(
+    repo_root: &Path,
+    message: &str,
+    items: &[PartialFileCommit],
+    amend: bool,
+    push_after: bool,
+) -> Result<CommitOutcome> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        bail!("Commit message cannot be empty");
+    }
+    if items.is_empty() && !amend {
+        bail!("Select at least one file or hunk to commit");
+    }
+
+    let has_head = git_cmd(repo_root, true)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if amend && !has_head {
+        bail!("Cannot amend when repository has no commits yet");
+    }
+
+    // Create a clean temporary index path inside `.git/` (remove placeholder file so git initializes it cleanly).
+    let tmp_dir = tempfile::tempdir().context("failed to create temp dir for partial index")?;
+    let tmp_index = tmp_dir.path().join("jetdiff_index");
+
+    // Seed temporary index from HEAD (if HEAD exists).
+    if has_head {
+        let out = git_cmd(repo_root, false)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["read-tree", "HEAD"])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git read-tree HEAD failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    // Apply each selected file / hunk subset onto the isolated temporary index.
+    for item in items {
+        let file = &item.file;
+        match (&item.selected_hunks, file.status) {
+            // Whole-file delete
+            (None, FileStatus::Deleted) => {
+                let out = git_cmd(repo_root, false)
+                    .env("GIT_INDEX_FILE", &tmp_index)
+                    .args(["update-index", "--force-remove", "--", &file.path])
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "failed to remove {} in temp index: {}",
+                        file.path,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+            // Whole-file rename: remove old path + add new path
+            (None, FileStatus::Renamed) => {
+                if let Some(old) = &file.old_path {
+                    let _ = git_cmd(repo_root, false)
+                        .env("GIT_INDEX_FILE", &tmp_index)
+                        .args(["update-index", "--force-remove", "--", old])
+                        .output();
+                }
+                let out = git_cmd(repo_root, false)
+                    .env("GIT_INDEX_FILE", &tmp_index)
+                    .args(["add", "--", &file.path])
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "failed to add renamed {} in temp index: {}",
+                        file.path,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+            // Whole-file add / modify / untracked
+            (None, _) => {
+                let out = git_cmd(repo_root, false)
+                    .env("GIT_INDEX_FILE", &tmp_index)
+                    .args(["add", "--", &file.path])
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "failed to stage {} in temp index: {}",
+                        file.path,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+            // Surgical hunk-level partial commit
+            (Some(selected_hunks), _) => {
+                if selected_hunks.is_empty() {
+                    continue;
+                }
+                if file.status == FileStatus::Renamed
+                    && let Some(old) = &file.old_path
+                {
+                    let _ = git_cmd(repo_root, false)
+                        .env("GIT_INDEX_FILE", &tmp_index)
+                        .args(["update-index", "--force-remove", "--", old])
+                        .output();
+                }
+
+                let disk_path = safe_repo_join(repo_root, &file.path)?;
+                let is_symlink = fs::symlink_metadata(&disk_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+
+                let content_pair = read_working_diff_contents(repo_root, file)?;
+                if content_pair.is_binary || is_symlink {
+                    // Binary files and symlinks cannot be hunk-split; stage whole entry natively.
+                    let out = git_cmd(repo_root, false)
+                        .env("GIT_INDEX_FILE", &tmp_index)
+                        .args(["add", "--", &file.path])
+                        .output()?;
+                    if !out.status.success() {
+                        bail!(
+                            "failed to stage {}: {}",
+                            file.path,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    continue;
+                }
+                let diff = compute_diff(
+                    &content_pair.old_text,
+                    &content_pair.new_text,
+                    DiffOptions {
+                        ignore_whitespace: item.ignore_whitespace,
+                        fold_unchanged: false,
+                        context_lines: 3,
+                    },
+                    &HashSet::new(),
+                );
+                let partial_text = build_partial_content(
+                    &content_pair.old_text,
+                    &content_pair.new_text,
+                    &diff.hunks,
+                    selected_hunks,
+                );
+                let oid = hash_object_bytes(repo_root, partial_text.as_bytes())?;
+                let mode_path = file.old_path.as_deref().unwrap_or(&file.path);
+                let mode = head_file_mode(repo_root, mode_path);
+                let cacheinfo = format!("{mode},{oid},{}", file.path);
+                let out = git_cmd(repo_root, false)
+                    .env("GIT_INDEX_FILE", &tmp_index)
+                    .args(["update-index", "--add", "--cacheinfo", &cacheinfo])
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "git update-index --cacheinfo failed for {}: {}",
+                        file.path,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+        }
+    }
+
+    // Run real `git commit` against the isolated temporary index!
+    let mut commit_args = vec!["commit", "-m", trimmed];
+    if amend {
+        commit_args.push("--amend");
+    }
+    let commit_out = git_cmd(repo_root, false)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(&commit_args)
+        .output()?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr);
+        let stdout = String::from_utf8_lossy(&commit_out.stdout);
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        bail!("git commit failed: {msg}");
+    }
+
+    // Sync the real `.git/index` to the new HEAD without touching working tree files!
+    // Uncommitted hunks stay safely in the working tree.
+    run_git_bytes(repo_root, &["read-tree", "HEAD"], false)
+        .context("commit succeeded, but failed to sync repository index with new HEAD")?;
+
+    let new_hash = run_git_string(repo_root, &["rev-parse", "--short", "HEAD"], true)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let push_error = if push_after {
+        push(repo_root).err().map(|e| e.to_string())
+    } else {
+        None
+    };
+
+    Ok(CommitOutcome {
+        hash: new_hash,
+        push_error,
+    })
+}
+
+pub fn last_commit_message(repo_root: &Path) -> Result<String> {
+    run_git_string(repo_root, &["log", "-1", "--pretty=%B"], true)
+        .map(|s| s.trim_end().to_string())
+}
+
+pub fn push(repo_root: &Path) -> Result<String> {
+    let output = git_cmd(repo_root, false).args(["push"]).output()?;
+    if !output.status.success() {
+        bail!(
+            "git push failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok(if msg.is_empty() {
+        "Pushed successfully".to_string()
+    } else {
+        msg
+    })
+}
+
+pub fn pull(repo_root: &Path) -> Result<String> {
+    let output = git_cmd(repo_root, false)
+        .args(["pull", "--ff-only"])
+        .output()?;
+    if !output.status.success() {
+        bail!(
+            "git pull failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if msg.is_empty() {
+        "Already up to date".to_string()
+    } else {
+        msg
+    })
+}
+
+pub fn fetch(repo_root: &Path) -> Result<String> {
+    let output = git_cmd(repo_root, false)
+        .args(["fetch", "--all", "--prune"])
+        .output()?;
+    if !output.status.success() {
+        bail!(
+            "git fetch failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok("Fetched all remotes".to_string())
+}
+
+/// List local branches, remote branches, and tags for the Log view sidebar.
+pub fn list_branches(repo_root: &Path) -> Result<BranchList> {
+    let current = run_git_string(repo_root, &["symbolic-ref", "--short", "HEAD"], true)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let local = run_git_string(
+        repo_root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        true,
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+
+    let remote = run_git_string(
+        repo_root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+        true,
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|l| !l.is_empty() && !l.ends_with("/HEAD"))
+    .map(str::to_string)
+    .collect();
+
+    let tags = run_git_string(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname:short)",
+            "refs/tags",
+        ],
+        true,
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+
+    Ok(BranchList {
+        current,
+        local,
+        remote,
+        tags,
+    })
+}
+
+/// Query Git commit log with topological graph lanes and optional branch/author/message/path filters.
+pub fn git_log(repo_root: &Path, filter: &LogFilter) -> Result<Vec<CommitEntry>> {
+    let limit = if filter.limit == 0 { 400 } else { filter.limit };
+    let limit_arg = format!("-n{limit}");
+
+    // Use ASCII record separator (0x1e) and unit separator (0x1f) for unambiguous parsing.
+    let format_arg = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e";
+
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        "--topo-order".into(),
+        limit_arg,
+        format_arg.into(),
+    ];
+
+    if !filter.authors.is_empty() {
+        for a in &filter.authors {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() {
+                args.push(format!("--author={trimmed}"));
+            }
+        }
+    } else if !filter.author.trim().is_empty() {
+        args.push(format!("--author={}", filter.author.trim()));
+    }
+    if let Some(since) = &filter.since
+        && !since.trim().is_empty()
+    {
+        args.push(format!("--since={}", since.trim()));
+    }
+
+    // Support searching by commit hash prefix OR message keyword
+    let q_trimmed = filter.query.trim();
+    let hash_target = if q_trimmed.len() >= 4
+        && q_trimmed.len() <= 40
+        && q_trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        run_git_string(repo_root, &["rev-parse", "--verify", q_trimmed], true)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    if !q_trimmed.is_empty() && hash_target.is_none() {
+        args.push("--regexp-ignore-case".into());
+        args.push(format!("--grep={q_trimmed}"));
+    }
+
+    if let Some(exact_hash) = hash_target {
+        args.push("-n1".into());
+        args.push(exact_hash);
+    } else if let Some(branch) = &filter.branch {
+        let trimmed = branch.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('-') {
+                bail!("invalid branch filter: {trimmed}");
+            }
+            args.push(trimmed.to_string());
+        } else {
+            // Only show real branches, remote branches, tags, and HEAD —
+            // never internal tool refs like `refs/t3/orchestration-v2/checkpoints/*`.
+            args.push("--branches".into());
+            args.push("--remotes".into());
+            args.push("--tags".into());
+            args.push("HEAD".into());
+        }
+    } else {
+        args.push("--branches".into());
+        args.push("--remotes".into());
+        args.push("--tags".into());
+        args.push("HEAD".into());
+    }
+
+    args.push("--".into());
+    if !filter.path.trim().is_empty() {
+        args.push(filter.path.trim().to_string());
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = match run_git_string(repo_root, &arg_refs, true) {
+        Ok(s) => s,
+        Err(e) => {
+            // Unborn repository with no commits yet returns non-zero; handle gracefully.
+            if e.to_string().contains("does not have any commits yet") {
+                return Ok(Vec::new());
+            }
+            return Err(e);
+        }
+    };
+
+    let now = Utc::now().timestamp();
+    let mut parsed = Vec::new();
+    let mut graph_input = Vec::new();
+
+    for rec in raw.split('\x1e') {
+        let rec = rec.trim_start_matches(['\n', '\r']);
+        if rec.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rec.split('\x1f').collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let hash = cols[0].to_string();
+        let short_hash = cols[1].to_string();
+        let parents: Vec<String> = cols[2]
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let author_name = cols[3].to_string();
+        let author_email = cols[4].to_string();
+        let timestamp = cols[5].parse::<i64>().unwrap_or(0);
+        let refs = parse_decorations(cols[6]);
+        let subject = cols[7].to_string();
+
+        graph_input.push((hash.clone(), parents.clone()));
+        parsed.push((
+            hash,
+            short_hash,
+            parents,
+            author_name,
+            author_email,
+            timestamp,
+            refs,
+            subject,
+        ));
+    }
+
+    let graph_rows = compute_commit_graph(&graph_input);
+    let mut entries = Vec::with_capacity(parsed.len());
+    for ((hash, short_hash, parents, author_name, author_email, timestamp, refs, subject), graph) in
+        parsed.into_iter().zip(graph_rows)
+    {
+        entries.push(CommitEntry {
+            hash,
+            short_hash,
+            parents,
+            author_name,
+            author_email,
+            timestamp,
+            relative_time: format_relative_time(now, timestamp),
+            subject,
+            refs,
+            graph,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn parse_decorations(raw: &str) -> Vec<RefBadge> {
+    let mut badges = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(branch) = part.strip_prefix("HEAD -> ") {
+            badges.push(RefBadge {
+                name: branch.to_string(),
+                kind: RefKind::Head,
+            });
+        } else if part == "HEAD" {
+            badges.push(RefBadge {
+                name: "HEAD".to_string(),
+                kind: RefKind::Head,
+            });
+        } else if let Some(tag) = part.strip_prefix("tag: ") {
+            badges.push(RefBadge {
+                name: tag.to_string(),
+                kind: RefKind::Tag,
+            });
+        } else if part.contains('/') {
+            badges.push(RefBadge {
+                name: part.to_string(),
+                kind: RefKind::RemoteBranch,
+            });
+        } else {
+            badges.push(RefBadge {
+                name: part.to_string(),
+                kind: RefKind::LocalBranch,
+            });
+        }
+    }
+    badges
+}
+
+pub fn format_relative_time(now: i64, ts: i64) -> String {
+    let diff = (now - ts).max(0);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else if diff < 86400 * 30 {
+        format!("{}d ago", diff / 86400)
+    } else if let Some(dt) = DateTime::from_timestamp(ts, 0) {
+        dt.format("%Y-%m-%d").to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Return all files changed in a single commit (compared to its first parent, including merge commits).
+pub fn commit_changed_files(repo_root: &Path, commit_hash: &str) -> Result<Vec<ChangedFile>> {
+    validate_rev(commit_hash)?;
+    let raw = run_git_bytes(
+        repo_root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "-m",
+            "--first-parent",
+            "-z",
+            "--root",
+            commit_hash,
+            "--",
+        ],
+        true,
+    )?;
+    Ok(parse_name_status_z(&raw))
+}
+
+/// Return all files changed between `base_hash` and `target_hash`.
+pub fn diff_two_commits_files(
+    repo_root: &Path,
+    base_hash: &str,
+    target_hash: &str,
+) -> Result<Vec<ChangedFile>> {
+    validate_rev(base_hash)?;
+    validate_rev(target_hash)?;
+    let raw = run_git_bytes(
+        repo_root,
+        &[
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            base_hash,
+            target_hash,
+            "--",
+        ],
+        true,
+    )?;
+    Ok(parse_name_status_z(&raw))
+}
+
+/// Aggregate all files modified across any set of selected commits (newest-first),
+/// Android Studio style: deduplicates by path while preserving `(oldest_parent_rev, newest_rev)`
+/// so clicking any file displays the cumulative diff across the selected commits.
+pub fn multi_commit_changed_files(
+    repo_root: &Path,
+    commits_newest_first: &[(String, Option<String>)],
+) -> Result<Vec<MultiCommitFile>> {
+    use std::collections::BTreeMap;
+
+    let mut by_path: BTreeMap<String, MultiCommitFile> = BTreeMap::new();
+    for (hash, first_parent) in commits_newest_first {
+        let files = commit_changed_files(repo_root, hash)?;
+        for f in files {
+            match by_path.get_mut(&f.path) {
+                Some(existing) => {
+                    // Since we iterate newest -> oldest, each later hit is an older commit:
+                    // move `base_rev` back to this older commit's parent.
+                    existing.base_rev = first_parent.clone();
+                    if f.status == FileStatus::Added && existing.file.status == FileStatus::Modified {
+                        existing.file.status = FileStatus::Added;
+                    }
+                }
+                None => {
+                    by_path.insert(
+                        f.path.clone(),
+                        MultiCommitFile {
+                            file: f,
+                            base_rev: first_parent.clone(),
+                            target_rev: hash.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(by_path.into_values().collect())
+}
+
+/// Discover the root repository plus all Git submodules and nested `.git` sub-repositories.
+pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let root_name = canonical_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_string();
+    let root_branch = repo_info(&canonical_root)
+        .map(|i| i.branch)
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    seen.insert(canonical_root.clone());
+
+    let mut repos = vec![SubRepoInfo {
+        rel_path: String::new(),
+        name: root_name,
+        root: canonical_root.clone(),
+        branch: root_branch,
+        is_root: true,
+    }];
+
+    let mut candidate_rel_paths: Vec<String> = Vec::new();
+
+    // 1. Official Git submodules (`git submodule status --recursive`)
+    if let Ok(out) = run_git_string(&canonical_root, &["submodule", "status", "--recursive"], true) {
+        for line in out.lines() {
+            // Format: `[ +-U]<sha1> <path> [(describe)]`
+            let trimmed = line.trim_start_matches([' ', '+', '-', 'U']);
+            let mut parts = trimmed.split_whitespace();
+            let _sha = parts.next();
+            if let Some(rel) = parts.next()
+                && !rel.is_empty()
+            {
+                candidate_rel_paths.push(rel.to_string());
+            }
+        }
+    }
+
+    // 2. Scan 1–2 levels deep for nested `.git` repositories (common in Android multi-repo workspaces)
+    let skip_dirs = [
+        ".git",
+        "target",
+        "build",
+        ".gradle",
+        ".idea",
+        "node_modules",
+        "dist",
+    ];
+    let mut scan_level = |dir: &Path, rel_prefix: &str, depth: usize| -> Vec<(PathBuf, String)> {
+        let mut next = Vec::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return next;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if skip_dirs.contains(&name) || name.starts_with('.') {
+                continue;
+            }
+            if !path.is_dir() || path.is_symlink() {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if path.join(".git").exists() {
+                candidate_rel_paths.push(rel);
+            } else if depth < 2 {
+                next.push((path, rel));
+            }
+        }
+        next
+    };
+
+    let lvl1 = scan_level(&canonical_root, "", 1);
+    for (dir, rel) in lvl1 {
+        let _ = scan_level(&dir, &rel, 2);
+    }
+
+    candidate_rel_paths.sort();
+    candidate_rel_paths.dedup();
+
+    for rel in candidate_rel_paths {
+        let sub_path = canonical_root.join(&rel);
+        if !sub_path.join(".git").exists() {
+            continue;
+        }
+        let canon = fs::canonicalize(&sub_path).unwrap_or(sub_path);
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        let branch = repo_info(&canon)
+            .map(|i| i.branch)
+            .unwrap_or_else(|_| "HEAD".to_string());
+        repos.push(SubRepoInfo {
+            name: rel.clone(),
+            rel_path: rel,
+            root: canon,
+            branch,
+            is_root: false,
+        });
+    }
+
+    repos
+}
+
+/// List deduplicated authors sorted by commit count (for JetBrains-style User filter popover),
+/// alongside the current `git config user.name` for the "Me" quick shortcut.
+pub fn list_authors(repo_root: &Path) -> (Vec<AuthorInfo>, Option<String>) {
+    let me = run_git_string(repo_root, &["config", "user.name"], true)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let raw = run_git_string(
+        repo_root,
+        &[
+            "shortlog",
+            "-sn",
+            "--branches",
+            "--remotes",
+            "--tags",
+            "HEAD",
+        ],
+        true,
+    )
+    .unwrap_or_default();
+
+    let mut authors = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((count_str, name)) = trimmed.split_once('\t') {
+            let count = count_str.trim().parse::<usize>().unwrap_or(1);
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                authors.push(AuthorInfo {
+                    name,
+                    commit_count: count,
+                });
+            }
+        }
+    }
+
+    (authors, me)
+}
+
+/// List top-level non-hidden directories for quick Path filter suggestions in Log view.
+pub fn list_top_level_dirs(repo_root: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(entries) = fs::read_dir(repo_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && !name.starts_with('.')
+                && !matches!(name, "target" | "build" | "node_modules" | "dist")
+            {
+                dirs.push(name.to_string());
+            }
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+// ─── Quick File Actions (Add to Git, Delete, Copy Patch) ─────────────────────
+
+/// Add a file to Git tracking (`git add -- <path>`), e.g. promoting an Unversioned file to Added.
+pub fn add_file_to_git(repo_root: &Path, rel_path: &str) -> Result<()> {
+    let _ = safe_repo_join(repo_root, rel_path)?;
+    run_git_string(repo_root, &["add", "--", rel_path], false)?;
+    Ok(())
+}
+
+/// Delete a file from working tree (and index if tracked).
+pub fn delete_file_from_repo(repo_root: &Path, file: &ChangedFile) -> Result<()> {
+    let full = safe_repo_join(repo_root, &file.path)?;
+    if file.status.is_unversioned() {
+        if full.is_dir() {
+            fs::remove_dir_all(&full)
+                .with_context(|| format!("failed to remove directory {}", file.path))?;
+        } else if full.exists() {
+            fs::remove_file(&full)
+                .with_context(|| format!("failed to remove file {}", file.path))?;
+        }
+    } else {
+        run_git_string(repo_root, &["rm", "-f", "--", &file.path], false)?;
+    }
+    Ok(())
+}
+
+/// Generate a unified patch string for a working-tree file (for "Copy as Patch").
+pub fn file_patch_text(repo_root: &Path, file: &ChangedFile) -> Result<String> {
+    let _ = safe_repo_join(repo_root, &file.path)?;
+    if file.status.is_unversioned() {
+        let out = git_cmd(repo_root, true)
+            .args(["diff", "--no-index", "--", "/dev/null", &file.path])
+            .output()
+            .context("failed to run git diff --no-index")?;
+        // `--no-index` returns exit code 1 when files differ (normal!)
+        let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !txt.is_empty() {
+            return Ok(txt);
+        }
+        bail!(
+            "failed to generate patch: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let out = run_git_string(repo_root, &["diff", "HEAD", "--", &file.path], true)
+        .or_else(|_| run_git_string(repo_root, &["diff", "--cached", "--", &file.path], true))?;
+    Ok(out)
+}
+
+// ─── Native Git Stash Operations ─────────────────────────────────────────────
+
+/// List all entries in `git stash list`.
+pub fn list_stashes(repo_root: &Path) -> Result<Vec<StashEntry>> {
+    let raw = run_git_string(
+        repo_root,
+        &["stash", "list", "--format=%gd%x1f%at%x1f%gs"],
+        true,
+    )
+    .unwrap_or_default();
+    let now = Utc::now().timestamp();
+    let mut entries = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let reference = parts[0].trim().to_string();
+        let timestamp = parts[1].trim().parse::<i64>().unwrap_or(now);
+        let raw_msg = parts[2].trim();
+        let (branch, message) = parse_stash_subject(raw_msg);
+        entries.push(StashEntry {
+            index: idx,
+            reference,
+            branch,
+            message,
+            timestamp,
+            relative_time: format_relative_time(timestamp, now),
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_stash_subject(raw: &str) -> (String, String) {
+    // Standard git stash formats:
+    // "On <branch>: <custom message>"
+    // "WIP on <branch>: <hash> <commit subject>"
+    for prefix in ["WIP on ", "On "] {
+        if let Some(rest) = raw.strip_prefix(prefix)
+            && let Some((branch, msg)) = rest.split_once(": ")
+        {
+            let msg = if msg.trim().is_empty() {
+                raw.to_string()
+            } else {
+                msg.trim().to_string()
+            };
+            return (branch.trim().to_string(), msg);
+        }
+    }
+    (String::new(), raw.to_string())
+}
+
+/// Push working-tree changes into Git stash.
+/// If `paths` is non-empty, only those paths are stashed; otherwise all local changes are stashed.
+pub fn stash_push(
+    repo_root: &Path,
+    message: Option<&str>,
+    paths: &[String],
+    include_untracked: bool,
+) -> Result<()> {
+    for p in paths {
+        let _ = safe_repo_join(repo_root, p)?;
+    }
+    let mut args: Vec<String> = vec!["stash".into(), "push".into()];
+    if include_untracked {
+        args.push("--include-untracked".into());
+    }
+    if let Some(m) = message.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-m".into());
+        args.push(m.to_string());
+    }
+    if !paths.is_empty() {
+        args.push("--".into());
+        args.extend(paths.iter().cloned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_git_string(repo_root, &arg_refs, false)?;
+    if out.contains("No local changes to save") {
+        bail!("No local changes to stash");
+    }
+    Ok(())
+}
+
+/// List files changed inside a stash entry (including untracked files if stashed with `-u`).
+pub fn stash_changed_files(repo_root: &Path, stash_ref: &str) -> Result<Vec<ChangedFile>> {
+    validate_rev(stash_ref)?;
+    let mut files = match run_git_bytes(
+        repo_root,
+        &[
+            "stash",
+            "show",
+            "--include-untracked",
+            "--name-status",
+            "-z",
+            stash_ref,
+        ],
+        true,
+    ) {
+        Ok(raw) if !raw.is_empty() => parse_name_status_z(&raw),
+        _ => {
+            let parent = format!("{stash_ref}^1");
+            let raw = run_git_bytes(
+                repo_root,
+                &["diff", "--name-status", "-z", &parent, stash_ref],
+                true,
+            )
+            .unwrap_or_default();
+            parse_name_status_z(&raw)
+        }
+    };
+
+    // Ensure untracked files saved in the 3rd parent (`stash@{n}^3`) are always listed even on older Git
+    let existing: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    let p3 = format!("{stash_ref}^3");
+    if let Ok(raw_u) = run_git_bytes(repo_root, &["ls-tree", "-r", "--name-only", "-z", &p3], true)
+    {
+        for chunk in raw_u.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let path = String::from_utf8_lossy(chunk).into_owned();
+            if !existing.contains(&path) {
+                files.push(ChangedFile {
+                    path,
+                    old_path: None,
+                    status: FileStatus::Added,
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Read old (`stash@{n}^1`) and new (`stash@{n}` or `stash@{n}^3`) contents of a stashed file.
+pub fn read_stash_file_contents(
+    repo_root: &Path,
+    stash_ref: &str,
+    file: &ChangedFile,
+) -> Result<FileContentPair> {
+    validate_rev(stash_ref)?;
+    let _ = safe_repo_join(repo_root, &file.path)?;
+    if let Some(old_p) = &file.old_path {
+        let _ = safe_repo_join(repo_root, old_p)?;
+    }
+
+    let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+    let old_spec = format!("{stash_ref}^1:{old_path}");
+    let old_bytes = if file.status == FileStatus::Added {
+        Vec::new()
+    } else {
+        run_git_bytes(repo_root, &["cat-file", "blob", &old_spec], true).unwrap_or_default()
+    };
+
+    let new_bytes = if file.status == FileStatus::Deleted {
+        Vec::new()
+    } else {
+        let new_spec = format!("{stash_ref}:{}", file.path);
+        let untracked_spec = format!("{stash_ref}^3:{}", file.path);
+        run_git_bytes(repo_root, &["cat-file", "blob", &new_spec], true)
+            .or_else(|_| run_git_bytes(repo_root, &["cat-file", "blob", &untracked_spec], true))
+            .unwrap_or_default()
+    };
+
+    build_content_pair(&file.path, file.old_path.clone(), old_bytes, new_bytes)
+}
+
+pub fn stash_apply(repo_root: &Path, stash_ref: &str) -> Result<()> {
+    validate_rev(stash_ref)?;
+    run_git_string(repo_root, &["stash", "apply", stash_ref], false)?;
+    Ok(())
+}
+
+pub fn stash_pop(repo_root: &Path, stash_ref: &str) -> Result<()> {
+    validate_rev(stash_ref)?;
+    run_git_string(repo_root, &["stash", "pop", stash_ref], false)?;
+    Ok(())
+}
+
+pub fn stash_drop(repo_root: &Path, stash_ref: &str) -> Result<()> {
+    validate_rev(stash_ref)?;
+    run_git_string(repo_root, &["stash", "drop", stash_ref], false)?;
+    Ok(())
+}
+
+// ─── Git Blame (Annotate) ────────────────────────────────────────────────────
+
+/// Run `git blame --line-porcelain` on a file (working tree if `rev` is `None`, or at `rev`).
+pub fn git_blame(
+    repo_root: &Path,
+    rev: Option<&str>,
+    rel_path: &str,
+) -> Result<Vec<BlameLine>> {
+    let _ = safe_repo_join(repo_root, rel_path)?;
+    let mut args: Vec<&str> = vec!["blame", "--line-porcelain"];
+    if let Some(r) = rev {
+        validate_rev(r)?;
+        args.push(r);
+    }
+    args.push("--");
+    args.push(rel_path);
+
+    let raw = match run_git_string(repo_root, &args, true) {
+        Ok(s) => s,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let now = Utc::now().timestamp();
+    let now_year = DateTime::from_timestamp(now, 0)
+        .map(|d| d.format("%Y").to_string())
+        .unwrap_or_default();
+
+    #[derive(Clone, Default)]
+    struct CommitMeta {
+        author: String,
+        timestamp: i64,
+        summary: String,
+    }
+    let mut meta_cache: std::collections::HashMap<String, CommitMeta> =
+        std::collections::HashMap::new();
+    let mut lines_out: Vec<BlameLine> = Vec::new();
+
+    let mut cur_hash: Option<String> = None;
+    let mut cur_meta = CommitMeta::default();
+
+    for line in raw.lines() {
+        if line.starts_with('\t') {
+            if let Some(hash) = cur_hash.take() {
+                let entry = meta_cache
+                    .entry(hash.clone())
+                    .or_insert_with(|| cur_meta.clone());
+                if !cur_meta.author.is_empty() {
+                    entry.author = cur_meta.author.clone();
+                }
+                if cur_meta.timestamp > 0 {
+                    entry.timestamp = cur_meta.timestamp;
+                }
+                if !cur_meta.summary.is_empty() {
+                    entry.summary = cur_meta.summary.clone();
+                }
+                let is_uncommitted = hash.chars().all(|c| c == '0');
+                let short_hash: String = hash.chars().take(7).collect();
+                let short_date = if is_uncommitted {
+                    "Local".to_string()
+                } else {
+                    format_short_date(entry.timestamp, &now_year)
+                };
+                let relative_time = if is_uncommitted {
+                    "uncommitted".to_string()
+                } else {
+                    format_relative_time(entry.timestamp, now)
+                };
+                lines_out.push(BlameLine {
+                    hash,
+                    short_hash,
+                    author: if is_uncommitted {
+                        "Not Committed".to_string()
+                    } else {
+                        entry.author.clone()
+                    },
+                    timestamp: entry.timestamp,
+                    short_date,
+                    relative_time,
+                    summary: entry.summary.clone(),
+                    is_uncommitted,
+                });
+            }
+            cur_meta = CommitMeta::default();
+            continue;
+        }
+
+        if cur_hash.is_none() {
+            // Header line: `<40-hex-hash> <orig-line> <final-line> [<num-lines>]`
+            let mut parts = line.split_whitespace();
+            if let Some(h) = parts.next()
+                && h.len() == 40
+                && h.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                cur_hash = Some(h.to_string());
+                if let Some(cached) = meta_cache.get(h) {
+                    cur_meta = cached.clone();
+                }
+            }
+        } else if let Some(a) = line.strip_prefix("author ") {
+            cur_meta.author = a.trim().to_string();
+        } else if let Some(t) = line.strip_prefix("author-time ") {
+            if let Ok(ts) = t.trim().parse::<i64>() {
+                cur_meta.timestamp = ts;
+            }
+        } else if let Some(s) = line.strip_prefix("summary ") {
+            cur_meta.summary = s.trim().to_string();
+        }
+    }
+
+    Ok(lines_out)
+}
+
+fn format_short_date(ts: i64, _now_year: &str) -> String {
+    use chrono::Datelike;
+    let Some(dt) = DateTime::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    format!("{}/{}/{}", dt.year(), dt.month(), dt.day())
+}
+
+fn validate_rev(rev: &str) -> Result<()> {
+    if rev.is_empty() || rev.starts_with('-') {
+        bail!("invalid git revision: {rev}");
+    }
+    Ok(())
+}
+
+fn parse_name_status_z(raw: &[u8]) -> Vec<ChangedFile> {
+    let mut tokens: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let code = &tokens[i];
+        let first = code.chars().next().unwrap_or('M');
+        if matches!(first, 'R' | 'C') {
+            if i + 2 < tokens.len() {
+                let old_path = std::mem::take(&mut tokens[i + 1]);
+                let new_path = std::mem::take(&mut tokens[i + 2]);
+                out.push(ChangedFile {
+                    path: new_path,
+                    old_path: Some(old_path),
+                    status: FileStatus::Renamed,
+                });
+                i += 3;
+                continue;
+            }
+            break;
+        } else if i + 1 < tokens.len() {
+            let path = std::mem::take(&mut tokens[i + 1]);
+            let status = match first {
+                'A' => FileStatus::Added,
+                'D' => FileStatus::Deleted,
+                'U' => FileStatus::Conflicted,
+                _ => FileStatus::Modified,
+            };
+            out.push(ChangedFile {
+                path,
+                old_path: None,
+                status,
+            });
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn init_temp_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        run_git_string(root, &["init", "-b", "main"], false).unwrap();
+        run_git_string(root, &["config", "user.name", "JetDiff Test"], false).unwrap();
+        run_git_string(root, &["config", "user.email", "test@jetdiff.dev"], false).unwrap();
+        run_git_string(root, &["config", "commit.gpgsign", "false"], false).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_status_types_chinese_rename_binary() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        fs::write(root.join("keep.txt"), "hello\n").unwrap();
+        fs::write(root.join("to_delete.txt"), "bye\n").unwrap();
+        fs::write(root.join("old_name.kt"), "class Old { val x = 1 }\n").unwrap();
+        fs::create_dir_all(root.join("中文目录")).unwrap();
+        fs::write(root.join("中文目录/说明.md"), "# 初始标题\n").unwrap();
+        fs::write(root.join("icon.bin"), [0u8, 1, 2, 3, 255, 0, 42]).unwrap();
+
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "initial"], false).unwrap();
+
+        // Create every kind of status
+        fs::write(root.join("keep.txt"), "hello world\n").unwrap();
+        fs::remove_file(root.join("to_delete.txt")).unwrap();
+        fs::write(root.join("中文目录/说明.md"), "# 更新标题\n").unwrap();
+        fs::write(root.join("untracked_中文.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("icon.bin"), [0u8, 9, 8, 7, 0, 1]).unwrap();
+        run_git_string(root, &["mv", "old_name.kt", "new_name.kt"], false).unwrap();
+
+        let files = status(root).unwrap();
+        let find = |p: &str| files.iter().find(|f| f.path == p).cloned();
+
+        assert_eq!(find("keep.txt").unwrap().status, FileStatus::Modified);
+        assert_eq!(find("to_delete.txt").unwrap().status, FileStatus::Deleted);
+        assert_eq!(find("中文目录/说明.md").unwrap().status, FileStatus::Modified);
+        assert_eq!(find("untracked_中文.rs").unwrap().status, FileStatus::Untracked);
+        let renamed = find("new_name.kt").unwrap();
+        assert_eq!(renamed.status, FileStatus::Renamed);
+        assert_eq!(renamed.old_path.as_deref(), Some("old_name.kt"));
+
+        // Verify binary detection
+        let bin_pair = read_working_diff_contents(root, &find("icon.bin").unwrap()).unwrap();
+        assert!(bin_pair.is_binary);
+    }
+
+    #[test]
+    fn test_partial_commit_three_hunks_commit_first_and_third_only() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        let original = "\
+fn one() { println!(\"1\"); }
+// pad 1
+// pad 2
+// pad 3
+// pad 4
+fn two() { println!(\"2\"); }
+// pad 5
+// pad 6
+// pad 7
+// pad 8
+fn three() { println!(\"3\"); }
+";
+        let modified = "\
+fn one() { println!(\"1-NEW\"); }
+// pad 1
+// pad 2
+// pad 3
+// pad 4
+fn two() { println!(\"2-KEEP-IN-WORKDIR\"); }
+// pad 5
+// pad 6
+// pad 7
+// pad 8
+fn three() { println!(\"3-NEW\"); }
+";
+        fs::write(root.join("sample.rs"), original).unwrap();
+        run_git_string(root, &["add", "sample.rs"], false).unwrap();
+        run_git_string(root, &["commit", "-m", "base"], false).unwrap();
+
+        fs::write(root.join("sample.rs"), modified).unwrap();
+        let changed = status(root).unwrap();
+        assert_eq!(changed.len(), 1);
+        let file = changed[0].clone();
+
+        // Commit ONLY hunk 0 and hunk 2 (leaving hunk 1 in working tree!)
+        let selected: HashSet<usize> = [0, 2].into_iter().collect();
+        commit_partial(
+            root,
+            "partial commit hunks 1 and 3",
+            &[PartialFileCommit {
+                file: file.clone(),
+                selected_hunks: Some(selected),
+                ignore_whitespace: false,
+            }],
+            false,
+            false,
+        )
+        .unwrap();
+
+        // Verify HEAD has hunk 0 & hunk 2 ONLY
+        let head_content = run_git_string(root, &["show", "HEAD:sample.rs"], true).unwrap();
+        assert!(head_content.contains("1-NEW"));
+        assert!(head_content.contains("println!(\"2\")"));
+        assert!(!head_content.contains("2-KEEP-IN-WORKDIR"));
+        assert!(head_content.contains("3-NEW"));
+
+        // Verify working tree still retains ALL 3 edits, so remaining diff vs HEAD is strictly hunk 2!
+        let disk_content = fs::read_to_string(root.join("sample.rs")).unwrap();
+        assert_eq!(disk_content, modified);
+
+        let remaining = read_working_diff_contents(root, &file).unwrap();
+        let remaining_diff = compute_diff(
+            &remaining.old_text,
+            &remaining.new_text,
+            DiffOptions::default(),
+            &HashSet::new(),
+        );
+        assert_eq!(remaining_diff.hunks.len(), 1);
+        assert_eq!(remaining_diff.additions, 1);
+        assert_eq!(remaining_diff.deletions, 1);
+    }
+
+    #[test]
+    fn test_single_hunk_revert_preserves_other_hunks() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        let original = "a\n1\n2\n3\n4\nb\n5\n6\n7\n8\nc\n";
+        let modified = "a-mod\n1\n2\n3\n4\nb-mod\n5\n6\n7\n8\nc-mod\n";
+        fs::write(root.join("f.txt"), original).unwrap();
+        run_git_string(root, &["add", "f.txt"], false).unwrap();
+        run_git_string(root, &["commit", "-m", "base"], false).unwrap();
+
+        fs::write(root.join("f.txt"), modified).unwrap();
+        let file = status(root).unwrap().remove(0);
+        let pair = read_working_diff_contents(root, &file).unwrap();
+        let diff = compute_diff(
+            &pair.old_text,
+            &pair.new_text,
+            DiffOptions::default(),
+            &HashSet::new(),
+        );
+        assert_eq!(diff.hunks.len(), 3);
+
+        // Revert middle hunk (index 1)
+        revert_hunk_on_disk(root, &file, &pair.old_text, &pair.new_text, &diff.hunks[1]).unwrap();
+        let after = fs::read_to_string(root.join("f.txt")).unwrap();
+        assert_eq!(after, "a-mod\n1\n2\n3\n4\nb\n5\n6\n7\n8\nc-mod\n");
+    }
+
+    #[test]
+    fn test_worktree_discovery_and_isolation() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("readme.md"), "# Main\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "init"], false).unwrap();
+
+        let wt_parent = TempDir::new().unwrap();
+        let wt_path = wt_parent.path().join("feature-wt");
+        run_git_string(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/worktree",
+                wt_path.to_str().unwrap(),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let wts = list_worktrees(root).unwrap();
+        assert_eq!(wts.len(), 2);
+        assert!(wts.iter().any(|w| w.branch.as_deref() == Some("main")));
+        assert!(wts.iter().any(|w| w.branch.as_deref() == Some("feat/worktree")));
+
+        // Verify isolation: edit in worktree does not dirty main
+        fs::write(wt_path.join("readme.md"), "# Feature Worktree\n").unwrap();
+        assert!(status(root).unwrap().is_empty());
+        assert_eq!(status(&wt_path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_log_and_dual_commit_diff() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "first commit"], false).unwrap();
+
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        fs::write(root.join("b.txt"), "hello\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "second commit"], false).unwrap();
+
+        let log = git_log(root, &LogFilter::default()).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].subject, "second commit");
+        assert_eq!(log[1].subject, "first commit");
+
+        let diff_files = diff_two_commits_files(root, &log[1].hash, &log[0].hash).unwrap();
+        assert_eq!(diff_files.len(), 2);
+        let pair = read_commit_diff_contents(
+            root,
+            Some(&log[1].hash),
+            &log[0].hash,
+            &diff_files[0],
+        )
+        .unwrap();
+        assert_eq!(pair.old_text, "v1\n");
+        assert_eq!(pair.new_text, "v2\n");
+    }
+
+    #[test]
+    fn test_subrepo_discovery_multi_commit_union_and_authors() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        fs::write(root.join("root.txt"), "r1\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "root init"], false).unwrap();
+
+        // Create a nested sub-repository under libs/im_sdk
+        let sub_dir = root.join("libs/im_sdk");
+        fs::create_dir_all(&sub_dir).unwrap();
+        run_git_string(&sub_dir, &["init", "-b", "dev"], false).unwrap();
+        run_git_string(&sub_dir, &["config", "user.name", "Alice"], false).unwrap();
+        run_git_string(&sub_dir, &["config", "user.email", "alice@test.dev"], false).unwrap();
+        fs::write(sub_dir.join("Sdk.kt"), "class Sdk\n").unwrap();
+        run_git_string(&sub_dir, &["add", "."], false).unwrap();
+        run_git_string(&sub_dir, &["commit", "-m", "sdk init"], false).unwrap();
+
+        let repos = discover_sub_repos(root);
+        assert_eq!(repos.len(), 2);
+        assert!(repos[0].is_root);
+        assert_eq!(repos[1].rel_path, "libs/im_sdk");
+        assert_eq!(repos[1].branch, "dev");
+
+        // Multi-commit union + authors test in root repo
+        fs::write(root.join("a.txt"), "a1\n").unwrap();
+        run_git_string(root, &["add", "a.txt"], false).unwrap();
+        run_git_string(root, &["commit", "-m", "add a"], false).unwrap();
+
+        run_git_string(root, &["config", "user.name", "Bob"], false).unwrap();
+        fs::write(root.join("a.txt"), "a2\n").unwrap();
+        fs::write(root.join("b.txt"), "b1\n").unwrap();
+        run_git_string(root, &["add", "a.txt", "b.txt"], false).unwrap();
+        run_git_string(root, &["commit", "-m", "update a and add b"], false).unwrap();
+
+        let (authors, me) = list_authors(root);
+        assert_eq!(me.as_deref(), Some("Bob"));
+        assert!(authors.iter().any(|a| a.name == "Bob"));
+        assert!(authors.iter().any(|a| a.name == "JetDiff Test"));
+
+        let log = git_log(root, &LogFilter::default()).unwrap();
+        assert_eq!(log.len(), 3);
+        let selected = vec![
+            (log[0].hash.clone(), log[0].parents.first().cloned()),
+            (log[1].hash.clone(), log[1].parents.first().cloned()),
+        ];
+        let agg = multi_commit_changed_files(root, &selected).unwrap();
+        assert_eq!(agg.len(), 2);
+        let a_entry = agg.iter().find(|m| m.file.path == "a.txt").unwrap();
+        assert_eq!(a_entry.target_rev, log[0].hash);
+        assert_eq!(a_entry.base_rev, log[1].parents.first().cloned());
+
+        let bob_only = git_log(
+            root,
+            &LogFilter {
+                authors: vec!["Bob".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bob_only.len(), 1);
+        assert_eq!(bob_only[0].subject, "update a and add b");
+    }
+
+    #[test]
+    fn test_stash_blame_add_and_patch() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        // 1. Add-to-git + patch generation on untracked file
+        fs::write(root.join("new_feature.kt"), "val x = 1\nval y = 2\n").unwrap();
+        let st_before = status(root).unwrap();
+        assert_eq!(
+            st_before
+                .iter()
+                .find(|f| f.path == "new_feature.kt")
+                .unwrap()
+                .status,
+            FileStatus::Untracked
+        );
+        add_file_to_git(root, "new_feature.kt").unwrap();
+        let st_after = status(root).unwrap();
+        assert_eq!(
+            st_after
+                .iter()
+                .find(|f| f.path == "new_feature.kt")
+                .unwrap()
+                .status,
+            FileStatus::Added
+        );
+        let patch = file_patch_text(
+            root,
+            st_after
+                .iter()
+                .find(|f| f.path == "new_feature.kt")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(patch.contains("+val x = 1"));
+        run_git_string(root, &["commit", "-m", "feat: add new_feature"], false).unwrap();
+
+        // 2. Git Blame with committed + uncommitted edits
+        fs::write(
+            root.join("new_feature.kt"),
+            "val x = 1\nval y = 200\nval z = 3\n",
+        )
+        .unwrap();
+        let blame = git_blame(root, None, "new_feature.kt").unwrap();
+        assert_eq!(blame.len(), 3);
+        assert!(!blame[0].is_uncommitted);
+        assert_eq!(blame[0].author, "JetDiff Test");
+        assert_eq!(blame[0].summary, "feat: add new_feature");
+        assert!(blame[1].is_uncommitted);
+        assert!(blame[2].is_uncommitted);
+
+        // 3. Stash push (including untracked) + list + files + contents + pop
+        fs::write(root.join("scratch.txt"), "temp work\n").unwrap();
+        stash_push(root, Some("wip refactor"), &[], true).unwrap();
+        assert!(status(root).unwrap().is_empty());
+
+        let stashes = list_stashes(root).unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].reference, "stash@{0}");
+        assert_eq!(stashes[0].message, "wip refactor");
+
+        let sfiles = stash_changed_files(root, "stash@{0}").unwrap();
+        assert!(sfiles.iter().any(|f| f.path == "new_feature.kt"));
+        assert!(sfiles.iter().any(|f| f.path == "scratch.txt"));
+
+        let f_mod = sfiles.iter().find(|f| f.path == "new_feature.kt").unwrap();
+        let pair = read_stash_file_contents(root, "stash@{0}", f_mod).unwrap();
+        assert!(pair.old_text.contains("val y = 2"));
+        assert!(pair.new_text.contains("val y = 200"));
+
+        let f_unv = sfiles.iter().find(|f| f.path == "scratch.txt").unwrap();
+        let pair_u = read_stash_file_contents(root, "stash@{0}", f_unv).unwrap();
+        assert!(pair_u.old_text.is_empty());
+        assert_eq!(pair_u.new_text, "temp work\n");
+
+        stash_pop(root, "stash@{0}").unwrap();
+        assert!(list_stashes(root).unwrap().is_empty());
+        assert!(root.join("scratch.txt").exists());
+    }
+}

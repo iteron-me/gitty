@@ -1,0 +1,24 @@
+[package]
+name = "jetdiff-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gitty-gui"
+path = "src/main.rs"
+
+[features]
+default = []
+snapshot = ["gpui/test-support", "gpui_platform/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jetdiff-theme = { path = "../theme" }
+jetdiff-git-core = { path = "../git-core" }
+jetdiff-diff-engine = { path = "../diff-engine" }
+jetdiff-syntax = { path = "../syntax" }

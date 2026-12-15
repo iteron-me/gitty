@@ -1,0 +1,8750 @@
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollHandle,
+    ScrollStrategy, SharedString, Subscription, UTF16Selection, UniformListScrollHandle, Window,
+    WindowAppearance, WindowControlArea, actions, div, prelude::*, px, svg, uniform_list,
+};
+use jetdiff_diff_engine::{DiffOptions, SideRow, compute_diff};
+use jetdiff_git_core::{
+    AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
+    FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
+    WorktreeInfo, add_file_to_git, build_file_tree, collect_dir_keys, collect_node_paths,
+    commit_partial, compute_group_check_state, delete_file_from_repo, discover_repo_root,
+    discover_sub_repos, fetch, file_patch_text, git_blame, git_log, last_commit_message,
+    list_authors, list_branches, list_stashes, list_top_level_dirs, list_worktrees,
+    multi_commit_changed_files, pull, push, read_commit_diff_contents, read_stash_file_contents,
+    read_working_diff_contents, repo_info, revert_hunk_on_disk, rollback_file, stash_apply,
+    stash_changed_files, stash_drop, stash_pop, stash_push, status, write_working_file_on_disk,
+};
+use jetdiff_syntax::highlight_file;
+use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
+
+use crate::code_editor::{
+    CodeEditorBuffer, ReadOnlySelection, TextPos, snap_char_boundary, utf8_to_utf16, utf16_to_utf8,
+    word_range_at,
+};
+use crate::diff_pane::{
+    DiffCallbacks, DiffRenderProps, DiffViewMode, LoadedDiff, SearchHit, compute_search_hits,
+    render_diff_pane,
+};
+use crate::log_pane::{
+    DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, render_log_view,
+};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::ui_helpers::{
+    checkbox_visual, file_status_color, file_type_icon, folder_icon, header_icon_action_button,
+    icon_button, tree_chevron,
+};
+use crate::watcher::{RepoWatcher, start_repo_watcher};
+
+actions!(
+    jetdiff,
+    [
+        NextDiff,
+        PrevDiff,
+        ToggleMaximizeDiff,
+        RollbackSelected,
+        FocusCommitMessage,
+        ExecuteCommit,
+        ToggleFind,
+        EscapeAction,
+        SwitchToCommit,
+        SwitchToLog,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        OpenRepository,
+        RefreshRepo,
+        SaveInlineEdits,
+        UndoAction,
+        RedoAction,
+        QuitApp,
+        CloseWindow,
+        MinimizeWindow,
+        HideApp,
+    ]
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    Commit,
+    Log,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitSidebarTab {
+    Changes,
+    Stash,
+}
+
+#[derive(Debug, Clone)]
+struct RepoStashEntry {
+    repo_rel: String,
+    repo_name: String,
+    repo_root: PathBuf,
+    entry: StashEntry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn resolve_is_dark(self, appearance: WindowAppearance) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::Light => false,
+            Self::System => matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        }
+    }
+
+    pub fn icon(self) -> &'static [u8] {
+        match self {
+            Self::System => icons::THEME_SYSTEM,
+            Self::Light => icons::THEME_LIGHT,
+            Self::Dark => icons::THEME_DARK,
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::System => "Theme: Auto (System) · click for Light",
+            Self::Light => "Theme: Light · click for Dark",
+            Self::Dark => "Theme: Dark · click for Auto (System)",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub initial_path: Option<PathBuf>,
+    pub initial_view: ActiveView,
+    pub compare_top_two: bool,
+    pub select_file: Option<String>,
+    pub initial_blame: bool,
+    pub initial_stash: bool,
+    pub initial_theme: Option<ThemePreference>,
+}
+
+#[derive(Debug, Clone)]
+enum ConfirmAction {
+    RollbackFile {
+        repo_root: PathBuf,
+        file: ChangedFile,
+    },
+    DeleteFile {
+        repo_root: PathBuf,
+        file: ChangedFile,
+    },
+    DropStash {
+        repo_root: PathBuf,
+        stash_ref: String,
+        message: String,
+    },
+    RevertHunk {
+        repo_root: PathBuf,
+        file_key: String,
+        file: ChangedFile,
+        hunk_id: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    repo_rel: String,
+    repo_root: PathBuf,
+    file: ChangedFile,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+struct StatusBanner {
+    is_error: bool,
+    message: String,
+}
+
+pub struct JetDiffApp {
+    focus_handle: FocusHandle,
+    theme: JetBrainsDarkTheme,
+    theme_pref: ThemePreference,
+    active_view: ActiveView,
+
+    // Repositories, Recent Projects, Sub-Repositories & Worktrees
+    repo_root: Option<PathBuf>,
+    recent_repos: Vec<PathBuf>,
+    welcome_error: Option<String>,
+    opened_tabs: Vec<PathBuf>,
+    repo_info: Option<RepoInfo>,
+    worktrees: Vec<WorktreeInfo>,
+    worktree_menu_open: bool,
+    /// Root repo (index 0) + all discovered Git submodules / nested `.git` sub-repositories.
+    sub_repos: Vec<SubRepoInfo>,
+    /// Changed files keyed by `repo_rel` (`""` for root repo, `"libs/im_sdk"` for sub-repo).
+    sub_repo_files: HashMap<String, Vec<ChangedFile>>,
+    /// Built `(tracked_tree, unversioned_tree)` per `repo_rel`.
+    sub_repo_trees: HashMap<String, (Vec<FileTreeNode>, Vec<FileTreeNode>)>,
+    collapsed_repos: HashSet<String>,
+
+    // Background watcher & IPC
+    _watcher: Option<RepoWatcher>,
+    _ipc_guard: Option<crate::ipc::IpcServerGuard>,
+    watcher_rx: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
+
+    // Commit View State
+    sidebar_tab: CommitSidebarTab,
+    changed_files: Vec<ChangedFile>,
+    changes_tree: Vec<FileTreeNode>,
+    unversioned_tree: Vec<FileTreeNode>,
+    tree_view_mode: bool,
+    collapsed_dirs: HashSet<String>,
+    changes_group_collapsed: bool,
+    unversioned_group_collapsed: bool,
+    checked_files: HashSet<String>,
+    /// Per-file hunk selection override (present only when a subset of hunks is selected).
+    partial_hunk_selections: HashMap<String, HashSet<usize>>,
+    selected_file_path: Option<String>,
+    sidebar_width: f32,
+    dragging_sidebar: bool,
+    file_tree_scroll: UniformListScrollHandle,
+
+    // Native Git Stash State (default all collapsed, independent multi-expand)
+    stashes: Vec<RepoStashEntry>,
+    expanded_stashes: HashSet<(String, String)>,
+    stash_files_cache: HashMap<(String, String), Vec<ChangedFile>>,
+    active_stash_key: Option<(String, String)>,
+    selected_stash_file: Option<(String, String, ChangedFile)>,
+    stash_diff_loaded: Option<LoadedDiff>,
+    stash_diff_loading: bool,
+    stash_dialog_open: bool,
+    stash_message_input: Entity<TextInput>,
+    stash_scroll: ScrollHandle,
+    stash_diff_left_scroll: UniformListScrollHandle,
+    stash_diff_right_scroll: UniformListScrollHandle,
+    stash_diff_unified_scroll: UniformListScrollHandle,
+    stash_left_origin_x: Rc<Cell<f32>>,
+    stash_right_origin_x: Rc<Cell<f32>>,
+    stash_expanded_folds: HashSet<usize>,
+    stash_active_hunk: Option<usize>,
+
+    // Git Blame (Annotate) State
+    blame_enabled: bool,
+    commit_blame_lines: Option<Arc<Vec<BlameLine>>>,
+    commit_blame_loading: bool,
+    log_blame_lines: Option<Arc<Vec<BlameLine>>>,
+    log_blame_loading: bool,
+    pending_jump_commit_hash: Option<String>,
+
+    // Commit Box State
+    commit_input: Entity<TextInput>,
+    amend_checked: bool,
+    committing: bool,
+    status_banner: Option<StatusBanner>,
+
+    // Commit Diff State
+    diff_loaded: Option<LoadedDiff>,
+    diff_loading: bool,
+    diff_mode: DiffViewMode,
+    fold_unchanged: bool,
+    ignore_whitespace: bool,
+    expanded_folds: HashSet<usize>,
+    active_hunk: Option<usize>,
+    diff_maximized: bool,
+    code_font_size: f32,
+    diff_left_scroll: UniformListScrollHandle,
+    diff_right_scroll: UniformListScrollHandle,
+    diff_unified_scroll: UniformListScrollHandle,
+    diff_search_open: bool,
+    diff_search_input: Entity<TextInput>,
+    diff_search_hits: Vec<SearchHit>,
+    diff_search_idx: usize,
+
+    // Right-Pane Live IDE Code Editor & Drag Selection State
+    right_editor_focus: FocusHandle,
+    code_editor: Option<CodeEditorBuffer>,
+    readonly_selection: Option<ReadOnlySelection>,
+    log_readonly_selection: Option<ReadOnlySelection>,
+    commit_left_origin_x: Rc<Cell<f32>>,
+    commit_right_origin_x: Rc<Cell<f32>>,
+    log_left_origin_x: Rc<Cell<f32>>,
+    log_right_origin_x: Rc<Cell<f32>>,
+    /// Undo stack for instant one-click hunk reverts: `(repo_root, file_key, rel_path, previous_disk_text)`.
+    hunk_revert_undo: Vec<(PathBuf, String, String, String)>,
+    cli_installed: bool,
+
+    // Log View State
+    show_branches_panel: bool,
+    log_repo_rel: String,
+    branches: BranchList,
+    log_selected_branch: Option<String>,
+    log_authors: Vec<AuthorInfo>,
+    log_git_me: Option<String>,
+    log_selected_authors: HashSet<String>,
+    log_author_input: Entity<TextInput>,
+    log_selected_date: DateRangePreset,
+    log_top_level_dirs: Vec<String>,
+    log_open_filter_menu: Option<LogFilterMenu>,
+    log_query_input: Entity<TextInput>,
+    log_path_input: Entity<TextInput>,
+    log_commits: Arc<Vec<CommitEntry>>,
+    log_loading: bool,
+    log_selected_indices: Vec<usize>,
+    log_last_clicked_idx: Option<usize>,
+    log_scroll: UniformListScrollHandle,
+    log_branches_scroll: ScrollHandle,
+    log_files_scroll: UniformListScrollHandle,
+    log_multi_files: Vec<MultiCommitFile>,
+    log_commit_files: Vec<ChangedFile>,
+    log_commit_tree: Vec<FileTreeNode>,
+    log_collapsed_dirs: HashSet<String>,
+    log_selected_file: Option<ChangedFile>,
+    log_diff_loaded: Option<LoadedDiff>,
+    log_diff_loading: bool,
+    log_diff_left_scroll: UniformListScrollHandle,
+    log_diff_right_scroll: UniformListScrollHandle,
+    log_diff_unified_scroll: UniformListScrollHandle,
+    log_diff_maximized: bool,
+    log_expanded_folds: HashSet<usize>,
+    log_active_hunk: Option<usize>,
+    log_search_open: bool,
+    log_search_input: Entity<TextInput>,
+    log_search_hits: Vec<SearchHit>,
+    log_search_idx: usize,
+
+    // Overlays
+    confirm_modal: Option<ConfirmAction>,
+    context_menu: Option<ContextMenuState>,
+
+    // Async generation counters (prevent stale background updates)
+    open_gen: u64,
+    status_gen: u64,
+    diff_gen: u64,
+    log_gen: u64,
+    log_files_gen: u64,
+    log_diff_gen: u64,
+    stash_diff_gen: u64,
+    commit_blame_gen: u64,
+    log_blame_gen: u64,
+    auto_save_gen: u64,
+    toast_gen: u64,
+    toast_last_seen: Option<String>,
+    initial_select_file: Option<String>,
+    initial_compare_top_two: bool,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for JetDiffApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl JetDiffApp {
+    pub fn new(
+        opts: LaunchOptions,
+        ipc_rx: Option<mpsc::Receiver<PathBuf>>,
+        ipc_guard: Option<crate::ipc::IpcServerGuard>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let commit_input =
+            cx.new(|cx| TextInput::new("Write a commit message…", true, cx).with_borderless(true));
+        let stash_message_input = cx.new(|cx| TextInput::new("Stash message (optional)…", false, cx));
+        let diff_search_input = cx.new(|cx| TextInput::new("Find in diff…", false, cx));
+        let log_search_input = cx.new(|cx| TextInput::new("Find in diff…", false, cx));
+        let log_author_input = cx.new(|cx| TextInput::new("Search users…", false, cx));
+        let log_query_input = cx.new(|cx| TextInput::new("Text or hash…", false, cx));
+        let log_path_input = cx.new(|cx| TextInput::new("Filter by path…", false, cx));
+
+        let (saved_theme_pref, saved_recent_repos) = load_gitty_config();
+        let theme_pref = opts.initial_theme.unwrap_or(saved_theme_pref);
+        let initial_is_dark = theme_pref.resolve_is_dark(window.appearance());
+        JetBrainsDarkTheme::set_active_dark(initial_is_dark);
+        let initial_theme = JetBrainsDarkTheme::for_dark(initial_is_dark);
+
+        let mut subscriptions = Vec::new();
+
+        // Automatically follow macOS Light/Dark system appearance when in System Auto mode
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            this.sync_theme_with_window(window, cx);
+        }));
+
+        // Automatically refresh repo status & diff whenever user switches back to Gitty
+        // (eliminating stale diff / "changed on disk" friction after external edits).
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && this.repo_root.is_some()
+                && !this.committing
+                && !this.is_code_editor_dirty()
+            {
+                this.refresh_repo_async(true, cx);
+            }
+        }));
+
+        subscriptions.push(cx.subscribe_in(
+            &commit_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => this.trigger_commit(false, window, cx),
+                TextInputEvent::Escape => {
+                    window.focus(&this.focus_handle, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &stash_message_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => {
+                    this.stash_dialog_open = false;
+                    this.stash_checked_or_all_async(cx);
+                    window.focus(&this.focus_handle, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.stash_dialog_open = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &diff_search_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => this.recompute_commit_search(cx),
+                TextInputEvent::Submit => this.jump_commit_search(true, cx),
+                TextInputEvent::Escape => {
+                    this.diff_search_open = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &log_search_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => this.recompute_log_search(cx),
+                TextInputEvent::Submit => this.jump_log_search(true, cx),
+                TextInputEvent::Escape => {
+                    this.log_search_open = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &log_author_input,
+            window,
+            |_this, _, event: &TextInputEvent, _window, cx| {
+                if matches!(event, TextInputEvent::Changed) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        for inp in [&log_query_input, &log_path_input] {
+            subscriptions.push(cx.subscribe_in(
+                inp,
+                window,
+                |this, _, event: &TextInputEvent, _window, cx| match event {
+                    TextInputEvent::Changed | TextInputEvent::Submit => {
+                        this.load_log_async(cx);
+                    }
+                    _ => {}
+                },
+            ));
+        }
+
+        let focus_handle = cx.focus_handle();
+        let right_editor_focus = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let mut app = Self {
+            focus_handle,
+            theme: initial_theme,
+            theme_pref,
+            active_view: opts.initial_view,
+            repo_root: None,
+            recent_repos: saved_recent_repos,
+            welcome_error: None,
+            opened_tabs: Vec::new(),
+            repo_info: None,
+            worktrees: Vec::new(),
+            worktree_menu_open: false,
+            sub_repos: Vec::new(),
+            sub_repo_files: HashMap::new(),
+            sub_repo_trees: HashMap::new(),
+            collapsed_repos: HashSet::new(),
+            _watcher: None,
+            _ipc_guard: ipc_guard,
+            watcher_rx: Arc::new(std::sync::Mutex::new(None)),
+            sidebar_tab: if opts.initial_stash {
+                CommitSidebarTab::Stash
+            } else {
+                CommitSidebarTab::Changes
+            },
+            changed_files: Vec::new(),
+            changes_tree: Vec::new(),
+            unversioned_tree: Vec::new(),
+            tree_view_mode: true,
+            collapsed_dirs: HashSet::new(),
+            changes_group_collapsed: false,
+            unversioned_group_collapsed: false,
+            checked_files: HashSet::new(),
+            partial_hunk_selections: HashMap::new(),
+            selected_file_path: None,
+            sidebar_width: metrics::DEFAULT_SIDEBAR_WIDTH,
+            dragging_sidebar: false,
+            file_tree_scroll: UniformListScrollHandle::new(),
+            stashes: Vec::new(),
+            expanded_stashes: HashSet::new(),
+            stash_files_cache: HashMap::new(),
+            active_stash_key: None,
+            selected_stash_file: None,
+            stash_diff_loaded: None,
+            stash_diff_loading: false,
+            stash_dialog_open: false,
+            stash_message_input,
+            stash_scroll: ScrollHandle::new(),
+            stash_diff_left_scroll: UniformListScrollHandle::new(),
+            stash_diff_right_scroll: UniformListScrollHandle::new(),
+            stash_diff_unified_scroll: UniformListScrollHandle::new(),
+            stash_left_origin_x: Rc::new(Cell::new(0.0)),
+            stash_right_origin_x: Rc::new(Cell::new(0.0)),
+            stash_expanded_folds: HashSet::new(),
+            stash_active_hunk: None,
+            blame_enabled: opts.initial_blame,
+            commit_blame_lines: None,
+            commit_blame_loading: false,
+            log_blame_lines: None,
+            log_blame_loading: false,
+            pending_jump_commit_hash: None,
+            commit_input,
+            amend_checked: false,
+            committing: false,
+            status_banner: None,
+            diff_loaded: None,
+            diff_loading: false,
+            diff_mode: DiffViewMode::SideBySide,
+            fold_unchanged: false,
+            ignore_whitespace: false,
+            expanded_folds: HashSet::new(),
+            active_hunk: None,
+            diff_maximized: false,
+            code_font_size: metrics::DEFAULT_CODE_FONT_SIZE,
+            diff_left_scroll: UniformListScrollHandle::new(),
+            diff_right_scroll: UniformListScrollHandle::new(),
+            diff_unified_scroll: UniformListScrollHandle::new(),
+            diff_search_open: false,
+            diff_search_input,
+            diff_search_hits: Vec::new(),
+            diff_search_idx: 0,
+            right_editor_focus,
+            code_editor: None,
+            readonly_selection: None,
+            log_readonly_selection: None,
+            commit_left_origin_x: Rc::new(Cell::new(0.0)),
+            commit_right_origin_x: Rc::new(Cell::new(0.0)),
+            log_left_origin_x: Rc::new(Cell::new(0.0)),
+            log_right_origin_x: Rc::new(Cell::new(0.0)),
+            hunk_revert_undo: Vec::new(),
+            cli_installed: is_gitty_cli_installed(),
+            show_branches_panel: true,
+            log_repo_rel: String::new(),
+            branches: BranchList {
+                current: None,
+                local: Vec::new(),
+                remote: Vec::new(),
+                tags: Vec::new(),
+            },
+            log_selected_branch: None,
+            log_authors: Vec::new(),
+            log_git_me: None,
+            log_selected_authors: HashSet::new(),
+            log_author_input,
+            log_selected_date: DateRangePreset::All,
+            log_top_level_dirs: Vec::new(),
+            log_open_filter_menu: None,
+            log_query_input,
+            log_path_input,
+            log_commits: Arc::new(Vec::new()),
+            log_loading: false,
+            log_selected_indices: Vec::new(),
+            log_last_clicked_idx: None,
+            log_scroll: UniformListScrollHandle::new(),
+            log_branches_scroll: ScrollHandle::new(),
+            log_files_scroll: UniformListScrollHandle::new(),
+            log_multi_files: Vec::new(),
+            log_commit_files: Vec::new(),
+            log_commit_tree: Vec::new(),
+            log_collapsed_dirs: HashSet::new(),
+            log_selected_file: None,
+            log_diff_loaded: None,
+            log_diff_loading: false,
+            log_diff_left_scroll: UniformListScrollHandle::new(),
+            log_diff_right_scroll: UniformListScrollHandle::new(),
+            log_diff_unified_scroll: UniformListScrollHandle::new(),
+            log_diff_maximized: false,
+            log_expanded_folds: HashSet::new(),
+            log_active_hunk: None,
+            log_search_open: false,
+            log_search_input,
+            log_search_hits: Vec::new(),
+            log_search_idx: 0,
+            confirm_modal: None,
+            context_menu: None,
+            open_gen: 0,
+            status_gen: 0,
+            diff_gen: 0,
+            log_gen: 0,
+            log_files_gen: 0,
+            log_diff_gen: 0,
+            stash_diff_gen: 0,
+            commit_blame_gen: 0,
+            log_blame_gen: 0,
+            auto_save_gen: 0,
+            toast_gen: 0,
+            toast_last_seen: None,
+            initial_select_file: opts.select_file,
+            initial_compare_top_two: opts.compare_top_two,
+            _subscriptions: subscriptions,
+        };
+
+        // Start lightweight background poll loop for IPC & file watcher notifications (zero UI block)
+        let watcher_rx_shared = app.watcher_rx.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+
+                // Drain IPC paths
+                let mut incoming_paths = Vec::new();
+                if let Some(ref rx) = ipc_rx {
+                    while let Ok(p) = rx.try_recv() {
+                        incoming_paths.push(p);
+                    }
+                }
+
+                // Drain file watcher triggers
+                let mut watcher_triggered = false;
+                if let Ok(guard) = watcher_rx_shared.lock()
+                    && let Some(ref rx) = *guard
+                {
+                    while rx.try_recv().is_ok() {
+                        watcher_triggered = true;
+                    }
+                }
+
+                if this.upgrade().is_none() {
+                    break;
+                }
+
+                if !incoming_paths.is_empty() || watcher_triggered {
+                    let ok = this.update(cx, |app, cx| {
+                        for path in incoming_paths {
+                            app.open_repository_path(path, cx);
+                            cx.activate(true);
+                        }
+                        if watcher_triggered && !app.committing && !app.is_code_editor_dirty() {
+                            app.refresh_repo_async(true, cx);
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        if let Some(p) = opts.initial_path {
+            app.open_repository_path(p, cx);
+        }
+        app
+    }
+
+    fn sync_theme_with_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let is_dark = self.theme_pref.resolve_is_dark(window.appearance());
+        if self.theme.is_dark != is_dark {
+            JetBrainsDarkTheme::set_active_dark(is_dark);
+            self.theme = JetBrainsDarkTheme::for_dark(is_dark);
+            cx.notify();
+        }
+    }
+
+    fn cycle_theme_preference(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.theme_pref = self.theme_pref.next();
+        let is_dark = self.theme_pref.resolve_is_dark(window.appearance());
+        JetBrainsDarkTheme::set_active_dark(is_dark);
+        self.theme = JetBrainsDarkTheme::for_dark(is_dark);
+        save_gitty_config(self.theme_pref, &self.recent_repos);
+        cx.notify();
+    }
+
+    fn prompt_open_repository(&mut self, cx: &mut Context<Self>) {
+        self.worktree_menu_open = false;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Git Repository".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(chosen) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_repository_path(chosen, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_recent_repo(&mut self, target: &PathBuf, cx: &mut Context<Self>) {
+        self.recent_repos.retain(|p| p != target);
+        save_gitty_config(self.theme_pref, &self.recent_repos);
+        cx.notify();
+    }
+
+    pub fn open_repository_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_gen = self.open_gen.wrapping_add(1);
+        let epoch = self.open_gen;
+        let current_root = self.repo_root.clone();
+        let path_display = path.display().to_string();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let root = discover_repo_root(&path)?;
+                    if current_root.as_ref() == Some(&root) {
+                        return anyhow::Ok((root, None, None));
+                    }
+                    let (tx, rx) = mpsc::channel::<()>();
+                    let watcher = start_repo_watcher(root.clone(), move || {
+                        let _ = tx.send(());
+                    })
+                    .ok();
+                    anyhow::Ok((root, watcher, Some(rx)))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.open_gen != epoch {
+                    return;
+                }
+                let (root, new_watcher, new_rx) = match outcome {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let msg = format!(
+                            "“{path_display}” is not a Git repository. Please choose a folder containing a .git repository.",
+                        );
+                        if app.repo_root.is_none() {
+                            app.welcome_error = Some(msg);
+                        } else {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: msg,
+                            });
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+
+                app.welcome_error = None;
+                // Record at the top of Recent Repositories
+                app.recent_repos.retain(|p| p != &root);
+                app.recent_repos.insert(0, root.clone());
+                app.recent_repos.truncate(10);
+                save_gitty_config(app.theme_pref, &app.recent_repos);
+
+                if app.repo_root.as_ref() == Some(&root) {
+                    app.refresh_repo_async(true, cx);
+                    return;
+                }
+
+                if !app.opened_tabs.contains(&root) {
+                    app.opened_tabs.push(root.clone());
+                }
+
+                app.repo_root = Some(root);
+                app.worktree_menu_open = false;
+                app.sub_repos.clear();
+                app.sub_repo_files.clear();
+                app.sub_repo_trees.clear();
+                app.collapsed_repos.clear();
+                app.stashes.clear();
+                app.expanded_stashes.clear();
+                app.stash_files_cache.clear();
+                app.active_stash_key = None;
+                app.selected_stash_file = None;
+                app.stash_diff_loaded = None;
+                app.log_repo_rel.clear();
+                app.log_selected_authors.clear();
+                app.log_selected_date = DateRangePreset::All;
+                app.log_open_filter_menu = None;
+                app.log_last_clicked_idx = None;
+                app.log_multi_files.clear();
+                app.selected_file_path = None;
+                app.checked_files.clear();
+                app.partial_hunk_selections.clear();
+                app.diff_loaded = None;
+                app.active_hunk = None;
+                app.clear_inline_edit_state();
+                app.expanded_folds.clear();
+                app.log_selected_indices.clear();
+                app.log_commit_files.clear();
+                app.log_commit_tree.clear();
+                app.log_selected_file = None;
+                app.log_diff_loaded = None;
+                app.log_selected_branch = None;
+
+                if let Some(rx) = new_rx
+                    && let Ok(mut guard) = app.watcher_rx.lock()
+                {
+                    *guard = Some(rx);
+                }
+                app._watcher = new_watcher;
+
+                app.refresh_repo_async(true, cx);
+                app.load_log_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn repo_root_for_rel(&self, repo_rel: &str) -> Option<PathBuf> {
+        if repo_rel.is_empty() {
+            return self.repo_root.clone();
+        }
+        self.sub_repos
+            .iter()
+            .find(|r| r.rel_path == repo_rel)
+            .map(|r| r.root.clone())
+    }
+
+    fn active_log_repo_root(&self) -> Option<PathBuf> {
+        self.repo_root_for_rel(&self.log_repo_rel)
+            .or_else(|| self.repo_root.clone())
+    }
+
+    fn total_changed_file_count(&self) -> usize {
+        if self.sub_repos.len() <= 1 {
+            self.changed_files.len()
+        } else {
+            self.sub_repo_files.values().map(Vec::len).sum()
+        }
+    }
+
+    fn all_changed_file_keys(&self) -> Vec<String> {
+        if self.sub_repos.len() <= 1 {
+            return self.changed_files.iter().map(|f| f.path.clone()).collect();
+        }
+        let mut keys = Vec::new();
+        for repo in &self.sub_repos {
+            if let Some(files) = self.sub_repo_files.get(&repo.rel_path) {
+                for f in files {
+                    keys.push(make_file_key(&repo.rel_path, &f.path));
+                }
+            }
+        }
+        keys
+    }
+
+    fn selected_file_and_repo(&self) -> Option<(PathBuf, String, ChangedFile)> {
+        let key = self.selected_file_path.as_deref()?;
+        let (repo_rel, rel_path) = split_file_key(key);
+        let root = self.repo_root_for_rel(repo_rel)?;
+        let file = if repo_rel.is_empty() {
+            self.changed_files.iter().find(|f| f.path == rel_path)
+        } else {
+            self.sub_repo_files
+                .get(repo_rel)
+                .and_then(|list| list.iter().find(|f| f.path == rel_path))
+        }?;
+        Some((root, repo_rel.to_string(), file.clone()))
+    }
+
+    fn refresh_repo_async(&mut self, reload_selected_diff: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let log_repo_rel = self.log_repo_rel.clone();
+        self.status_gen = self.status_gen.wrapping_add(1);
+        let epoch = self.status_gen;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let info = repo_info(&root)?;
+                    let worktrees = list_worktrees(&root).unwrap_or_default();
+                    let sub_repos = discover_sub_repos(&root);
+
+                    let sub_rel_set: HashSet<&str> = sub_repos
+                        .iter()
+                        .filter(|r| !r.is_root)
+                        .map(|r| r.rel_path.as_str())
+                        .collect();
+                    let mut sub_files_map: HashMap<String, Vec<ChangedFile>> = HashMap::new();
+                    let mut all_stashes: Vec<RepoStashEntry> = Vec::new();
+                    for sr in &sub_repos {
+                        let mut fs = status(&sr.root).unwrap_or_default();
+                        // Hide untracked nested-repo folder stubs from the root repo
+                        // (tracked submodule gitlinks like `M libs/im_sdk` remain visible!).
+                        if sr.is_root && !sub_rel_set.is_empty() {
+                            fs.retain(|f| {
+                                !(f.status.is_unversioned()
+                                    && sub_rel_set.contains(f.path.trim_end_matches('/')))
+                            });
+                        }
+                        sub_files_map.insert(sr.rel_path.clone(), fs);
+
+                        if let Ok(sr_stashes) = list_stashes(&sr.root) {
+                            for entry in sr_stashes {
+                                all_stashes.push(RepoStashEntry {
+                                    repo_rel: sr.rel_path.clone(),
+                                    repo_name: sr.name.clone(),
+                                    repo_root: sr.root.clone(),
+                                    entry,
+                                });
+                            }
+                        }
+                    }
+                    let root_files = sub_files_map.get("").cloned().unwrap_or_default();
+
+                    let log_root = sub_repos
+                        .iter()
+                        .find(|r| r.rel_path == log_repo_rel)
+                        .map(|r| r.root.clone())
+                        .unwrap_or_else(|| root.clone());
+                    let branches = list_branches(&log_root).unwrap_or(BranchList {
+                        current: Some(info.branch.clone()),
+                        local: Vec::new(),
+                        remote: Vec::new(),
+                        tags: Vec::new(),
+                    });
+                    let (authors, git_me) = list_authors(&log_root);
+                    let top_dirs = list_top_level_dirs(&log_root);
+
+                    anyhow::Ok((
+                        info,
+                        worktrees,
+                        sub_repos,
+                        sub_files_map,
+                        root_files,
+                        all_stashes,
+                        branches,
+                        authors,
+                        git_me,
+                        top_dirs,
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.status_gen != epoch {
+                    return;
+                }
+                match result {
+                    Ok((
+                        info,
+                        worktrees,
+                        sub_repos,
+                        sub_files_map,
+                        root_files,
+                        all_stashes,
+                        branches,
+                        authors,
+                        git_me,
+                        top_dirs,
+                    )) => {
+                        app.repo_info = Some(info);
+                        app.worktrees = worktrees;
+                        app.branches = branches;
+                        app.log_authors = authors;
+                        app.log_git_me = git_me;
+                        app.log_top_level_dirs = top_dirs;
+
+                        app.stashes = all_stashes;
+                        // Keep all stashes collapsed by default; prune keys that no longer exist
+                        let valid_stash_keys: HashSet<(String, String)> = app
+                            .stashes
+                            .iter()
+                            .map(|s| (s.repo_rel.clone(), s.entry.reference.clone()))
+                            .collect();
+                        app.expanded_stashes
+                            .retain(|k| valid_stash_keys.contains(k));
+                        app.stash_files_cache.clear();
+                        if app
+                            .active_stash_key
+                            .as_ref()
+                            .is_some_and(|k| !valid_stash_keys.contains(k))
+                        {
+                            app.active_stash_key = None;
+                            app.selected_stash_file = None;
+                            app.stash_diff_loaded = None;
+                        }
+                        // Refresh file lists for any stashes the user currently has expanded
+                        let to_reload: Vec<RepoStashEntry> = app
+                            .stashes
+                            .iter()
+                            .filter(|s| {
+                                app.expanded_stashes
+                                    .contains(&(s.repo_rel.clone(), s.entry.reference.clone()))
+                            })
+                            .cloned()
+                            .collect();
+                        for st in to_reload {
+                            app.fetch_stash_files_async(st, cx);
+                        }
+
+                        let old_known: HashSet<String> = app
+                            .all_changed_file_keys()
+                            .into_iter()
+                            .collect();
+
+                        let mut new_keys: HashSet<String> = HashSet::new();
+                        let mut first_key: Option<String> = None;
+                        for sr in &sub_repos {
+                            if let Some(files) = sub_files_map.get(&sr.rel_path) {
+                                for f in files {
+                                    let k = make_file_key(&sr.rel_path, &f.path);
+                                    if first_key.is_none() {
+                                        first_key = Some(k.clone());
+                                    }
+                                    if !old_known.contains(&k) && !f.status.is_unversioned() {
+                                        app.checked_files.insert(k.clone());
+                                    }
+                                    new_keys.insert(k);
+                                }
+                            }
+                        }
+
+                        app.checked_files.retain(|k| new_keys.contains(k));
+                        app.partial_hunk_selections
+                            .retain(|k, _| new_keys.contains(k));
+
+                        app.sub_repos = sub_repos;
+                        app.sub_repo_files = sub_files_map;
+                        app.changed_files = root_files;
+                        app.rebuild_file_trees();
+
+                        let still_exists = app
+                            .selected_file_path
+                            .as_ref()
+                            .is_some_and(|k| new_keys.contains(k));
+
+                        let next_sel = if still_exists {
+                            app.selected_file_path.clone()
+                        } else if let Some(init_f) = app.initial_select_file.take()
+                            && new_keys.contains(&init_f)
+                        {
+                            Some(init_f)
+                        } else {
+                            first_key
+                        };
+
+                        let changed_selection = next_sel != app.selected_file_path;
+                        app.selected_file_path = next_sel;
+
+                        if app.selected_file_path.is_none() {
+                            app.diff_loaded = None;
+                            app.active_hunk = None;
+                        } else if changed_selection || reload_selected_diff || app.diff_loaded.is_none()
+                        {
+                            app.load_selected_commit_diff_async(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rebuild_file_trees(&mut self) {
+        self.sub_repo_trees.clear();
+        for sr in &self.sub_repos {
+            let files = self
+                .sub_repo_files
+                .get(&sr.rel_path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let tracked: Vec<ChangedFile> = files
+                .iter()
+                .filter(|f| !f.status.is_unversioned())
+                .cloned()
+                .collect();
+            let unversioned: Vec<ChangedFile> = files
+                .iter()
+                .filter(|f| f.status.is_unversioned())
+                .cloned()
+                .collect();
+            self.sub_repo_trees.insert(
+                sr.rel_path.clone(),
+                (build_file_tree(&tracked, true), build_file_tree(&unversioned, true)),
+            );
+        }
+        if let Some((t, u)) = self.sub_repo_trees.get("").cloned() {
+            self.changes_tree = t;
+            self.unversioned_tree = u;
+        } else {
+            self.changes_tree.clear();
+            self.unversioned_tree.clear();
+        }
+    }
+
+    fn selected_changed_file(&self) -> Option<ChangedFile> {
+        self.selected_file_and_repo().map(|(_, _, f)| f)
+    }
+
+    fn load_selected_commit_diff_async(&mut self, cx: &mut Context<Self>) {
+        let Some((root, _repo_rel, file)) = self.selected_file_and_repo() else {
+            self.diff_loaded = None;
+            self.diff_loading = false;
+            return;
+        };
+
+        self.diff_gen = self.diff_gen.wrapping_add(1);
+        let epoch = self.diff_gen;
+        self.diff_loading = true;
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let expanded = self.expanded_folds.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let pair = read_working_diff_contents(&root, &file)?;
+                    let diff = if pair.is_binary {
+                        compute_diff("", "", opts, &expanded)
+                    } else {
+                        compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)
+                    };
+                    let (left_hl, right_hl) = if pair.is_binary {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        (
+                            highlight_file(&pair.path, &pair.old_text),
+                            highlight_file(&pair.path, &pair.new_text),
+                        )
+                    };
+                    anyhow::Ok(LoadedDiff::from_parts(
+                        pair,
+                        Arc::new(diff),
+                        Arc::new(left_hl),
+                        Arc::new(right_hl),
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.diff_gen != epoch {
+                    return;
+                }
+                app.diff_loading = false;
+                if let Ok(loaded) = result {
+                    let same_file = app
+                        .diff_loaded
+                        .as_ref()
+                        .is_some_and(|prev| prev.pair.path == loaded.pair.path);
+                    let unchanged_content = same_file
+                        && app.diff_loaded.as_ref().is_some_and(|prev| {
+                            prev.pair.old_text == loaded.pair.old_text
+                                && prev.pair.new_text == loaded.pair.new_text
+                        });
+                    if unchanged_content {
+                        cx.notify();
+                        return;
+                    }
+
+                    let prev_cursor = if same_file {
+                        app.code_editor.as_ref().map(|e| e.cursor)
+                    } else {
+                        None
+                    };
+                    app.clear_inline_edit_state();
+                    if !loaded.pair.is_binary {
+                        let mut ed = CodeEditorBuffer::from_text(&loaded.pair.new_text);
+                        if let Some(c) = prev_cursor {
+                            ed.set_cursor(c, false);
+                        }
+                        app.code_editor = Some(ed);
+                    }
+                    let first_hunk = loaded.diff.hunks.first().cloned();
+                    app.active_hunk = if loaded.diff.hunks.is_empty() {
+                        None
+                    } else if same_file {
+                        Some(app.active_hunk.unwrap_or(0).min(loaded.diff.hunks.len() - 1))
+                    } else {
+                        Some(0)
+                    };
+                    app.diff_loaded = Some(loaded);
+                    app.recompute_commit_search(cx);
+                    if app.blame_enabled {
+                        app.load_commit_blame_async(cx);
+                    } else {
+                        app.commit_blame_lines = None;
+                    }
+                    if !same_file {
+                        if let Some(h) = first_hunk {
+                            app.scroll_commit_diff_to_hunk(&h, ScrollStrategy::Top);
+                        } else {
+                            app.diff_left_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            app.diff_right_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            app.diff_unified_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn recompute_commit_diff_from_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.diff_loaded.clone() else {
+            return;
+        };
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let expanded = self.expanded_folds.clone();
+        self.diff_gen = self.diff_gen.wrapping_add(1);
+        let epoch = self.diff_gen;
+
+        cx.spawn(async move |this, cx| {
+            let new_diff = cx
+                .background_executor()
+                .spawn(async move {
+                    Arc::new(compute_diff(
+                        &loaded.pair.old_text,
+                        &loaded.pair.new_text,
+                        opts,
+                        &expanded,
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.diff_gen != epoch {
+                    return;
+                }
+                if let Some(curr) = &mut app.diff_loaded {
+                    let new_count = new_diff.hunks.len();
+                    curr.update_diff(new_diff);
+                    app.active_hunk = if new_count == 0 {
+                        None
+                    } else {
+                        Some(app.active_hunk.unwrap_or(0).min(new_count - 1))
+                    };
+                }
+                app.recompute_commit_search(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn scroll_commit_diff_to_hunk(
+        &self,
+        h: &jetdiff_diff_engine::DiffHunk,
+        strategy: ScrollStrategy,
+    ) {
+        self.diff_left_scroll
+            .scroll_to_item(h.left_side_rows.start.saturating_sub(3), strategy);
+        self.diff_right_scroll
+            .scroll_to_item(h.right_side_rows.start.saturating_sub(3), strategy);
+        self.diff_unified_scroll
+            .scroll_to_item(h.unified_row_start.saturating_sub(3), strategy);
+    }
+
+    fn scroll_log_diff_to_hunk(
+        &self,
+        h: &jetdiff_diff_engine::DiffHunk,
+        strategy: ScrollStrategy,
+    ) {
+        self.log_diff_left_scroll
+            .scroll_to_item(h.left_side_rows.start.saturating_sub(3), strategy);
+        self.log_diff_right_scroll
+            .scroll_to_item(h.right_side_rows.start.saturating_sub(3), strategy);
+        self.log_diff_unified_scroll
+            .scroll_to_item(h.unified_row_start.saturating_sub(3), strategy);
+    }
+
+    fn scroll_commit_search_hit(&self, hit: &SearchHit) {
+        match self.diff_mode {
+            DiffViewMode::SideBySide => {
+                if hit.is_right {
+                    self.diff_right_scroll
+                        .scroll_to_item(hit.row_index, ScrollStrategy::Center);
+                    if let Some(loaded) = &self.diff_loaded {
+                        let mapped = loaded.diff.map_right_to_left_row(hit.row_index as f32) as usize;
+                        self.diff_left_scroll
+                            .scroll_to_item(mapped, ScrollStrategy::Center);
+                    }
+                } else {
+                    self.diff_left_scroll
+                        .scroll_to_item(hit.row_index, ScrollStrategy::Center);
+                    if let Some(loaded) = &self.diff_loaded {
+                        let mapped = loaded.diff.map_left_to_right_row(hit.row_index as f32) as usize;
+                        self.diff_right_scroll
+                            .scroll_to_item(mapped, ScrollStrategy::Center);
+                    }
+                }
+            }
+            DiffViewMode::Unified => {
+                self.diff_unified_scroll
+                    .scroll_to_item(hit.row_index, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    fn scroll_log_search_hit(&self, hit: &SearchHit) {
+        match self.diff_mode {
+            DiffViewMode::SideBySide => {
+                if hit.is_right {
+                    self.log_diff_right_scroll
+                        .scroll_to_item(hit.row_index, ScrollStrategy::Center);
+                    if let Some(loaded) = &self.log_diff_loaded {
+                        let mapped = loaded.diff.map_right_to_left_row(hit.row_index as f32) as usize;
+                        self.log_diff_left_scroll
+                            .scroll_to_item(mapped, ScrollStrategy::Center);
+                    }
+                } else {
+                    self.log_diff_left_scroll
+                        .scroll_to_item(hit.row_index, ScrollStrategy::Center);
+                    if let Some(loaded) = &self.log_diff_loaded {
+                        let mapped = loaded.diff.map_left_to_right_row(hit.row_index as f32) as usize;
+                        self.log_diff_right_scroll
+                            .scroll_to_item(mapped, ScrollStrategy::Center);
+                    }
+                }
+            }
+            DiffViewMode::Unified => {
+                self.log_diff_unified_scroll
+                    .scroll_to_item(hit.row_index, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    fn recompute_commit_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.diff_search_input.read(cx).text().to_string();
+        if let Some(loaded) = &self.diff_loaded {
+            self.diff_search_hits = compute_search_hits(&loaded.diff, self.diff_mode, &query);
+        } else {
+            self.diff_search_hits.clear();
+        }
+        self.diff_search_idx = 0;
+        if let Some(hit) = self.diff_search_hits.first().cloned() {
+            self.scroll_commit_search_hit(&hit);
+        }
+        cx.notify();
+    }
+
+    fn jump_commit_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let len = self.diff_search_hits.len();
+        if len == 0 {
+            return;
+        }
+        self.diff_search_idx = if forward {
+            (self.diff_search_idx + 1) % len
+        } else if self.diff_search_idx == 0 {
+            len - 1
+        } else {
+            self.diff_search_idx - 1
+        };
+        if let Some(hit) = self.diff_search_hits.get(self.diff_search_idx).cloned() {
+            self.scroll_commit_search_hit(&hit);
+        }
+        cx.notify();
+    }
+
+    fn recompute_log_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.log_search_input.read(cx).text().to_string();
+        if let Some(loaded) = &self.log_diff_loaded {
+            self.log_search_hits = compute_search_hits(&loaded.diff, self.diff_mode, &query);
+        } else {
+            self.log_search_hits.clear();
+        }
+        self.log_search_idx = 0;
+        if let Some(hit) = self.log_search_hits.first().cloned() {
+            self.scroll_log_search_hit(&hit);
+        }
+        cx.notify();
+    }
+
+    fn jump_log_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let len = self.log_search_hits.len();
+        if len == 0 {
+            return;
+        }
+        self.log_search_idx = if forward {
+            (self.log_search_idx + 1) % len
+        } else if self.log_search_idx == 0 {
+            len - 1
+        } else {
+            self.log_search_idx - 1
+        };
+        if let Some(hit) = self.log_search_hits.get(self.log_search_idx).cloned() {
+            self.scroll_log_search_hit(&hit);
+        }
+        cx.notify();
+    }
+
+    /// Navigate to next/prev diff hunk, automatically advancing across changed files at boundaries (`F7` / `Shift+F7`).
+    fn navigate_diff_hunk(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.active_view == ActiveView::Log {
+            let Some(loaded) = &self.log_diff_loaded else {
+                return;
+            };
+            let count = loaded.diff.hunks.len();
+            if count == 0 {
+                self.log_active_hunk = None;
+                return;
+            }
+            let clamped = self.log_active_hunk.map(|i| i.min(count - 1));
+            let next = match clamped {
+                None => 0,
+                Some(i) if forward => (i + 1) % count,
+                Some(0) => count - 1,
+                Some(i) => i - 1,
+            };
+            self.log_active_hunk = Some(next);
+            if let Some(h) = loaded.diff.hunks.get(next).cloned() {
+                self.scroll_log_diff_to_hunk(&h, ScrollStrategy::Center);
+            }
+            cx.notify();
+            return;
+        }
+
+        let hunk_count = self
+            .diff_loaded
+            .as_ref()
+            .map(|l| l.diff.hunks.len())
+            .unwrap_or(0);
+
+        if hunk_count > 0 {
+            let clamped = self.active_hunk.map(|i| i.min(hunk_count - 1));
+            match clamped {
+                Some(idx) if forward && idx + 1 < hunk_count => {
+                    let target = idx + 1;
+                    self.active_hunk = Some(target);
+                    if let Some(h) = self
+                        .diff_loaded
+                        .as_ref()
+                        .and_then(|l| l.diff.hunks.get(target))
+                        .cloned()
+                    {
+                        self.scroll_commit_diff_to_hunk(&h, ScrollStrategy::Center);
+                    }
+                    cx.notify();
+                    return;
+                }
+                Some(idx) if !forward && idx > 0 => {
+                    let target = idx - 1;
+                    self.active_hunk = Some(target);
+                    if let Some(h) = self
+                        .diff_loaded
+                        .as_ref()
+                        .and_then(|l| l.diff.hunks.get(target))
+                        .cloned()
+                    {
+                        self.scroll_commit_diff_to_hunk(&h, ScrollStrategy::Center);
+                    }
+                    cx.notify();
+                    return;
+                }
+                None => {
+                    let target = if forward { 0 } else { hunk_count - 1 };
+                    self.active_hunk = Some(target);
+                    if let Some(h) = self
+                        .diff_loaded
+                        .as_ref()
+                        .and_then(|l| l.diff.hunks.get(target))
+                        .cloned()
+                    {
+                        self.scroll_commit_diff_to_hunk(&h, ScrollStrategy::Center);
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Boundary reached: seamlessly advance to the next / previous changed file across repos!
+        let all_keys = self.all_changed_file_keys();
+        if all_keys.len() <= 1 {
+            return;
+        }
+        let cur_idx = self
+            .selected_file_path
+            .as_deref()
+            .and_then(|p| all_keys.iter().position(|k| k == p))
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (cur_idx + 1) % all_keys.len()
+        } else if cur_idx == 0 {
+            all_keys.len() - 1
+        } else {
+            cur_idx - 1
+        };
+        self.save_inline_edits(cx);
+        self.selected_file_path = Some(all_keys[next_idx].clone());
+        self.expanded_folds.clear();
+        self.load_selected_commit_diff_async(cx);
+        cx.notify();
+    }
+
+    fn selected_hunks_for_current_file(&self) -> Option<HashSet<usize>> {
+        let path = self.selected_file_path.as_deref()?;
+        let loaded = self.diff_loaded.as_ref()?;
+        if let Some(partial) = self.partial_hunk_selections.get(path) {
+            return Some(partial.clone());
+        }
+        if self.checked_files.contains(path) {
+            Some(loaded.diff.hunks.iter().map(|h| h.id).collect())
+        } else {
+            Some(HashSet::new())
+        }
+    }
+
+    fn toggle_hunk_for_commit(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_file_path.clone() else {
+            return;
+        };
+        let Some(loaded) = &self.diff_loaded else {
+            return;
+        };
+        let all_ids: HashSet<usize> = loaded.diff.hunks.iter().map(|h| h.id).collect();
+        let mut current = self
+            .partial_hunk_selections
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| {
+                if self.checked_files.contains(&path) {
+                    all_ids.clone()
+                } else {
+                    HashSet::new()
+                }
+            });
+
+        if current.contains(&hunk_id) {
+            current.remove(&hunk_id);
+        } else {
+            current.insert(hunk_id);
+        }
+
+        if current.is_empty() {
+            self.checked_files.remove(&path);
+            self.partial_hunk_selections.remove(&path);
+        } else if current.len() == all_ids.len() {
+            self.checked_files.insert(path.clone());
+            self.partial_hunk_selections.remove(&path);
+        } else {
+            self.checked_files.insert(path.clone());
+            self.partial_hunk_selections.insert(path, current);
+        }
+        cx.notify();
+    }
+
+    fn toggle_file_check(&mut self, path: &str, cx: &mut Context<Self>) {
+        let was_checked =
+            self.checked_files.contains(path) || self.partial_hunk_selections.contains_key(path);
+        self.partial_hunk_selections.remove(path);
+        if was_checked {
+            self.checked_files.remove(path);
+        } else {
+            self.checked_files.insert(path.to_string());
+        }
+        cx.notify();
+    }
+
+    fn toggle_paths_group_check(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        let partial_keys: HashSet<String> = self.partial_hunk_selections.keys().cloned().collect();
+        let state = compute_group_check_state(paths, &self.checked_files, &partial_keys);
+        let check = state != CheckState::Checked;
+        for p in paths {
+            self.partial_hunk_selections.remove(p);
+            if check {
+                self.checked_files.insert(p.clone());
+            } else {
+                self.checked_files.remove(p);
+            }
+        }
+        cx.notify();
+    }
+
+    fn file_check_state(&self, path: &str) -> CheckState {
+        if self.partial_hunk_selections.contains_key(path) {
+            CheckState::Indeterminate
+        } else if self.checked_files.contains(path) {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        }
+    }
+
+    fn trigger_commit(&mut self, push_after: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
+        let Some(main_root) = self.repo_root.clone() else {
+            return;
+        };
+        let message = self.commit_input.read(cx).text().to_string();
+        if message.trim().is_empty() {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: "Please enter a commit message.".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        let ignore_ws = self.ignore_whitespace;
+        // Group checked files by repository (sub-repositories commit FIRST, root repository LAST!)
+        let mut repo_batches: Vec<(String, PathBuf, String, Vec<PartialFileCommit>)> = Vec::new();
+        for sr in &self.sub_repos {
+            let Some(files) = self.sub_repo_files.get(&sr.rel_path) else {
+                continue;
+            };
+            let items: Vec<PartialFileCommit> = files
+                .iter()
+                .filter_map(|f| {
+                    let key = make_file_key(&sr.rel_path, &f.path);
+                    if self.checked_files.contains(&key)
+                        || self.partial_hunk_selections.contains_key(&key)
+                    {
+                        Some(PartialFileCommit {
+                            file: f.clone(),
+                            selected_hunks: self.partial_hunk_selections.get(&key).cloned(),
+                            ignore_whitespace: ignore_ws,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !items.is_empty() {
+                repo_batches.push((sr.rel_path.clone(), sr.root.clone(), sr.name.clone(), items));
+            }
+        }
+
+        // Bottom-up ordering: nested sub-repos first (longest rel_path first), root repo (`""`) last!
+        repo_batches.sort_by(|a, b| {
+            let a_is_root = a.0.is_empty();
+            let b_is_root = b.0.is_empty();
+            a_is_root
+                .cmp(&b_is_root)
+                .then_with(|| b.0.len().cmp(&a.0.len()))
+        });
+
+        if repo_batches.is_empty() && self.amend_checked {
+            repo_batches.push((String::new(), main_root.clone(), "root".to_string(), Vec::new()));
+        }
+
+        if repo_batches.is_empty() {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: "Check at least one file or hunk to commit.".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        // Auto-save dirty right-pane edits before committing (JetBrains UX).
+        let pending_save = if self.is_code_editor_dirty()
+            && let Some((save_root, _, file)) = self.selected_file_and_repo()
+            && let Some(ed) = &self.code_editor
+        {
+            Some((save_root, file.path, ed.assemble_text()))
+        } else {
+            None
+        };
+
+        let amend = self.amend_checked;
+        self.committing = true;
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: if push_after {
+                "Committing & pushing…".to_string()
+            } else {
+                "Committing…".to_string()
+            },
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((save_root, path, content)) = pending_save {
+                        write_working_file_on_disk(&save_root, &path, &content)?;
+                    }
+                    let mut committed_sub_rels: Vec<String> = Vec::new();
+                    let mut summaries: Vec<String> = Vec::new();
+                    let mut push_errors: Vec<String> = Vec::new();
+
+                    for (rel, r_root, name, mut items) in repo_batches {
+                        // If committing root repo after committing sub-repos in the same action,
+                        // automatically include updated submodule gitlink pointers if tracked!
+                        if rel.is_empty()
+                            && !committed_sub_rels.is_empty()
+                            && let Ok(fresh_root_status) = status(&r_root)
+                        {
+                            for sub_rel in &committed_sub_rels {
+                                if let Some(gitlink) =
+                                    fresh_root_status.iter().find(|f| f.path == *sub_rel)
+                                    && !items.iter().any(|it| it.file.path == *sub_rel)
+                                {
+                                    items.push(PartialFileCommit {
+                                        file: gitlink.clone(),
+                                        selected_hunks: None,
+                                        ignore_whitespace: ignore_ws,
+                                    });
+                                }
+                            }
+                        }
+
+                        let outcome = commit_partial(&r_root, &message, &items, amend, push_after)?;
+                        if !rel.is_empty() {
+                            committed_sub_rels.push(rel);
+                            summaries.push(format!("{name} ({})", outcome.hash));
+                        } else {
+                            summaries.push(outcome.hash);
+                        }
+                        if let Some(pe) = outcome.push_error {
+                            push_errors.push(format!("{name}: {pe}"));
+                        }
+                    }
+
+                    anyhow::Ok((summaries, push_errors))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.committing = false;
+                if let Some(ed) = &mut app.code_editor {
+                    ed.mark_saved();
+                }
+                match result {
+                    Ok((summaries, push_errors)) => {
+                        app.commit_input.update(cx, |inp, cx| inp.clear(cx));
+                        app.amend_checked = false;
+                        app.partial_hunk_selections.clear();
+                        let joined = summaries.join(", ");
+                        app.status_banner = Some(if !push_errors.is_empty() {
+                            StatusBanner {
+                                is_error: true,
+                                message: format!(
+                                    "Committed {joined}, push failed: {}",
+                                    push_errors.join("; ")
+                                ),
+                            }
+                        } else if push_after {
+                            StatusBanner {
+                                is_error: false,
+                                message: format!("Committed {joined} & pushed"),
+                            }
+                        } else {
+                            StatusBanner {
+                                is_error: false,
+                                message: format!("Committed {joined}"),
+                            }
+                        });
+                        app.refresh_repo_async(true, cx);
+                        app.load_log_async(cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                        app.refresh_repo_async(true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute_confirmed_action(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        match action {
+            ConfirmAction::RollbackFile { repo_root, file } => {
+                let path_label = file.path.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { rollback_file(&repo_root, &file) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(()) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Rolled back {path_label}"),
+                                });
+                                app.refresh_repo_async(true, cx);
+                            }
+                            Err(err) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::DeleteFile { repo_root, file } => {
+                let path_label = file.path.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { delete_file_from_repo(&repo_root, &file) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(()) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Deleted {path_label}"),
+                                });
+                                app.refresh_repo_async(true, cx);
+                            }
+                            Err(err) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::DropStash {
+                repo_root,
+                stash_ref,
+                ..
+            } => {
+                let ref_label = stash_ref.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { stash_drop(&repo_root, &stash_ref) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(()) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Dropped {ref_label}"),
+                                });
+                                app.active_stash_key = None;
+                                app.expanded_stashes.clear();
+                                app.stash_files_cache.clear();
+                                app.selected_stash_file = None;
+                                app.stash_diff_loaded = None;
+                                app.refresh_repo_async(false, cx);
+                            }
+                            Err(err) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::RevertHunk {
+                repo_root,
+                file_key,
+                file,
+                hunk_id,
+            } => {
+                let Some(loaded) = self.diff_loaded.clone() else {
+                    return;
+                };
+                let Some(hunk) = loaded.diff.hunks.iter().find(|h| h.id == hunk_id).cloned() else {
+                    return;
+                };
+                let prev_content = loaded.pair.new_text.clone();
+                let opts = DiffOptions {
+                    ignore_whitespace: self.ignore_whitespace,
+                    fold_unchanged: self.fold_unchanged,
+                    context_lines: 3,
+                };
+                let expanded = self.expanded_folds.clone();
+                let old_text_clone = loaded.pair.old_text.clone();
+                let undo_root = repo_root.clone();
+                let rel_path = file.path.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let updated = revert_hunk_on_disk(
+                                &repo_root,
+                                &file,
+                                &old_text_clone,
+                                &loaded.pair.new_text,
+                                &hunk,
+                            )?;
+                            let new_diff =
+                                Arc::new(compute_diff(&old_text_clone, &updated, opts, &expanded));
+                            let right_hl = Arc::new(highlight_file(&file.path, &updated));
+                            anyhow::Ok((updated, new_diff, right_hl))
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok((updated, new_diff, right_hl)) => {
+                                if app.hunk_revert_undo.len() >= 30 {
+                                    app.hunk_revert_undo.remove(0);
+                                }
+                                app.hunk_revert_undo.push((
+                                    undo_root,
+                                    file_key.clone(),
+                                    rel_path,
+                                    prev_content,
+                                ));
+                                app.partial_hunk_selections.remove(&file_key);
+
+                                if app.selected_file_path.as_deref() == Some(file_key.as_str())
+                                    && let Some(curr) = &mut app.diff_loaded
+                                {
+                                    curr.pair.new_text = updated.clone();
+                                    curr.right_highlights = right_hl;
+                                    curr.update_diff(new_diff);
+                                    app.code_editor = Some(CodeEditorBuffer::from_text(&updated));
+                                    let hc = curr.diff.hunks.len();
+                                    app.active_hunk = if hc == 0 {
+                                        None
+                                    } else {
+                                        Some(app.active_hunk.unwrap_or(0).min(hc - 1))
+                                    };
+                                    app.recompute_commit_search(cx);
+                                }
+
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Reverted hunk #{} (⌘Z to undo)", hunk_id + 1),
+                                });
+                                app.refresh_repo_async(false, cx);
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                if msg.contains("changed on disk") {
+                                    app.status_banner = Some(StatusBanner {
+                                        is_error: false,
+                                        message: "File updated externally — diff refreshed"
+                                            .to_string(),
+                                    });
+                                    app.refresh_repo_async(true, cx);
+                                } else {
+                                    app.status_banner = Some(StatusBanner {
+                                        is_error: true,
+                                        message: msg,
+                                    });
+                                    app.refresh_repo_async(true, cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn run_remote_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Running git {action}…"),
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match action {
+                        "fetch" => fetch(&root),
+                        "pull" => pull(&root),
+                        "push" => push(&root),
+                        _ => Ok(String::new()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(msg) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: msg,
+                        });
+                        app.refresh_repo_async(false, cx);
+                        app.load_log_async(cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ─── Right-Pane Live IDE Code Editing & Drag Selection ───────────────────
+
+    fn is_code_editor_dirty(&self) -> bool {
+        self.code_editor.as_ref().is_some_and(CodeEditorBuffer::is_dirty)
+    }
+
+    fn clear_inline_edit_state(&mut self) {
+        self.code_editor = None;
+        self.readonly_selection = None;
+    }
+
+    fn ensure_code_editor(&mut self) -> bool {
+        if self.code_editor.is_some() {
+            return true;
+        }
+        let Some(loaded) = &self.diff_loaded else {
+            return false;
+        };
+        if loaded.pair.is_binary {
+            return false;
+        }
+        self.code_editor = Some(CodeEditorBuffer::from_text(&loaded.pair.new_text));
+        true
+    }
+
+    fn apply_code_editor_live_update(&mut self, cx: &mut Context<Self>) {
+        let Some(new_text) = self.code_editor.as_ref().map(CodeEditorBuffer::assemble_text) else {
+            return;
+        };
+        let Some(loaded) = &mut self.diff_loaded else {
+            return;
+        };
+        if loaded.pair.new_text == new_text {
+            cx.notify();
+            return;
+        }
+        loaded.pair.new_text = new_text.clone();
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let new_diff = Arc::new(compute_diff(
+            &loaded.pair.old_text,
+            &loaded.pair.new_text,
+            opts,
+            &self.expanded_folds,
+        ));
+        let new_hl = Arc::new(highlight_file(&loaded.pair.path, &new_text));
+        loaded.right_highlights = new_hl;
+        loaded.update_diff(new_diff);
+        self.ensure_right_caret_visible();
+        self.schedule_silent_auto_save(cx);
+        cx.notify();
+    }
+
+    fn schedule_silent_auto_save(&mut self, cx: &mut Context<Self>) {
+        if !self.is_code_editor_dirty() {
+            return;
+        }
+        self.auto_save_gen = self.auto_save_gen.wrapping_add(1);
+        let epoch = self.auto_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.auto_save_gen == epoch && app.is_code_editor_dirty() {
+                    app.save_inline_edits(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_right_caret_visible(&self) {
+        let (Some(ed), Some(loaded)) = (&self.code_editor, &self.diff_loaded) else {
+            return;
+        };
+        let target_line = ed.cursor.line;
+        if let Some(row_idx) = loaded.diff.right_rows.iter().position(|r| {
+            matches!(r, SideRow::Line { cell, .. } if cell.line_index == Some(target_line))
+        }) {
+            self.diff_right_scroll
+                .scroll_to_item(row_idx, ScrollStrategy::Nearest);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_commit_code_mouse_down(
+        &mut self,
+        is_right: bool,
+        editable: bool,
+        line_idx: usize,
+        col: usize,
+        click_count: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.worktree_menu_open = false;
+
+        if is_right && editable {
+            if !self.ensure_code_editor() {
+                return;
+            }
+            self.readonly_selection = None;
+            if let Some(ed) = &mut self.code_editor {
+                let pos = TextPos::new(line_idx, col);
+                if click_count >= 3 {
+                    ed.select_line_at(line_idx);
+                    ed.dragging = false;
+                } else if click_count == 2 {
+                    ed.select_word_at(pos);
+                    ed.dragging = false;
+                } else {
+                    ed.set_cursor(pos, shift);
+                    ed.dragging = true;
+                }
+            }
+            window.focus(&self.right_editor_focus, cx);
+            cx.notify();
+        } else {
+            let pos = TextPos::new(line_idx, col);
+            let line_text = self
+                .diff_loaded
+                .as_ref()
+                .and_then(|l| {
+                    let src = if is_right {
+                        &l.pair.new_text
+                    } else {
+                        &l.pair.old_text
+                    };
+                    src.split('\n').nth(line_idx)
+                })
+                .unwrap_or("");
+            if click_count >= 3 {
+                self.readonly_selection = Some(ReadOnlySelection {
+                    is_right,
+                    anchor: TextPos::new(line_idx, 0),
+                    head: TextPos::new(line_idx, line_text.len()),
+                    dragging: false,
+                });
+            } else if click_count == 2 {
+                let wr = word_range_at(line_text, col);
+                self.readonly_selection = Some(ReadOnlySelection {
+                    is_right,
+                    anchor: TextPos::new(line_idx, wr.start),
+                    head: TextPos::new(line_idx, wr.end),
+                    dragging: false,
+                });
+            } else if shift
+                && let Some(prev) = &mut self.readonly_selection
+                && prev.is_right == is_right
+            {
+                prev.head = pos;
+                prev.dragging = true;
+            } else {
+                self.readonly_selection = Some(ReadOnlySelection {
+                    is_right,
+                    anchor: pos,
+                    head: pos,
+                    dragging: true,
+                });
+            }
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_commit_code_mouse_drag(
+        &mut self,
+        is_right: bool,
+        editable: bool,
+        line_idx: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if is_right && editable {
+            if let Some(ed) = &mut self.code_editor
+                && ed.dragging
+            {
+                let next = TextPos::new(line_idx, col);
+                if ed.cursor != next {
+                    ed.set_cursor(next, true);
+                    cx.notify();
+                }
+            }
+        } else if let Some(sel) = &mut self.readonly_selection
+            && sel.dragging
+            && sel.is_right == is_right
+        {
+            let next = TextPos::new(line_idx, col);
+            if sel.head != next {
+                sel.head = next;
+                cx.notify();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_log_code_mouse_down(
+        &mut self,
+        is_right: bool,
+        line_idx: usize,
+        col: usize,
+        click_count: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = TextPos::new(line_idx, col);
+        let line_text = self
+            .log_diff_loaded
+            .as_ref()
+            .and_then(|l| {
+                let src = if is_right {
+                    &l.pair.new_text
+                } else {
+                    &l.pair.old_text
+                };
+                src.split('\n').nth(line_idx)
+            })
+            .unwrap_or("");
+        if click_count >= 3 {
+            self.log_readonly_selection = Some(ReadOnlySelection {
+                is_right,
+                anchor: TextPos::new(line_idx, 0),
+                head: TextPos::new(line_idx, line_text.len()),
+                dragging: false,
+            });
+        } else if click_count == 2 {
+            let wr = word_range_at(line_text, col);
+            self.log_readonly_selection = Some(ReadOnlySelection {
+                is_right,
+                anchor: TextPos::new(line_idx, wr.start),
+                head: TextPos::new(line_idx, wr.end),
+                dragging: false,
+            });
+        } else if shift
+            && let Some(prev) = &mut self.log_readonly_selection
+            && prev.is_right == is_right
+        {
+            prev.head = pos;
+            prev.dragging = true;
+        } else {
+            self.log_readonly_selection = Some(ReadOnlySelection {
+                is_right,
+                anchor: pos,
+                head: pos,
+                dragging: true,
+            });
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_log_code_mouse_drag(
+        &mut self,
+        is_right: bool,
+        line_idx: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sel) = &mut self.log_readonly_selection
+            && sel.dragging
+            && sel.is_right == is_right
+        {
+            let next = TextPos::new(line_idx, col);
+            if sel.head != next {
+                sel.head = next;
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_right_editor_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ensure_code_editor() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+
+        if cmd {
+            match key {
+                "a" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.select_all();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "c" => {
+                    if let Some(ed) = &self.code_editor {
+                        let txt = ed.copy_text();
+                        if !txt.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "x" => {
+                    if let Some(ed) = &mut self.code_editor
+                        && let Some(txt) = ed.cut()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        self.apply_code_editor_live_update(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(txt) = item.text()
+                        && let Some(ed) = &mut self.code_editor
+                    {
+                        ed.insert_text(&txt);
+                        self.apply_code_editor_live_update(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" => {
+                    self.save_inline_edits(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" if mods.shift => {
+                    if let Some(ed) = &mut self.code_editor
+                        && ed.redo()
+                    {
+                        self.apply_code_editor_live_update(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" => {
+                    if let Some(ed) = &mut self.code_editor
+                        && ed.undo()
+                    {
+                        self.apply_code_editor_live_update(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "left" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.move_line_start_smart(mods.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.move_line_end(mods.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.move_doc_start(mods.shift);
+                        self.ensure_right_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.move_doc_end(mods.shift);
+                        self.ensure_right_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    if let Some(ed) = &mut self.code_editor
+                        && ed.delete_to_line_start()
+                    {
+                        self.apply_code_editor_live_update(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        let mut text_changed = false;
+        let mut moved = false;
+
+        match key {
+            "left" => {
+                if let Some(ed) = &mut self.code_editor {
+                    if mods.alt {
+                        ed.move_word_left(mods.shift);
+                    } else {
+                        ed.move_left(mods.shift);
+                    }
+                    moved = true;
+                }
+            }
+            "right" => {
+                if let Some(ed) = &mut self.code_editor {
+                    if mods.alt {
+                        ed.move_word_right(mods.shift);
+                    } else {
+                        ed.move_right(mods.shift);
+                    }
+                    moved = true;
+                }
+            }
+            "up" => {
+                if let Some(ed) = &mut self.code_editor {
+                    ed.move_up(mods.shift);
+                    moved = true;
+                }
+            }
+            "down" => {
+                if let Some(ed) = &mut self.code_editor {
+                    ed.move_down(mods.shift);
+                    moved = true;
+                }
+            }
+            "home" => {
+                if let Some(ed) = &mut self.code_editor {
+                    ed.move_line_start_smart(mods.shift);
+                    moved = true;
+                }
+            }
+            "end" => {
+                if let Some(ed) = &mut self.code_editor {
+                    ed.move_line_end(mods.shift);
+                    moved = true;
+                }
+            }
+            "enter" => {
+                if let Some(ed) = &mut self.code_editor {
+                    ed.insert_newline_auto_indent();
+                    text_changed = true;
+                }
+            }
+            "tab" => {
+                if let Some(ed) = &mut self.code_editor {
+                    if mods.shift {
+                        text_changed = ed.unindent();
+                    } else {
+                        ed.indent_or_tab();
+                        text_changed = true;
+                    }
+                }
+            }
+            "backspace" => {
+                if let Some(ed) = &mut self.code_editor {
+                    text_changed = if mods.alt {
+                        ed.delete_word_backward()
+                    } else {
+                        ed.delete_backward()
+                    };
+                }
+            }
+            "delete" => {
+                if let Some(ed) = &mut self.code_editor {
+                    text_changed = ed.delete_forward();
+                }
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !ch.is_empty()
+                    && !ch.chars().all(|c| c.is_control())
+                    && let Some(ed) = &mut self.code_editor
+                {
+                    ed.insert_text(ch);
+                    text_changed = true;
+                }
+            }
+        }
+
+        if text_changed {
+            self.apply_code_editor_live_update(cx);
+            cx.stop_propagation();
+        } else if moved {
+            self.ensure_right_caret_visible();
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_undo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Focused UI TextInput (Commit message / Search / Log filters)
+        for input in [
+            &self.commit_input,
+            &self.stash_message_input,
+            &self.diff_search_input,
+            &self.log_search_input,
+            &self.log_author_input,
+            &self.log_query_input,
+            &self.log_path_input,
+        ] {
+            if input.focus_handle(cx).is_focused(window) {
+                input.update(cx, |inp, cx| {
+                    inp.undo(cx);
+                });
+                return;
+            }
+        }
+
+        // 2. Right-pane CodeEditorBuffer (active focus OR has pending edit undo steps)
+        if self.active_view == ActiveView::Commit
+            && let Some(ed) = &mut self.code_editor
+            && (self.right_editor_focus.is_focused(window) || !ed.undo_stack.is_empty())
+            && ed.undo()
+        {
+            self.apply_code_editor_live_update(cx);
+            return;
+        }
+
+        // 3. Fallback: undo last instant single-hunk revert
+        self.undo_last_hunk_revert(cx);
+    }
+
+    fn handle_redo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.commit_input,
+            &self.stash_message_input,
+            &self.diff_search_input,
+            &self.log_search_input,
+            &self.log_author_input,
+            &self.log_query_input,
+            &self.log_path_input,
+        ] {
+            if input.focus_handle(cx).is_focused(window) {
+                input.update(cx, |inp, cx| {
+                    inp.redo(cx);
+                });
+                return;
+            }
+        }
+
+        if self.active_view == ActiveView::Commit
+            && let Some(ed) = &mut self.code_editor
+            && ed.redo()
+        {
+            self.apply_code_editor_live_update(cx);
+        }
+    }
+
+    fn copy_readonly_selection(&self, cx: &mut Context<Self>) -> bool {
+        match self.active_view {
+            ActiveView::Commit => {
+                if let (Some(sel), Some(loaded)) = (&self.readonly_selection, &self.diff_loaded)
+                    && !sel.is_empty()
+                {
+                    let src = if sel.is_right {
+                        &loaded.pair.new_text
+                    } else {
+                        &loaded.pair.old_text
+                    };
+                    let txt = sel.extract_text(src);
+                    if !txt.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        return true;
+                    }
+                }
+            }
+            ActiveView::Log => {
+                if let (Some(sel), Some(loaded)) =
+                    (&self.log_readonly_selection, &self.log_diff_loaded)
+                    && !sel.is_empty()
+                {
+                    let src = if sel.is_right {
+                        &loaded.pair.new_text
+                    } else {
+                        &loaded.pair.old_text
+                    };
+                    let txt = sel.extract_text(src);
+                    if !txt.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn save_inline_edits(&mut self, cx: &mut Context<Self>) {
+        if !self.is_code_editor_dirty() {
+            return;
+        }
+        let Some((root, _, file)) = self.selected_file_and_repo() else {
+            return;
+        };
+        let Some(selected_key) = self.selected_file_path.clone() else {
+            return;
+        };
+        let Some(content) = self.code_editor.as_ref().map(CodeEditorBuffer::assemble_text) else {
+            return;
+        };
+        let rel_path = file.path;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { write_working_file_on_disk(&root, &rel_path, &content) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        if app.selected_file_path.as_deref() == Some(selected_key.as_str())
+                            && let Some(ed) = &mut app.code_editor
+                        {
+                            ed.mark_saved();
+                            if app.blame_enabled {
+                                app.load_commit_blame_async(cx);
+                            }
+                        }
+                        app.refresh_repo_async(false, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("Save failed: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn discard_inline_edits(&mut self, cx: &mut Context<Self>) {
+        self.clear_inline_edit_state();
+        self.load_selected_commit_diff_async(cx);
+        cx.notify();
+    }
+
+    fn undo_last_hunk_revert(&mut self, cx: &mut Context<Self>) {
+        let Some((root, file_key, path, prev_content)) = self.hunk_revert_undo.pop() else {
+            return;
+        };
+        let path_label = path.clone();
+        let restored_copy = prev_content.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { write_working_file_on_disk(&root, &path, &prev_content) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        if app.selected_file_path.as_deref() == Some(file_key.as_str())
+                            && app.diff_loaded.is_some()
+                        {
+                            app.code_editor = Some(CodeEditorBuffer::from_text(&restored_copy));
+                            app.apply_code_editor_live_update(cx);
+                        }
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Undid revert on {path_label}"),
+                        });
+                        app.refresh_repo_async(false, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("Undo failed: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_commit_file_externally(
+        &mut self,
+        mode: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, _, file)) = self.selected_file_and_repo() else {
+            return;
+        };
+        let disk_path = root.join(&file.path);
+        let is_deleted = file.status == FileStatus::Deleted || !disk_path.exists();
+        let rel = file.old_path.clone().unwrap_or_else(|| file.path.clone());
+
+        cx.spawn(async move |this, cx| {
+            let res: anyhow::Result<()> = cx
+                .background_executor()
+                .spawn(async move {
+                    let target_path = if is_deleted {
+                        extract_blob_to_preview_file(&root, "HEAD", &rel)?
+                    } else {
+                        disk_path
+                    };
+                    launch_macos_preview(&target_path, mode)
+                })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Failed to open file: {err}"),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_log_file_externally(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        let Some(root) = self.active_log_repo_root() else {
+            return;
+        };
+        let Some(file) = self.log_selected_file.clone() else {
+            return;
+        };
+        let rev = self
+            .log_multi_files
+            .iter()
+            .find(|m| m.file.path == file.path)
+            .map(|m| m.target_rev.clone())
+            .or_else(|| {
+                self.log_selected_indices
+                    .first()
+                    .and_then(|&i| self.log_commits.get(i))
+                    .map(|c| c.hash.clone())
+            });
+        let Some(rev) = rev else {
+            return;
+        };
+        let rel = file.path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res: anyhow::Result<()> = cx
+                .background_executor()
+                .spawn(async move {
+                    let tmp = extract_blob_to_preview_file(&root, &rev, &rel)?;
+                    launch_macos_preview(&tmp, mode)
+                })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Failed to open revision file: {err}"),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn install_cli_command(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { install_gitty_to_local_bin() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(dest) => {
+                        app.cli_installed = true;
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Installed gitty CLI → {}", dest.display()),
+                        });
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("CLI install failed: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ─── Log View Async Methods ──────────────────────────────────────────────
+
+    fn switch_log_repo(&mut self, rel: String, cx: &mut Context<Self>) {
+        self.log_repo_rel = rel;
+        self.log_selected_branch = None;
+        self.log_selected_authors.clear();
+        self.log_selected_indices.clear();
+        self.log_last_clicked_idx = None;
+        self.log_selected_file = None;
+        self.log_diff_loaded = None;
+        self.log_open_filter_menu = None;
+        self.log_path_input.update(cx, |i, cx| i.clear(cx));
+
+        let Some(log_root) = self.active_log_repo_root() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let meta = cx
+                .background_executor()
+                .spawn(async move {
+                    let branches = list_branches(&log_root).unwrap_or(BranchList {
+                        current: None,
+                        local: Vec::new(),
+                        remote: Vec::new(),
+                        tags: Vec::new(),
+                    });
+                    let (authors, git_me) = list_authors(&log_root);
+                    let top_dirs = list_top_level_dirs(&log_root);
+                    (branches, authors, git_me, top_dirs)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.branches = meta.0;
+                app.log_authors = meta.1;
+                app.log_git_me = meta.2;
+                app.log_top_level_dirs = meta.3;
+                app.load_log_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_log_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.active_log_repo_root() else {
+            return;
+        };
+        self.log_gen = self.log_gen.wrapping_add(1);
+        let epoch = self.log_gen;
+        self.log_loading = true;
+
+        let filter = LogFilter {
+            branch: self.log_selected_branch.clone(),
+            author: String::new(),
+            authors: self.log_selected_authors.iter().cloned().collect(),
+            since: self.log_selected_date.git_since().map(str::to_string),
+            query: self.log_query_input.read(cx).text().to_string(),
+            path: self.log_path_input.read(cx).text().to_string(),
+            limit: 400,
+        };
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { git_log(&root, &filter) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.log_gen != epoch {
+                    return;
+                }
+                app.log_loading = false;
+                match res {
+                    Ok(commits) => {
+                        let count = commits.len();
+                        app.log_commits = Arc::new(commits);
+                        if count > 0 {
+                            if let Some(target_hash) = app.pending_jump_commit_hash.take() {
+                                if let Some(idx) = app
+                                    .log_commits
+                                    .iter()
+                                    .position(|c| c.hash.starts_with(&target_hash))
+                                {
+                                    app.log_selected_indices = vec![idx];
+                                    app.log_last_clicked_idx = Some(idx);
+                                    app.log_scroll.scroll_to_item(idx, ScrollStrategy::Center);
+                                } else {
+                                    app.status_banner = Some(StatusBanner {
+                                        is_error: false,
+                                        message: format!(
+                                            "Commit {} not in recent 300 entries",
+                                            &target_hash[..target_hash.len().min(7)]
+                                        ),
+                                    });
+                                }
+                            } else if app.initial_compare_top_two && count >= 2 {
+                                app.initial_compare_top_two = false;
+                                app.log_selected_indices = vec![0, 1];
+                                app.log_last_clicked_idx = Some(1);
+                            } else if app.log_selected_indices.is_empty()
+                                || app.log_selected_indices.iter().any(|&i| i >= count)
+                            {
+                                app.log_selected_indices = vec![0];
+                                app.log_last_clicked_idx = Some(0);
+                            }
+                            app.load_log_commit_files_async(cx);
+                        } else {
+                            app.log_selected_indices.clear();
+                            app.log_last_clicked_idx = None;
+                            app.log_multi_files.clear();
+                            app.log_commit_files.clear();
+                            app.log_commit_tree.clear();
+                            app.log_selected_file = None;
+                            app.log_diff_loaded = None;
+                        }
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_log_commit_files_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.active_log_repo_root() else {
+            return;
+        };
+        let mut sorted_indices = self.log_selected_indices.clone();
+        sorted_indices.sort_unstable();
+        sorted_indices.dedup();
+
+        let commits_newest_first: Vec<(String, Option<String>)> = sorted_indices
+            .iter()
+            .filter_map(|&i| {
+                self.log_commits
+                    .get(i)
+                    .map(|c| (c.hash.clone(), c.parents.first().cloned()))
+            })
+            .collect();
+        if commits_newest_first.is_empty() {
+            return;
+        }
+
+        self.log_files_gen = self.log_files_gen.wrapping_add(1);
+        let epoch = self.log_files_gen;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { multi_commit_changed_files(&root, &commits_newest_first) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.log_files_gen != epoch {
+                    return;
+                }
+                if let Ok(multi_files) = res {
+                    let files: Vec<ChangedFile> =
+                        multi_files.iter().map(|m| m.file.clone()).collect();
+                    app.log_commit_tree = build_file_tree(&files, true);
+                    app.log_commit_files = files;
+                    app.log_multi_files = multi_files;
+                    if app.log_selected_indices.len() >= 2 || app.log_diff_loaded.is_some() {
+                        if let Some(first) = app.log_commit_files.first().cloned() {
+                            app.select_log_file(first, cx);
+                        } else {
+                            app.log_selected_file = None;
+                            app.log_diff_loaded = None;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_log_file(&mut self, file: ChangedFile, cx: &mut Context<Self>) {
+        let Some(root) = self.active_log_repo_root() else {
+            return;
+        };
+        self.log_selected_file = Some(file.clone());
+        self.log_expanded_folds.clear();
+        self.log_diff_gen = self.log_diff_gen.wrapping_add(1);
+        let epoch = self.log_diff_gen;
+        self.log_diff_loading = true;
+
+        let (base_ref, target_ref) = if let Some(entry) = self
+            .log_multi_files
+            .iter()
+            .find(|m| m.file.path == file.path)
+        {
+            (entry.base_rev.clone(), entry.target_rev.clone())
+        } else if let Some(&idx) = self.log_selected_indices.first()
+            && let Some(c) = self.log_commits.get(idx)
+        {
+            (c.parents.first().cloned(), c.hash.clone())
+        } else {
+            return;
+        };
+
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let expanded = self.log_expanded_folds.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let pair =
+                        read_commit_diff_contents(&root, base_ref.as_deref(), &target_ref, &file)?;
+                    let diff = if pair.is_binary {
+                        compute_diff("", "", opts, &expanded)
+                    } else {
+                        compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)
+                    };
+                    let (lhl, rhl) = if pair.is_binary {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        (
+                            highlight_file(&pair.path, &pair.old_text),
+                            highlight_file(&pair.path, &pair.new_text),
+                        )
+                    };
+                    anyhow::Ok(LoadedDiff::from_parts(
+                        pair,
+                        Arc::new(diff),
+                        Arc::new(lhl),
+                        Arc::new(rhl),
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.log_diff_gen != epoch {
+                    return;
+                }
+                app.log_diff_loading = false;
+                if let Ok(loaded) = res {
+                    let first_hunk = loaded.diff.hunks.first().cloned();
+                    app.log_active_hunk = if loaded.diff.hunks.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    app.log_diff_loaded = Some(loaded);
+                    app.recompute_log_search(cx);
+                    if app.blame_enabled {
+                        app.load_log_blame_async(cx);
+                    } else {
+                        app.log_blame_lines = None;
+                    }
+                    if let Some(h) = first_hunk {
+                        app.scroll_log_diff_to_hunk(&h, ScrollStrategy::Top);
+                    } else {
+                        app.log_diff_left_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        app.log_diff_right_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        app.log_diff_unified_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn recompute_log_diff_from_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.log_diff_loaded.clone() else {
+            return;
+        };
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let expanded = self.log_expanded_folds.clone();
+        self.log_diff_gen = self.log_diff_gen.wrapping_add(1);
+        let epoch = self.log_diff_gen;
+
+        cx.spawn(async move |this, cx| {
+            let new_diff = cx
+                .background_executor()
+                .spawn(async move {
+                    Arc::new(compute_diff(
+                        &loaded.pair.old_text,
+                        &loaded.pair.new_text,
+                        opts,
+                        &expanded,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.log_diff_gen != epoch {
+                    return;
+                }
+                if let Some(curr) = &mut app.log_diff_loaded {
+                    let new_count = new_diff.hunks.len();
+                    curr.update_diff(new_diff);
+                    app.log_active_hunk = if new_count == 0 {
+                        None
+                    } else {
+                        Some(app.log_active_hunk.unwrap_or(0).min(new_count - 1))
+                    };
+                }
+                app.recompute_log_search(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ─── Git Blame & Jump-to-Commit in Log ───────────────────────────────────
+
+    fn toggle_blame(&mut self, cx: &mut Context<Self>) {
+        self.blame_enabled = !self.blame_enabled;
+        if self.blame_enabled {
+            match self.active_view {
+                ActiveView::Commit => self.load_commit_blame_async(cx),
+                ActiveView::Log => self.load_log_blame_async(cx),
+            }
+        } else {
+            self.commit_blame_lines = None;
+            self.log_blame_lines = None;
+            self.commit_blame_loading = false;
+            self.log_blame_loading = false;
+        }
+        cx.notify();
+    }
+
+    fn load_commit_blame_async(&mut self, cx: &mut Context<Self>) {
+        let Some((root, _, file)) = self.selected_file_and_repo() else {
+            self.commit_blame_lines = None;
+            return;
+        };
+        if file.status.is_unversioned() || file.status == FileStatus::Deleted {
+            self.commit_blame_lines = Some(Arc::new(Vec::new()));
+            self.commit_blame_loading = false;
+            return;
+        }
+        self.commit_blame_gen = self.commit_blame_gen.wrapping_add(1);
+        let epoch = self.commit_blame_gen;
+        self.commit_blame_loading = true;
+        let rel_path = file.path;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { git_blame(&root, None, &rel_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.commit_blame_gen != epoch {
+                    return;
+                }
+                app.commit_blame_loading = false;
+                if let Ok(lines) = res {
+                    app.commit_blame_lines = Some(Arc::new(lines));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_log_blame_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.active_log_repo_root() else {
+            self.log_blame_lines = None;
+            return;
+        };
+        let Some(file) = self.log_selected_file.clone() else {
+            self.log_blame_lines = None;
+            return;
+        };
+        if file.status == FileStatus::Deleted {
+            self.log_blame_lines = Some(Arc::new(Vec::new()));
+            self.log_blame_loading = false;
+            return;
+        }
+        let target_rev = self
+            .log_multi_files
+            .iter()
+            .find(|m| m.file.path == file.path)
+            .map(|m| m.target_rev.clone())
+            .or_else(|| {
+                self.log_selected_indices
+                    .first()
+                    .and_then(|&i| self.log_commits.get(i))
+                    .map(|c| c.hash.clone())
+            });
+        let Some(rev) = target_rev else {
+            return;
+        };
+
+        self.log_blame_gen = self.log_blame_gen.wrapping_add(1);
+        let epoch = self.log_blame_gen;
+        self.log_blame_loading = true;
+        let rel_path = file.path;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { git_blame(&root, Some(&rev), &rel_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.log_blame_gen != epoch {
+                    return;
+                }
+                app.log_blame_loading = false;
+                if let Ok(lines) = res {
+                    app.log_blame_lines = Some(Arc::new(lines));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn jump_to_commit_in_log(&mut self, repo_rel: String, hash: String, cx: &mut Context<Self>) {
+        self.active_view = ActiveView::Log;
+        self.log_diff_maximized = false;
+        self.log_open_filter_menu = None;
+        self.log_selected_branch = None;
+        self.log_selected_authors.clear();
+        self.log_selected_date = DateRangePreset::All;
+        self.log_query_input.update(cx, |i, cx| i.clear(cx));
+        self.log_path_input.update(cx, |i, cx| i.clear(cx));
+        self.log_author_input.update(cx, |i, cx| i.clear(cx));
+        self.pending_jump_commit_hash = Some(hash.clone());
+
+        if self.log_repo_rel != repo_rel {
+            self.switch_log_repo(repo_rel, cx);
+        } else if let Some(idx) = self
+            .log_commits
+            .iter()
+            .position(|c| c.hash.starts_with(&hash))
+        {
+            self.pending_jump_commit_hash = None;
+            self.log_selected_indices = vec![idx];
+            self.log_last_clicked_idx = Some(idx);
+            self.log_scroll.scroll_to_item(idx, ScrollStrategy::Center);
+            self.load_log_commit_files_async(cx);
+        } else {
+            self.load_log_async(cx);
+        }
+        cx.notify();
+    }
+
+    fn show_file_history_in_log(
+        &mut self,
+        repo_rel: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_view = ActiveView::Log;
+        self.log_diff_maximized = false;
+        self.log_open_filter_menu = None;
+        self.log_selected_branch = None;
+        self.log_selected_authors.clear();
+        self.log_selected_date = DateRangePreset::All;
+        self.log_query_input.update(cx, |i, cx| i.clear(cx));
+        self.log_path_input
+            .update(cx, |i, cx| i.set_text(rel_path, cx));
+
+        if self.log_repo_rel != repo_rel {
+            self.switch_log_repo(repo_rel, cx);
+        } else {
+            self.load_log_async(cx);
+        }
+        cx.notify();
+    }
+
+    // ─── Context Menu File Actions (Add to Git, Copy Patch, Stash File) ──────
+
+    fn add_file_to_git_async(
+        &mut self,
+        repo_root: PathBuf,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let label = rel_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { add_file_to_git(&repo_root, &rel_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Added to Git: {label}"),
+                        });
+                        app.refresh_repo_async(true, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_file_patch_async(
+        &mut self,
+        repo_root: PathBuf,
+        file: ChangedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let label = file.path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { file_patch_text(&repo_root, &file) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(patch) if !patch.trim().is_empty() => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(patch));
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Copied patch: {label}"),
+                        });
+                    }
+                    Ok(_) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: "No diff patch to copy".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stash_single_file_async(
+        &mut self,
+        repo_root: PathBuf,
+        file: ChangedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let fname = std::path::Path::new(&file.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&file.path)
+            .to_string();
+        let msg = format!("Stash {fname}");
+        let paths = vec![file.path.clone()];
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { stash_push(&repo_root, Some(&msg), &paths, true) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Stashed {fname}"),
+                        });
+                        app.refresh_repo_async(true, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ─── Native Git Stash Workflow ───────────────────────────────────────────
+
+    fn stash_checked_or_all_async(&mut self, cx: &mut Context<Self>) {
+        self.save_inline_edits(cx);
+        let msg = self.stash_message_input.read(cx).text().trim().to_string();
+        let msg_opt = (!msg.is_empty()).then_some(msg);
+
+        // Group checked files by repository; if nothing is checked, stash all dirty repos!
+        let mut batches: Vec<(PathBuf, String, Vec<String>)> = Vec::new();
+        for sr in &self.sub_repos {
+            let files = self
+                .sub_repo_files
+                .get(&sr.rel_path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let checked: Vec<String> = files
+                .iter()
+                .filter(|f| {
+                    let fk = make_file_key(&sr.rel_path, &f.path);
+                    self.checked_files.contains(&fk)
+                })
+                .map(|f| f.path.clone())
+                .collect();
+            if !checked.is_empty() {
+                batches.push((sr.root.clone(), sr.name.clone(), checked));
+            }
+        }
+        if batches.is_empty() {
+            for sr in &self.sub_repos {
+                let has_changes = self
+                    .sub_repo_files
+                    .get(&sr.rel_path)
+                    .is_some_and(|v| !v.is_empty());
+                if has_changes {
+                    batches.push((sr.root.clone(), sr.name.clone(), Vec::new()));
+                }
+            }
+        }
+        if batches.is_empty() {
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: "No local changes to stash".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut stashed_names = Vec::new();
+                    for (root, name, paths) in batches {
+                        stash_push(&root, msg_opt.as_deref(), &paths, true)?;
+                        stashed_names.push(name);
+                    }
+                    anyhow::Ok(stashed_names)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(names) => {
+                        app.stash_message_input.update(cx, |i, cx| i.clear(cx));
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Stashed changes ({})", names.join(", ")),
+                        });
+                        app.active_stash_key = None;
+                        app.expanded_stashes.clear();
+                        app.stash_files_cache.clear();
+                        app.refresh_repo_async(true, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Compute human-clear description of exactly what files will be stashed.
+    fn stash_scope_summary(&self) -> (usize, String) {
+        let mut checked_count = 0usize;
+        let mut checked_repos = Vec::new();
+        for sr in &self.sub_repos {
+            let files = self
+                .sub_repo_files
+                .get(&sr.rel_path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let c = files
+                .iter()
+                .filter(|f| {
+                    let fk = make_file_key(&sr.rel_path, &f.path);
+                    self.checked_files.contains(&fk)
+                })
+                .count();
+            if c > 0 {
+                checked_count += c;
+                checked_repos.push(sr.name.clone());
+            }
+        }
+        if checked_count > 0 {
+            let suffix = if checked_repos.len() > 1 {
+                format!(" across {} repos", checked_repos.len())
+            } else {
+                String::new()
+            };
+            let noun = if checked_count == 1 { "file" } else { "files" };
+            (checked_count, format!("{checked_count} checked {noun}{suffix}"))
+        } else {
+            let total = self.total_changed_file_count();
+            let noun = if total == 1 { "file" } else { "files" };
+            (total, format!("All {total} changed {noun}"))
+        }
+    }
+
+    fn toggle_stash_expand(&mut self, item: RepoStashEntry, cx: &mut Context<Self>) {
+        let key = (item.repo_rel.clone(), item.entry.reference.clone());
+        self.active_stash_key = Some(key.clone());
+        if self.expanded_stashes.contains(&key) {
+            self.expanded_stashes.remove(&key);
+        } else {
+            self.expanded_stashes.insert(key.clone());
+            if !self.stash_files_cache.contains_key(&key) {
+                self.fetch_stash_files_async(item, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn expand_all_stashes(&mut self, cx: &mut Context<Self>) {
+        let items = self.stashes.clone();
+        for st in items {
+            let key = (st.repo_rel.clone(), st.entry.reference.clone());
+            self.expanded_stashes.insert(key.clone());
+            if !self.stash_files_cache.contains_key(&key) {
+                self.fetch_stash_files_async(st, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn collapse_all_stashes(&mut self, cx: &mut Context<Self>) {
+        self.expanded_stashes.clear();
+        cx.notify();
+    }
+
+    fn fetch_stash_files_async(&mut self, item: RepoStashEntry, cx: &mut Context<Self>) {
+        let key = (item.repo_rel.clone(), item.entry.reference.clone());
+        let root = item.repo_root;
+        let stash_ref = item.entry.reference;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { stash_changed_files(&root, &stash_ref) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Ok(files) = res {
+                    app.stash_files_cache.insert(key, files);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn selected_stash_entry(&self) -> Option<&RepoStashEntry> {
+        let (rr, sr) = self.active_stash_key.as_ref()?;
+        self.stashes
+            .iter()
+            .find(|s| &s.repo_rel == rr && &s.entry.reference == sr)
+    }
+
+    fn select_stash_file_for(
+        &mut self,
+        stash: RepoStashEntry,
+        file: ChangedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (stash.repo_rel.clone(), stash.entry.reference.clone());
+        self.active_stash_key = Some(key);
+        self.selected_stash_file =
+            Some((stash.repo_rel.clone(), stash.entry.reference.clone(), file.clone()));
+        self.stash_expanded_folds.clear();
+        self.stash_diff_gen = self.stash_diff_gen.wrapping_add(1);
+        let epoch = self.stash_diff_gen;
+        self.stash_diff_loading = true;
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let expanded = self.stash_expanded_folds.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let pair =
+                        read_stash_file_contents(&stash.repo_root, &stash.entry.reference, &file)?;
+                    let diff = if pair.is_binary {
+                        compute_diff("", "", opts, &expanded)
+                    } else {
+                        compute_diff(&pair.old_text, &pair.new_text, opts, &expanded)
+                    };
+                    let (lhl, rhl) = if pair.is_binary {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        (
+                            highlight_file(&pair.path, &pair.old_text),
+                            highlight_file(&pair.path, &pair.new_text),
+                        )
+                    };
+                    anyhow::Ok(LoadedDiff::from_parts(
+                        pair,
+                        Arc::new(diff),
+                        Arc::new(lhl),
+                        Arc::new(rhl),
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.stash_diff_gen != epoch {
+                    return;
+                }
+                app.stash_diff_loading = false;
+                if let Ok(loaded) = res {
+                    let first_hunk = loaded.diff.hunks.first().cloned();
+                    app.stash_active_hunk = if loaded.diff.hunks.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    app.stash_diff_loaded = Some(loaded);
+                    if let Some(h) = first_hunk {
+                        app.stash_diff_left_scroll
+                            .scroll_to_item(h.left_side_rows.start.saturating_sub(3), ScrollStrategy::Top);
+                        app.stash_diff_right_scroll
+                            .scroll_to_item(h.right_side_rows.start.saturating_sub(3), ScrollStrategy::Top);
+                    } else {
+                        app.stash_diff_left_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        app.stash_diff_right_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn recompute_stash_diff_from_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.stash_diff_loaded.clone() else {
+            return;
+        };
+        let opts = DiffOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            fold_unchanged: self.fold_unchanged,
+            context_lines: 3,
+        };
+        let expanded = self.stash_expanded_folds.clone();
+        self.stash_diff_gen = self.stash_diff_gen.wrapping_add(1);
+        let epoch = self.stash_diff_gen;
+
+        cx.spawn(async move |this, cx| {
+            let new_diff = cx
+                .background_executor()
+                .spawn(async move {
+                    Arc::new(compute_diff(
+                        &loaded.pair.old_text,
+                        &loaded.pair.new_text,
+                        opts,
+                        &expanded,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.stash_diff_gen != epoch {
+                    return;
+                }
+                if let Some(curr) = &mut app.stash_diff_loaded {
+                    curr.update_diff(new_diff);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_or_pop_stash_async(&mut self, pop: bool, cx: &mut Context<Self>) {
+        let Some(stash) = self.selected_stash_entry().cloned() else {
+            return;
+        };
+        let ref_label = stash.entry.reference.clone();
+        let root = stash.repo_root.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if pop {
+                        stash_pop(&root, &ref_label)
+                    } else {
+                        stash_apply(&root, &ref_label)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: if pop {
+                                format!("Popped {}", stash.entry.reference)
+                            } else {
+                                format!("Applied {}", stash.entry.reference)
+                            },
+                        });
+                        if pop {
+                            app.active_stash_key = None;
+                            app.expanded_stashes.clear();
+                            app.stash_files_cache.clear();
+                            app.selected_stash_file = None;
+                            app.stash_diff_loaded = None;
+                        }
+                        app.sidebar_tab = CommitSidebarTab::Changes;
+                        app.refresh_repo_async(true, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ─── Top Bar Rendering ───────────────────────────────────────────────────
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let theme_btn = icon_button(
+            "top-theme-toggle",
+            self.theme_pref.icon(),
+            false,
+            self.theme_pref.tooltip(),
+            None,
+            &theme,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.cycle_theme_preference(window, cx);
+                cx.stop_propagation();
+            }),
+        );
+
+        let mut right = div()
+            .pr(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0();
+
+        if !self.cli_installed {
+            right = right.child(
+                icon_button(
+                    "top-install-cli",
+                    icons::TERMINAL,
+                    false,
+                    "Install `gitty` CLI to ~/.local/bin",
+                    None,
+                    &theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.install_cli_command(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        }
+        right = right.child(theme_btn);
+
+        // Welcome mode (no repository open yet): clean minimal titlebar
+        if self.repo_root.is_none() {
+            let left_empty = div()
+                .pl(px(78.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_secondary)
+                        .child("Gitty"),
+                );
+
+            return div()
+                .id("gitty-titlebar")
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
+                    if ev.click_count >= 2 {
+                        window.titlebar_double_click();
+                    }
+                })
+                .h(px(metrics::TOP_BAR_HEIGHT))
+                .w_full()
+                .flex_shrink_0()
+                .bg(theme.titlebar_bg)
+                .border_b_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(left_empty)
+                .child(right)
+                .into_any_element();
+        }
+
+        let active_name = self
+            .repo_root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Gitty")
+            .to_string();
+
+        let branch_name = self
+            .repo_info
+            .as_ref()
+            .map(|i| i.branch.clone())
+            .unwrap_or_default();
+        let ahead = self.repo_info.as_ref().map(|i| i.ahead).unwrap_or(0);
+        let behind = self.repo_info.as_ref().map(|i| i.behind).unwrap_or(0);
+
+        // Left: macOS traffic-light margin + repo/branch switcher (also lets you switch Recent Repos / Open…)
+        let mut left = div()
+            .pl(px(76.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_w_0();
+
+        left = left.child(
+            div()
+                .id("worktree-switcher-btn")
+                .h(px(24.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(if self.worktree_menu_open {
+                    theme.surface_elevated
+                } else {
+                    gpui::transparent_black()
+                })
+                .hover(|s| s.bg(theme.list_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .tooltip(|_, cx| {
+                    cx.new(|_| {
+                        crate::ui_helpers::GittyTooltip::new("Switch / Open Repository", Some("⌘O"))
+                    })
+                    .into()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.worktree_menu_open = !this.worktree_menu_open;
+                        this.context_menu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    svg()
+                        .data(icons::BRANCH)
+                        .size(px(13.5))
+                        .text_color(theme.border_focus),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_bright)
+                        .child(active_name),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.badge_branch_fg)
+                        .child(branch_name),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(theme.text_muted)
+                        .child("▾"),
+                ),
+        );
+
+        // Quick worktree pills ONLY when linked worktrees exist
+        if self.worktrees.len() > 1 {
+            let mut wt_strip = div().flex().items_center().gap(px(3.0));
+            for (idx, wt) in self.worktrees.iter().take(4).enumerate() {
+                let is_cur = self.repo_root.as_ref() == Some(&wt.path);
+                let wt_path = wt.path.clone();
+                let label = wt.branch.clone().unwrap_or_else(|| wt.display_name());
+                wt_strip = wt_strip.child(
+                    div()
+                        .id(SharedString::from(format!("wt-pill-{idx}")))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(if is_cur {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.list_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .text_color(if is_cur {
+                            theme.text_bright
+                        } else {
+                            theme.text_secondary
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_repository_path(wt_path.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+            left = left.child(wt_strip);
+        }
+
+        // Unified Top-Left Controls: [Repo / Branch] | [Changes (N) | Log] | [↓ Pull  ↑ Push]
+        // Leaving the entire right half of the titlebar open for natural macOS drag & double-click zoom!
+        let in_changes = self.active_view == ActiveView::Commit;
+        let in_log = self.active_view == ActiveView::Log;
+        let total_changes = self.total_changed_file_count();
+        let pull_badge = (behind > 0).then(|| behind.to_string());
+        let push_badge = (ahead > 0).then(|| ahead.to_string());
+
+        let view_switcher = div()
+            .h(px(28.0))
+            .p(px(2.5))
+            .rounded(px(8.0))
+            .bg(if theme.is_dark {
+                theme.editor_bg
+            } else {
+                gpui::rgb(0xe5e8f0).into()
+            })
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("top-nav-changes")
+                    .h(px(21.0))
+                    .px(px(9.0))
+                    .rounded(px(5.5))
+                    .bg(if in_changes {
+                        theme.surface_elevated
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(in_changes, |el| {
+                        el.border_1().border_color(if theme.is_dark {
+                            theme.border_strong
+                        } else {
+                            theme.border
+                        })
+                    })
+                    .hover(|s| {
+                        s.bg(if in_changes {
+                            theme.surface_elevated
+                        } else {
+                            theme.list_hover
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(if in_changes {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if in_changes {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_view = ActiveView::Commit;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("Changes")
+                    .when(total_changes > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(5.0))
+                                .rounded_full()
+                                .bg(if in_changes {
+                                    theme.badge_branch_bg
+                                } else {
+                                    theme.panel_bg
+                                })
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if in_changes {
+                                    theme.badge_branch_fg
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(total_changes.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("top-nav-log")
+                    .h(px(21.0))
+                    .px(px(9.0))
+                    .rounded(px(5.5))
+                    .bg(if in_log {
+                        theme.surface_elevated
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(in_log, |el| {
+                        el.border_1().border_color(if theme.is_dark {
+                            theme.border_strong
+                        } else {
+                            theme.border
+                        })
+                    })
+                    .hover(|s| {
+                        s.bg(if in_log {
+                            theme.surface_elevated
+                        } else {
+                            theme.list_hover
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(if in_log {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if in_log {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_view = ActiveView::Log;
+                            if this.log_commits.is_empty() {
+                                this.load_log_async(cx);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::GIT_GRAPH)
+                            .size(px(13.0))
+                            .text_color(if in_log {
+                                theme.border_focus
+                            } else {
+                                theme.text_secondary
+                            }),
+                    )
+                    .child("Log"),
+            );
+
+        left = left
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+            .child(view_switcher)
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+            .child(
+                header_icon_action_button(
+                    "top-pull",
+                    icons::PULL,
+                    pull_badge,
+                    false,
+                    "Git Pull",
+                    None,
+                    &theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.run_remote_action("pull", cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                header_icon_action_button(
+                    "top-push",
+                    icons::PUSH,
+                    push_badge,
+                    false,
+                    "Git Push",
+                    None,
+                    &theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.run_remote_action("push", cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+
+        div()
+            .id("gitty-titlebar")
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
+                if ev.click_count >= 2 {
+                    window.titlebar_double_click();
+                }
+            })
+            .h(px(metrics::TOP_BAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.titlebar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(left)
+            .child(right)
+            .into_any_element()
+    }
+
+    // ─── Welcome / Open Repository View (when launched without a Git repo) ───
+
+    fn render_welcome_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let mut card = div()
+            .w(px(460.0))
+            .p(px(28.0))
+            .rounded(px(12.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(px(10.0))
+                            .bg(theme.button_primary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .data(icons::GIT_GRAPH)
+                                    .size(px(22.0))
+                                    .text_color(gpui::white()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_bright)
+                                    .child("Welcome to Gitty"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Choose a Git repository to review diffs, commits, and history."),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("welcome-open-repo-btn")
+                    .h(px(36.0))
+                    .w_full()
+                    .rounded(px(7.0))
+                    .bg(theme.button_primary)
+                    .hover(|s| s.bg(theme.button_primary_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(gpui::white())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.prompt_open_repository(cx);
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::FOLDER_OPEN)
+                            .size(px(15.0))
+                            .text_color(gpui::white()),
+                    )
+                    .child("Open Git Repository…")
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(gpui::rgba(0xffffff28))
+                            .text_size(px(11.0))
+                            .text_color(gpui::white())
+                            .child("⌘O"),
+                    ),
+            );
+
+        if let Some(err) = &self.welcome_error {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.error_bg)
+                    .border_1()
+                    .border_color(theme.error_fg)
+                    .text_size(px(12.0))
+                    .text_color(theme.error_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        if !self.recent_repos.is_empty() {
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .pb(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("RECENT REPOSITORIES"),
+                );
+
+            for (idx, repo) in self.recent_repos.iter().take(6).enumerate() {
+                let open_p = repo.clone();
+                let rem_p = repo.clone();
+                let name = repo
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("repository")
+                    .to_string();
+                let short_path = shorten_home_path(repo);
+
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("welcome-recent-{idx}")))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(theme.list_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_repository_path(open_p.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    svg()
+                                        .data(icons::BRANCH)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.border_focus),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_bright)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(short_path),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("welcome-recent-rm-{idx}")))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.surface_elevated).text_color(theme.text_bright))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.remove_recent_repo(&rem_p, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("✕"),
+                        ),
+                );
+            }
+            card = card.child(list);
+        }
+
+        card = card.child(
+            div()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child("Tip: Run `gitty .` in any terminal repository folder"),
+        );
+
+        div()
+            .flex_1()
+            .size_full()
+            .bg(theme.editor_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+            .into_any_element()
+    }
+
+    // ─── Commit View Rendering ───────────────────────────────────────────────
+
+    fn render_commit_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let diff_pane = match self.sidebar_tab {
+            CommitSidebarTab::Changes => self.build_commit_diff_pane(window, cx),
+            CommitSidebarTab::Stash => self.build_stash_diff_pane(cx),
+        };
+
+        if self.diff_maximized {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .child(diff_pane)
+                .into_any_element();
+        }
+
+        let sidebar = self.render_commit_sidebar(window, cx);
+
+        // Draggable 4px resize splitter handle
+        let splitter = div()
+            .id("sidebar-splitter")
+            .w(px(4.0))
+            .h_full()
+            .flex_shrink_0()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .bg(theme.panel_bg)
+            .border_r_1()
+            .border_color(if self.dragging_sidebar {
+                theme.border_focus
+            } else {
+                theme.border
+            })
+            .hover(|s| s.border_color(theme.border_focus))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if ev.click_count >= 2 {
+                        this.sidebar_width = metrics::DEFAULT_SIDEBAR_WIDTH;
+                        this.dragging_sidebar = false;
+                    } else {
+                        this.dragging_sidebar = true;
+                    }
+                    cx.notify();
+                }),
+            );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .overflow_hidden()
+            .child(sidebar)
+            .child(splitter)
+            .child(diff_pane)
+            .into_any_element()
+    }
+
+    fn render_commit_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+
+        // 0. Modern Refined Sidebar Header Tabs: [ Changes (N) | Stash (M) ]
+        let total_changes = self.total_changed_file_count();
+        let stash_count = self.stashes.len();
+        let in_changes_tab = self.sidebar_tab == CommitSidebarTab::Changes;
+        let in_stash_tab = self.sidebar_tab == CommitSidebarTab::Stash;
+
+        let sidebar_tabs = div()
+            .h(px(34.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.titlebar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .id("sidebar-tab-changes")
+                    .h_full()
+                    .px(px(2.0))
+                    .border_b_2()
+                    .border_color(if in_changes_tab {
+                        theme.border_focus
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(if in_changes_tab {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if in_changes_tab {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .hover(|s| s.text_color(theme.text_bright))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = CommitSidebarTab::Changes;
+                            cx.notify();
+                        }),
+                    )
+                    .child("Changes")
+                    .when(total_changes > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(4.5))
+                                .rounded(px(7.0))
+                                .bg(if in_changes_tab {
+                                    theme.badge_branch_bg
+                                } else {
+                                    theme.surface_elevated
+                                })
+                                .text_size(px(10.0))
+                                .text_color(if in_changes_tab {
+                                    theme.badge_branch_fg
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(total_changes.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("sidebar-tab-stash")
+                    .h_full()
+                    .px(px(2.0))
+                    .border_b_2()
+                    .border_color(if in_stash_tab {
+                        theme.border_focus
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(if in_stash_tab {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if in_stash_tab {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .hover(|s| s.text_color(theme.text_bright))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = CommitSidebarTab::Stash;
+                            cx.notify();
+                        }),
+                    )
+                    .child("Stash")
+                    .when(stash_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(4.5))
+                                .rounded(px(7.0))
+                                .bg(if in_stash_tab {
+                                    theme.badge_branch_bg
+                                } else {
+                                    theme.surface_elevated
+                                })
+                                .text_size(px(10.0))
+                                .text_color(if in_stash_tab {
+                                    theme.badge_branch_fg
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(stash_count.to_string()),
+                        )
+                    }),
+            );
+
+        if in_stash_tab {
+            return div()
+                .w(px(self.sidebar_width))
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme.panel_bg)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(sidebar_tabs)
+                .child(self.render_stash_sidebar_body(cx))
+                .into_any_element();
+        }
+
+        // 1. Clean Icon-Only Sidebar Toolbar (34px) with consistent radius tokens
+        let view_switch = div()
+            .h(px(26.0))
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(if theme.is_dark {
+                theme.editor_bg
+            } else {
+                gpui::rgb(0xe8ebf2).into()
+            })
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                icon_button(
+                    "sidebar-mode-tree",
+                    icons::TREE,
+                    self.tree_view_mode,
+                    "Tree View",
+                    None,
+                    &theme,
+                )
+                .h(px(20.0))
+                .w(px(24.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tree_view_mode = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(
+                    "sidebar-mode-flat",
+                    icons::LIST,
+                    !self.tree_view_mode,
+                    "Flat List View",
+                    None,
+                    &theme,
+                )
+                .h(px(20.0))
+                .w(px(24.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tree_view_mode = false;
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let toolbar = div()
+            .h(px(metrics::SUB_TOOLBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.toolbar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(view_switch)
+                    .child(
+                        icon_button(
+                            "sidebar-expand",
+                            icons::EXPAND_ALL,
+                            false,
+                            "Expand All Folders",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.collapsed_dirs.clear();
+                                this.collapsed_repos.clear();
+                                this.changes_group_collapsed = false;
+                                this.unversioned_group_collapsed = false;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "sidebar-collapse",
+                            icons::COLLAPSE_ALL,
+                            false,
+                            "Collapse All Folders",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.sub_repos.len() > 1 {
+                                    for (rel, (tracked, unv)) in &this.sub_repo_trees {
+                                        let mut keys = Vec::new();
+                                        collect_dir_keys(tracked, &mut keys);
+                                        collect_dir_keys(unv, &mut keys);
+                                        for k in keys {
+                                            this.collapsed_dirs.insert(make_file_key(rel, &k));
+                                        }
+                                    }
+                                } else {
+                                    let mut keys = Vec::new();
+                                    collect_dir_keys(&this.changes_tree, &mut keys);
+                                    collect_dir_keys(&this.unversioned_tree, &mut keys);
+                                    for k in keys {
+                                        this.collapsed_dirs.insert(k);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        icon_button(
+                            "sidebar-stash-quick",
+                            icons::STASH,
+                            false,
+                            if !self.checked_files.is_empty() {
+                                "Stash Checked Files…"
+                            } else {
+                                "Stash All Changes…"
+                            },
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if this.total_changed_file_count() == 0 {
+                                    this.status_banner = Some(StatusBanner {
+                                        is_error: false,
+                                        message: "No local changes to stash".to_string(),
+                                    });
+                                    cx.notify();
+                                    return;
+                                }
+                                this.stash_dialog_open = true;
+                                let fh = this.stash_message_input.focus_handle(cx);
+                                window.focus(&fh, cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "sidebar-refresh",
+                            icons::REFRESH,
+                            false,
+                            "Refresh Changes",
+                            Some("⌘R"),
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.refresh_repo_async(true, cx)),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "sidebar-rollback",
+                            icons::ROLLBACK,
+                            false,
+                            "Rollback Selected File",
+                            Some("⌘⌥Z"),
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some((repo_root, _, f)) = this.selected_file_and_repo() {
+                                    this.confirm_modal = Some(ConfirmAction::RollbackFile {
+                                        repo_root,
+                                        file: f,
+                                    });
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            );
+
+        // 2. Virtualized Scrollable File Tree (single repo OR multi-repo with sub-repositories!)
+        let partial_keys: HashSet<String> = self.partial_hunk_selections.keys().cloned().collect();
+        let mut flat_rows: Vec<FlatCommitRow> = Vec::new();
+        let multi_repo_mode = self.sub_repos.len() > 1;
+
+        if !multi_repo_mode {
+            let tracked_files: Vec<&ChangedFile> = self
+                .changed_files
+                .iter()
+                .filter(|f| !f.status.is_unversioned())
+                .collect();
+            let unversioned_files: Vec<&ChangedFile> = self
+                .changed_files
+                .iter()
+                .filter(|f| f.status.is_unversioned())
+                .collect();
+
+            if !tracked_files.is_empty() {
+                let paths: Vec<String> = tracked_files.iter().map(|f| f.path.clone()).collect();
+                let state = compute_group_check_state(&paths, &self.checked_files, &partial_keys);
+                flat_rows.push(FlatCommitRow::Group {
+                    is_unversioned: false,
+                    title: "Changes",
+                    count: tracked_files.len(),
+                    collapsed: self.changes_group_collapsed,
+                    check_state: state,
+                    paths,
+                });
+                if !self.changes_group_collapsed {
+                    if self.tree_view_mode {
+                        flatten_commit_tree_rows(
+                            "",
+                            &self.changes_tree,
+                            1,
+                            &self.collapsed_dirs,
+                            &self.checked_files,
+                            &partial_keys,
+                            &mut flat_rows,
+                        );
+                    } else {
+                        for f in &tracked_files {
+                            flat_rows.push(FlatCommitRow::File {
+                                repo_rel: String::new(),
+                                file_key: f.path.clone(),
+                                display_name: f.path.clone(),
+                                file: (*f).clone(),
+                                depth: 1,
+                                check_state: self.file_check_state(&f.path),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if !unversioned_files.is_empty() {
+                let paths: Vec<String> = unversioned_files.iter().map(|f| f.path.clone()).collect();
+                let state = compute_group_check_state(&paths, &self.checked_files, &partial_keys);
+                flat_rows.push(FlatCommitRow::Group {
+                    is_unversioned: true,
+                    title: "Unversioned Files",
+                    count: unversioned_files.len(),
+                    collapsed: self.unversioned_group_collapsed,
+                    check_state: state,
+                    paths,
+                });
+                if !self.unversioned_group_collapsed {
+                    if self.tree_view_mode {
+                        flatten_commit_tree_rows(
+                            "",
+                            &self.unversioned_tree,
+                            1,
+                            &self.collapsed_dirs,
+                            &self.checked_files,
+                            &partial_keys,
+                            &mut flat_rows,
+                        );
+                    } else {
+                        for f in &unversioned_files {
+                            flat_rows.push(FlatCommitRow::File {
+                                repo_rel: String::new(),
+                                file_key: f.path.clone(),
+                                display_name: f.path.clone(),
+                                file: (*f).clone(),
+                                depth: 1,
+                                check_state: self.file_check_state(&f.path),
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            // Multi-repo / Submodule mode: show each repository with changes as a clear Repo Group!
+            for sr in &self.sub_repos {
+                let files = self
+                    .sub_repo_files
+                    .get(&sr.rel_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if files.is_empty() {
+                    continue;
+                }
+                let all_keys: Vec<String> = files
+                    .iter()
+                    .map(|f| make_file_key(&sr.rel_path, &f.path))
+                    .collect();
+                let state = compute_group_check_state(&all_keys, &self.checked_files, &partial_keys);
+                let collapsed = self.collapsed_repos.contains(&sr.rel_path);
+                flat_rows.push(FlatCommitRow::Repo {
+                    rel_path: sr.rel_path.clone(),
+                    name: sr.name.clone(),
+                    branch: sr.branch.clone(),
+                    count: files.len(),
+                    collapsed,
+                    check_state: state,
+                    all_keys,
+                });
+                if !collapsed {
+                    if self.tree_view_mode {
+                        if let Some((tracked_tree, unv_tree)) = self.sub_repo_trees.get(&sr.rel_path)
+                        {
+                            flatten_commit_tree_rows(
+                                &sr.rel_path,
+                                tracked_tree,
+                                1,
+                                &self.collapsed_dirs,
+                                &self.checked_files,
+                                &partial_keys,
+                                &mut flat_rows,
+                            );
+                            flatten_commit_tree_rows(
+                                &sr.rel_path,
+                                unv_tree,
+                                1,
+                                &self.collapsed_dirs,
+                                &self.checked_files,
+                                &partial_keys,
+                                &mut flat_rows,
+                            );
+                        }
+                    } else {
+                        for f in files {
+                            let fk = make_file_key(&sr.rel_path, &f.path);
+                            flat_rows.push(FlatCommitRow::File {
+                                repo_rel: sr.rel_path.clone(),
+                                file_key: fk.clone(),
+                                display_name: f.path.clone(),
+                                file: f.clone(),
+                                depth: 1,
+                                check_state: self.file_check_state(&fk),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let tree_container: AnyElement = if self.total_changed_file_count() == 0 {
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .p(px(16.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child("Working tree is clean — no local changes.")
+                .into_any_element()
+        } else {
+            let rows_arc = Arc::new(flat_rows);
+            let row_count = rows_arc.len();
+            let selected_path = self.selected_file_path.clone();
+            let entity = cx.entity().clone();
+
+            let list = uniform_list("commit-file-tree-list", row_count, move |range, _window, _cx| {
+                range
+                    .map(|idx| match &rows_arc[idx] {
+                        FlatCommitRow::Repo {
+                            rel_path,
+                            name,
+                            branch,
+                            count,
+                            collapsed,
+                            check_state,
+                            all_keys,
+                        } => {
+                            let rp_col = rel_path.clone();
+                            let keys_chk = all_keys.clone();
+                            let e_col = entity.clone();
+                            let e_chk = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.toolbar_bg)
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let rk = rp_col.clone();
+                                            e_col.update(cx, |this, cx| {
+                                                if !this.collapsed_repos.remove(&rk) {
+                                                    this.collapsed_repos.insert(rk);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tree_chevron(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    e_chk.update(cx, |this, cx| {
+                                                        this.toggle_paths_group_check(&keys_chk, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(checkbox_visual(*check_state, &theme)),
+                                        )
+                                        .child(
+                                            svg()
+                                                .data(icons::BRANCH)
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.border_focus),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_bright)
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.5))
+                                                .rounded(px(4.0))
+                                                .bg(theme.badge_branch_bg)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.badge_branch_fg)
+                                                .child(branch.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(format!("({count})")),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        FlatCommitRow::Group {
+                            is_unversioned,
+                            title,
+                            count,
+                            collapsed,
+                            check_state,
+                            paths,
+                        } => {
+                            let is_unv = *is_unversioned;
+                            let e_col = entity.clone();
+                            let e_chk = entity.clone();
+                            let paths_chk = paths.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            e_col.update(cx, |this, cx| {
+                                                if is_unv {
+                                                    this.unversioned_group_collapsed =
+                                                        !this.unversioned_group_collapsed;
+                                                } else {
+                                                    this.changes_group_collapsed =
+                                                        !this.changes_group_collapsed;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tree_chevron(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    e_chk.update(cx, |this, cx| {
+                                                        this.toggle_paths_group_check(&paths_chk, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(checkbox_visual(*check_state, &theme)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_bright)
+                                                .child(*title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_muted)
+                                                .child(format!("({count})")),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        FlatCommitRow::Dir {
+                            name,
+                            full_path,
+                            file_count,
+                            depth,
+                            collapsed,
+                            check_state,
+                            nested_paths,
+                        } => {
+                            let indent = 6.0 + *depth as f32 * 13.0;
+                            let dir_key = full_path.clone();
+                            let nested_chk = nested_paths.clone();
+                            let e_dir = entity.clone();
+                            let e_chk = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let dk = dir_key.clone();
+                                            e_dir.update(cx, |this, cx| {
+                                                if !this.collapsed_dirs.remove(&dk) {
+                                                    this.collapsed_dirs.insert(dk);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tree_chevron(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    e_chk.update(cx, |this, cx| {
+                                                        this.toggle_paths_group_check(&nested_chk, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(checkbox_visual(*check_state, &theme)),
+                                        )
+                                        .child(folder_icon(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_secondary)
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(file_count.to_string()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        FlatCommitRow::File {
+                            repo_rel,
+                            file_key,
+                            display_name,
+                            file,
+                            depth,
+                            check_state,
+                        } => {
+                            let indent = 6.0 + *depth as f32 * 13.0 + 12.0;
+                            let is_selected = selected_path.as_deref() == Some(file_key.as_str());
+                            let status_color = file_status_color(file.status, &theme);
+                            let path_sel = file_key.clone();
+                            let path_chk = file_key.clone();
+                            let repo_rel_ctx = repo_rel.clone();
+                            let file_key_ctx = file_key.clone();
+                            let file_ctx = file.clone();
+                            let e_sel = entity.clone();
+                            let e_chk = entity.clone();
+                            let e_ctx = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_selected {
+                                            theme.list_selected
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if is_selected {
+                                                theme.list_selected
+                                            } else {
+                                                theme.list_hover
+                                            })
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let ps = path_sel.clone();
+                                            e_sel.update(cx, |this, cx| {
+                                                this.context_menu = None;
+                                                this.worktree_menu_open = false;
+                                                if this.selected_file_path.as_deref()
+                                                    != Some(ps.as_str())
+                                                {
+                                                    this.save_inline_edits(cx);
+                                                    this.selected_file_path = Some(ps);
+                                                    this.expanded_folds.clear();
+                                                    this.load_selected_commit_diff_async(cx);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            move |ev: &MouseDownEvent, _, cx| {
+                                                let fc = file_ctx.clone();
+                                                let rr = repo_rel_ctx.clone();
+                                                let fk = file_key_ctx.clone();
+                                                let pos = ev.position;
+                                                e_ctx.update(cx, |this, cx| {
+                                                    this.selected_file_path = Some(fk);
+                                                    if let Some(root) = this.repo_root_for_rel(&rr) {
+                                                        this.context_menu = Some(ContextMenuState {
+                                                            repo_rel: rr,
+                                                            repo_root: root,
+                                                            file: fc,
+                                                            position: pos,
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    e_chk.update(cx, |this, cx| {
+                                                        this.toggle_file_check(&path_chk, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(checkbox_visual(*check_state, &theme)),
+                                        )
+                                        .child(file_type_icon(&file.path, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(13.0))
+                                                .text_color(if is_selected {
+                                                    theme.text_bright
+                                                } else {
+                                                    status_color
+                                                })
+                                                .child(display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(status_color)
+                                                .child(file.status.short_label()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .collect()
+            })
+            .track_scroll(&self.file_tree_scroll)
+            .size_full();
+
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .py(px(4.0))
+                .child(list)
+                .into_any_element()
+        };
+
+        // 3. Compact Bottom Commit Box (shows exact checked repos + file count!)
+        let all_keys = self.all_changed_file_keys();
+        let selected_count = all_keys
+            .iter()
+            .filter(|k| {
+                self.checked_files.contains(*k) || self.partial_hunk_selections.contains_key(*k)
+            })
+            .count();
+        let checked_repo_names: Vec<String> = self
+            .sub_repos
+            .iter()
+            .filter(|sr| {
+                self.sub_repo_files
+                    .get(&sr.rel_path)
+                    .is_some_and(|list| {
+                        list.iter().any(|f| {
+                            let k = make_file_key(&sr.rel_path, &f.path);
+                            self.checked_files.contains(&k)
+                                || self.partial_hunk_selections.contains_key(&k)
+                        })
+                    })
+            })
+            .map(|sr| sr.name.clone())
+            .collect();
+        let commit_scope_summary = if self.sub_repos.len() > 1 {
+            match checked_repo_names.len() {
+                0 => format!("0/{} files", all_keys.len()),
+                1 => format!("{} · {selected_count}/{}", checked_repo_names[0], all_keys.len()),
+                n => format!("{n} repos · {selected_count}/{}", all_keys.len()),
+            }
+        } else {
+            format!("{selected_count}/{} files", all_keys.len())
+        };
+
+        let amend_state = if self.amend_checked {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        };
+
+        let commit_focused = self.commit_input.focus_handle(cx).is_focused(window);
+        let composer_card = div()
+            .w_full()
+            .rounded(px(10.0))
+            .bg(theme.input_bg)
+            .border_1()
+            .border_color(if commit_focused {
+                theme.border_focus
+            } else {
+                theme.border_strong
+            })
+            .when(!theme.is_dark, |el| el.shadow_sm())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(self.commit_input.clone())
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(if theme.is_dark {
+                        gpui::rgb(0x14171e).into()
+                    } else {
+                        theme.panel_bg
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("amend-toggle")
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.list_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.amend_checked = !this.amend_checked;
+                                    if this.amend_checked
+                                        && this.commit_input.read(cx).text().trim().is_empty()
+                                        && let Some(root) = this.repo_root.clone()
+                                    {
+                                        cx.spawn(async move |entity, cx| {
+                                            let msg = cx
+                                                .background_executor()
+                                                .spawn(async move { last_commit_message(&root) })
+                                                .await;
+                                            if let Ok(m) = msg {
+                                                let _ = entity.update(cx, |app, cx| {
+                                                    if app.amend_checked
+                                                        && app
+                                                            .commit_input
+                                                            .read(cx)
+                                                            .text()
+                                                            .trim()
+                                                            .is_empty()
+                                                    {
+                                                        app.commit_input
+                                                            .update(cx, |i, cx| i.set_text(m, cx));
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(checkbox_visual(amend_state, &theme))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Amend"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(theme.surface_elevated)
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(commit_scope_summary),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(8.0))
+                    .pt(px(6.0))
+                    .bg(if theme.is_dark {
+                        gpui::rgb(0x14171e).into()
+                    } else {
+                        theme.panel_bg
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("btn-commit")
+                            .flex_1()
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(7.0))
+                            .bg(theme.button_primary)
+                            .border_1()
+                            .border_color(gpui::rgba(0xffffff22))
+                            .hover(|s| s.bg(theme.button_primary_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger_commit(false, window, cx);
+                                }),
+                            )
+                            .child(if self.amend_checked { "Amend" } else { "Commit" })
+                            .child(
+                                div()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(gpui::rgba(0xffffff24))
+                                    .text_size(px(10.0))
+                                    .text_color(gpui::rgba(0xffffffd8))
+                                    .child("⌘↵"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-commit-push")
+                            .h(px(30.0))
+                            .px(px(11.0))
+                            .rounded(px(7.0))
+                            .bg(if theme.is_dark {
+                                theme.surface_elevated
+                            } else {
+                                theme.button_bg
+                            })
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::ui_helpers::GittyTooltip::new(
+                                        "Commit and Push to remote",
+                                        None,
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger_commit(true, window, cx);
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::PUSH)
+                                    .size(px(13.0))
+                                    .text_color(theme.text_secondary),
+                            )
+                            .child("Push"),
+                    ),
+            );
+
+        let commit_box = div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.panel_bg)
+            .p(px(10.0))
+            .child(composer_card);
+
+        div()
+            .w(px(self.sidebar_width))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.panel_bg)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(sidebar_tabs)
+            .child(toolbar)
+            .child(tree_container)
+            .child(commit_box)
+            .into_any_element()
+    }
+
+    fn render_stash_sidebar_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let multi_repo = self.sub_repos.len() > 1;
+        let stash_count = self.stashes.len();
+
+        // Clean 32px Stash Toolbar (no ambiguous "Stash Changes" button here — stashing happens in Changes!)
+        let toolbar = div()
+            .h(px(metrics::SUB_TOOLBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.toolbar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(if stash_count == 0 {
+                        "No stashes".to_string()
+                    } else if stash_count == 1 {
+                        "1 stash".to_string()
+                    } else {
+                        format!("{stash_count} stashes")
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        icon_button(
+                            "stash-expand-all",
+                            icons::EXPAND_ALL,
+                            false,
+                            "Expand All Stashes",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.expand_all_stashes(cx)),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "stash-collapse-all",
+                            icons::COLLAPSE_ALL,
+                            false,
+                            "Collapse All Stashes",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.collapse_all_stashes(cx)),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "stash-refresh-btn",
+                            icons::REFRESH,
+                            false,
+                            "Refresh Stashes",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.refresh_repo_async(false, cx)),
+                        ),
+                    ),
+            );
+
+        let mut list_body = div()
+            .id("stash-list-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.stash_scroll)
+            .flex()
+            .flex_col()
+            .py(px(2.0));
+
+        if self.stashes.is_empty() {
+            list_body = list_body.child(
+                div()
+                    .p(px(16.0))
+                    .text_size(px(12.5))
+                    .text_color(theme.text_muted)
+                    .child("No stashes saved yet. Use the Stash icon in the Changes tab or right-click a file."),
+            );
+        } else {
+            for (s_idx, st) in self.stashes.iter().enumerate() {
+                let key = (st.repo_rel.clone(), st.entry.reference.clone());
+                let is_expanded = self.expanded_stashes.contains(&key);
+                let is_active = self.active_stash_key.as_ref() == Some(&key);
+                let st_click = st.clone();
+
+                let mut meta = div().flex().items_center().gap(px(5.0)).overflow_hidden();
+                meta = meta.child(
+                    div()
+                        .font_family(jetdiff_theme::CODE_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(st.entry.reference.clone()),
+                );
+                if !st.entry.branch.is_empty() {
+                    meta = meta.child(
+                        div()
+                            .px(px(4.5))
+                            .rounded(px(3.0))
+                            .bg(theme.badge_branch_bg)
+                            .text_size(px(10.0))
+                            .text_color(theme.badge_branch_fg)
+                            .child(st.entry.branch.clone()),
+                    );
+                }
+                if multi_repo {
+                    meta = meta.child(
+                        div()
+                            .px(px(4.5))
+                            .rounded(px(3.0))
+                            .bg(theme.surface_elevated)
+                            .text_size(px(10.0))
+                            .text_color(theme.text_secondary)
+                            .child(st.repo_name.clone()),
+                    );
+                }
+
+                let card = div()
+                    .id(SharedString::from(format!("stash-row-{s_idx}")))
+                    .mx(px(6.0))
+                    .my(px(2.5))
+                    .px(px(8.0))
+                    .py(px(7.5))
+                    .rounded(px(7.0))
+                    .bg(if is_active {
+                        theme.list_selected
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.border_focus
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        s.bg(if is_active {
+                            theme.list_selected
+                        } else {
+                            theme.list_hover
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_start()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_stash_expand(st_click.clone(), cx);
+                        }),
+                    )
+                    .child(div().pt(px(1.5)).child(tree_chevron(!is_expanded, &theme)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_bright)
+                                            .child(st.entry.message.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(st.entry.relative_time.clone()),
+                                    ),
+                            )
+                            .child(meta),
+                    );
+
+                list_body = list_body.child(card);
+
+                // Independently expanded file list (opening one stash never collapses others!)
+                if is_expanded {
+                    let mut files_box = div()
+                        .w_full()
+                        .bg(theme.editor_bg)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .py(px(3.0))
+                        .flex()
+                        .flex_col();
+
+                    match self.stash_files_cache.get(&key) {
+                        None => {
+                            files_box = files_box.child(
+                                div()
+                                    .px(px(24.0))
+                                    .py(px(4.0))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Loading files…"),
+                            );
+                        }
+                        Some(files) if files.is_empty() => {
+                            files_box = files_box.child(
+                                div()
+                                    .px(px(24.0))
+                                    .py(px(4.0))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("No files in stash"),
+                            );
+                        }
+                        Some(files) => {
+                            for (fi, f) in files.iter().enumerate() {
+                                let f_sel = self.selected_stash_file.as_ref().is_some_and(
+                                    |(rr, sr, sf)| {
+                                        rr == &st.repo_rel
+                                            && sr == &st.entry.reference
+                                            && sf.path == f.path
+                                    },
+                                );
+                                let st_for_file = st.clone();
+                                let f_click = f.clone();
+                                let st_color = file_status_color(f.status, &theme);
+                                files_box = files_box.child(
+                                    div()
+                                        .id(SharedString::from(format!("stash-file-{s_idx}-{fi}")))
+                                        .h(px(24.0))
+                                        .w_full()
+                                        .pl(px(22.0))
+                                        .pr(px(10.0))
+                                        .bg(if f_sel {
+                                            theme.list_selected
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if f_sel {
+                                                theme.list_selected
+                                            } else {
+                                                theme.list_hover
+                                            })
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_stash_file_for(
+                                                    st_for_file.clone(),
+                                                    f_click.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(file_type_icon(&f.path, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(12.5))
+                                                        .text_color(st_color)
+                                                        .child(f.file_name().to_string()),
+                                                )
+                                                .when(!f.parent_dir().is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child(f.parent_dir().to_string()),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(st_color)
+                                                .child(f.status.short_label()),
+                                        ),
+                                );
+                            }
+                        }
+                    }
+                    list_body = list_body.child(files_box);
+                }
+            }
+        }
+
+        let mut container = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(list_body);
+
+        if let Some(sel_st) = self.selected_stash_entry().cloned() {
+            let root_drop = sel_st.repo_root.clone();
+            let ref_drop = sel_st.entry.reference.clone();
+            let msg_drop = sel_st.entry.message.clone();
+            let target_lbl = sel_st.entry.reference.clone();
+
+            container = container.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(8.0))
+                    .bg(theme.toolbar_bg)
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(format!("Selected: {target_lbl}"))
+                            .child(sel_st.entry.relative_time),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("stash-pop-btn")
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.button_primary)
+                                    .border_1()
+                                    .border_color(gpui::rgba(0xffffff22))
+                                    .hover(|s| s.bg(theme.button_primary_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.apply_or_pop_stash_async(true, cx);
+                                        }),
+                                    )
+                                    .child("Pop"),
+                            )
+                            .child(
+                                div()
+                                    .id("stash-apply-btn")
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.button_bg)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .hover(|s| s.bg(theme.button_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.apply_or_pop_stash_async(false, cx);
+                                        }),
+                                    )
+                                    .child("Apply"),
+                            )
+                            .child(
+                                div()
+                                    .id("stash-drop-btn")
+                                    .h(px(30.0))
+                                    .px(px(11.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.button_bg)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .hover(|s| s.bg(theme.error_bg))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.error_fg)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.confirm_modal = Some(ConfirmAction::DropStash {
+                                                repo_root: root_drop.clone(),
+                                                stash_ref: ref_drop.clone(),
+                                                message: msg_drop.clone(),
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Drop"),
+                            ),
+                    ),
+            );
+        }
+
+        container.into_any_element()
+    }
+
+    fn navigate_commit_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let keys = self.all_changed_file_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected_file_path
+            .as_deref()
+            .and_then(|k| keys.iter().position(|x| x == k))
+            .unwrap_or(0);
+        let next_idx = if forward {
+            if cur + 1 < keys.len() { cur + 1 } else { return }
+        } else if cur > 0 {
+            cur - 1
+        } else {
+            return;
+        };
+        let next_key = keys[next_idx].clone();
+        self.save_inline_edits(cx);
+        self.selected_file_path = Some(next_key);
+        self.expanded_folds.clear();
+        self.load_selected_commit_diff_async(cx);
+        cx.notify();
+    }
+
+    fn navigate_stash_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(stash) = self.selected_stash_entry().cloned() else {
+            return;
+        };
+        let key = (stash.repo_rel.clone(), stash.entry.reference.clone());
+        let Some(files) = self.stash_files_cache.get(&key).cloned() else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected_stash_file
+            .as_ref()
+            .and_then(|(_, _, sf)| files.iter().position(|f| f.path == sf.path))
+            .unwrap_or(0);
+        let next_idx = if forward {
+            if cur + 1 < files.len() { cur + 1 } else { return }
+        } else if cur > 0 {
+            cur - 1
+        } else {
+            return;
+        };
+        self.select_stash_file_for(stash, files[next_idx].clone(), cx);
+    }
+
+    fn navigate_stash_hunk(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.stash_diff_loaded else {
+            return;
+        };
+        let total = loaded.diff.hunks.len();
+        if total == 0 {
+            return;
+        }
+        let cur = self.stash_active_hunk.unwrap_or(0);
+        let next = if forward {
+            (cur + 1).min(total - 1)
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.stash_active_hunk = Some(next);
+        if let Some(h) = loaded.diff.hunks.get(next) {
+            self.stash_diff_left_scroll
+                .scroll_to_item(h.left_side_rows.start.saturating_sub(3), ScrollStrategy::Top);
+            self.stash_diff_right_scroll
+                .scroll_to_item(h.right_side_rows.start.saturating_sub(3), ScrollStrategy::Top);
+            self.stash_diff_unified_scroll
+                .scroll_to_item(h.unified_row_start.saturating_sub(3), ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    fn navigate_log_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.log_commit_files.is_empty() {
+            return;
+        }
+        let cur = self
+            .log_selected_file
+            .as_ref()
+            .and_then(|sf| self.log_commit_files.iter().position(|f| f.path == sf.path))
+            .unwrap_or(0);
+        let next_idx = if forward {
+            if cur + 1 < self.log_commit_files.len() {
+                cur + 1
+            } else {
+                return;
+            }
+        } else if cur > 0 {
+            cur - 1
+        } else {
+            return;
+        };
+        let next_file = self.log_commit_files[next_idx].clone();
+        self.select_log_file(next_file, cx);
+    }
+
+    fn build_stash_diff_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity().clone();
+        let search_query = self.diff_search_input.read(cx).text().to_string();
+        let stash_meta = self.selected_stash_entry();
+        let stash_file_pos = stash_meta.and_then(|s| {
+            let key = (s.repo_rel.clone(), s.entry.reference.clone());
+            let files = self.stash_files_cache.get(&key)?;
+            let (_, _, sf) = self.selected_stash_file.as_ref()?;
+            let idx = files.iter().position(|f| f.path == sf.path)?;
+            Some((idx + 1, files.len()))
+        });
+        let (left_lbl, right_lbl, sub) = if let Some(s) = stash_meta {
+            (
+                format!("{}^1", s.entry.reference),
+                s.entry.reference.clone(),
+                Some(s.entry.message.clone()),
+            )
+        } else {
+            ("Base".to_string(), "Stash".to_string(), None)
+        };
+
+        let callbacks = DiffCallbacks {
+            on_set_mode: Arc::new({
+                let e = entity.clone();
+                move |mode, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_mode = mode;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_prev_hunk: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_stash_hunk(false, cx));
+                }
+            }),
+            on_next_hunk: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_stash_hunk(true, cx));
+                }
+            }),
+            on_prev_file: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_stash_file(false, cx));
+                }
+            })),
+            on_next_file: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_stash_file(true, cx));
+                }
+            })),
+            on_toggle_fold: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.fold_unchanged = !this.fold_unchanged;
+                        this.stash_expanded_folds.clear();
+                        this.recompute_stash_diff_from_loaded(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_ignore_ws: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.ignore_whitespace = !this.ignore_whitespace;
+                        this.recompute_stash_diff_from_loaded(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_blame: None,
+            on_click_blame_commit: None,
+            on_toggle_search: Arc::new(|_, _| {}),
+            on_toggle_maximize: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_maximized = !this.diff_maximized;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_expand_fold: Arc::new({
+                let e = entity;
+                move |fid, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.stash_expanded_folds.insert(fid);
+                        this.recompute_stash_diff_from_loaded(cx);
+                    });
+                }
+            }),
+            on_toggle_hunk_commit: None,
+            on_revert_hunk: None,
+            on_code_mouse_down: None,
+            on_code_mouse_drag: None,
+            on_right_key_down: None,
+            on_register_right_ime: None,
+            on_save_edits: None,
+            on_discard_edits: None,
+            on_search_prev: Arc::new(|_, _| {}),
+            on_search_next: Arc::new(|_, _| {}),
+            on_close_search: Arc::new(|_, _| {}),
+            on_close_panel: None,
+            on_open_external: None,
+            on_quick_look: None,
+            on_reveal_in_finder: None,
+        };
+
+        render_diff_pane(DiffRenderProps {
+            id_prefix: "stash",
+            loaded: self.stash_diff_loaded.as_ref(),
+            loading: self.stash_diff_loading,
+            mode: self.diff_mode,
+            fold_unchanged: self.fold_unchanged,
+            ignore_whitespace: self.ignore_whitespace,
+            blame_enabled: false,
+            blame_loading: false,
+            blame_lines: None,
+            maximized: self.diff_maximized,
+            font_size: self.code_font_size,
+            active_hunk: self.stash_active_hunk,
+            selected_hunks: None,
+            left_scroll: &self.stash_diff_left_scroll,
+            right_scroll: &self.stash_diff_right_scroll,
+            unified_scroll: &self.stash_diff_unified_scroll,
+            left_label: &left_lbl,
+            right_label: &right_lbl,
+            editable: false,
+            right_editor_focus: None,
+            right_caret: None,
+            right_selection: None,
+            left_selection: None,
+            left_origin_x: self.stash_left_origin_x.clone(),
+            right_origin_x: self.stash_right_origin_x.clone(),
+            dirty_edits: false,
+            search_open: false,
+            search_input: &self.diff_search_input,
+            search_query: &search_query,
+            search_hits: &[],
+            active_search_idx: 0,
+            header_subtitle: sub,
+            file_position: stash_file_pos,
+            theme: self.theme,
+            callbacks,
+        })
+    }
+
+    fn build_commit_diff_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity().clone();
+        let selected_hunks = self.selected_hunks_for_current_file();
+        let search_query = self.diff_search_input.read(cx).text().to_string();
+        let selected_file = self.selected_changed_file();
+
+        let editable = selected_file
+            .as_ref()
+            .is_some_and(|f| f.status != FileStatus::Deleted)
+            && self
+                .diff_loaded
+                .as_ref()
+                .is_some_and(|l| !l.pair.is_binary);
+
+        let right_focused = editable && self.right_editor_focus.is_focused(window);
+        let right_caret = if right_focused {
+            self.code_editor.as_ref().map(|ed| ed.cursor)
+        } else {
+            None
+        };
+        let right_selection = if editable {
+            self.code_editor
+                .as_ref()
+                .filter(|ed| ed.has_selection())
+                .map(CodeEditorBuffer::ordered_selection)
+        } else {
+            self.readonly_selection
+                .as_ref()
+                .filter(|s| s.is_right && !s.is_empty())
+                .map(ReadOnlySelection::ordered)
+        };
+        let left_selection = self
+            .readonly_selection
+            .as_ref()
+            .filter(|s| !s.is_right && !s.is_empty())
+            .map(ReadOnlySelection::ordered);
+
+        let callbacks = DiffCallbacks {
+            on_set_mode: Arc::new({
+                let e = entity.clone();
+                move |mode, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_mode = mode;
+                        this.recompute_commit_search(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_prev_hunk: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_diff_hunk(false, cx));
+                }
+            }),
+            on_next_hunk: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_diff_hunk(true, cx));
+                }
+            }),
+            on_prev_file: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_commit_file(false, cx));
+                }
+            })),
+            on_next_file: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.navigate_commit_file(true, cx));
+                }
+            })),
+            on_toggle_fold: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.fold_unchanged = !this.fold_unchanged;
+                        this.expanded_folds.clear();
+                        this.recompute_commit_diff_from_loaded(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_ignore_ws: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.ignore_whitespace = !this.ignore_whitespace;
+                        this.recompute_commit_diff_from_loaded(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_blame: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.toggle_blame(cx));
+                }
+            })),
+            on_click_blame_commit: Some(Arc::new({
+                let e = entity.clone();
+                move |hash, _, cx| {
+                    e.update(cx, |this, cx| {
+                        let repo_rel = this
+                            .selected_file_path
+                            .as_deref()
+                            .map(|k| split_file_key(k).0.to_string())
+                            .unwrap_or_default();
+                        this.jump_to_commit_in_log(repo_rel, hash, cx);
+                    });
+                }
+            })),
+            on_toggle_search: Arc::new({
+                let e = entity.clone();
+                move |window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_search_open = !this.diff_search_open;
+                        if this.diff_search_open {
+                            let fh = this.diff_search_input.focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_maximize: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_maximized = !this.diff_maximized;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_expand_fold: Arc::new({
+                let e = entity.clone();
+                move |fold_id, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.expanded_folds.insert(fold_id);
+                        this.recompute_commit_diff_from_loaded(cx);
+                    });
+                }
+            }),
+            on_toggle_hunk_commit: Some(Arc::new({
+                let e = entity.clone();
+                move |hunk_id, _, cx| {
+                    e.update(cx, |this, cx| this.toggle_hunk_for_commit(hunk_id, cx));
+                }
+            })),
+            on_revert_hunk: Some(Arc::new({
+                let e = entity.clone();
+                move |hunk_id, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if let Some((repo_root, file_key, file)) = this.selected_file_and_repo() {
+                            // Instant one-click revert (zero modal friction, ⌘Z to undo!)
+                            this.execute_confirmed_action(
+                                ConfirmAction::RevertHunk {
+                                    repo_root,
+                                    file_key,
+                                    file,
+                                    hunk_id,
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                }
+            })),
+            on_code_mouse_down: Some(Arc::new({
+                let e = entity.clone();
+                move |is_right, line_idx, col, click_count, shift, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_commit_code_mouse_down(
+                            is_right,
+                            editable,
+                            line_idx,
+                            col,
+                            click_count,
+                            shift,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            })),
+            on_code_mouse_drag: Some(Arc::new({
+                let e = entity.clone();
+                move |is_right, line_idx, col, _window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_commit_code_mouse_drag(is_right, editable, line_idx, col, cx);
+                    });
+                }
+            })),
+            on_right_key_down: Some(Arc::new({
+                let e = entity.clone();
+                move |ev, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_right_editor_key_down(ev, window, cx);
+                    });
+                }
+            })),
+            on_register_right_ime: Some(Arc::new({
+                let e = entity.clone();
+                let fh = self.right_editor_focus.clone();
+                move |bounds, window, cx| {
+                    window.handle_input(&fh, ElementInputHandler::new(bounds, e.clone()), cx);
+                }
+            })),
+            on_save_edits: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.save_inline_edits(cx));
+                }
+            })),
+            on_discard_edits: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.discard_inline_edits(cx));
+                }
+            })),
+            on_search_prev: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.jump_commit_search(false, cx));
+                }
+            }),
+            on_search_next: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.jump_commit_search(true, cx));
+                }
+            }),
+            on_close_search: Arc::new({
+                let e = entity.clone();
+                move |window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_search_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_close_panel: None,
+            on_open_external: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.open_commit_file_externally("open", cx));
+                }
+            })),
+            on_quick_look: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.open_commit_file_externally("quicklook", cx);
+                    });
+                }
+            })),
+            on_reveal_in_finder: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.open_commit_file_externally("reveal", cx);
+                    });
+                }
+            })),
+        };
+
+        render_diff_pane(DiffRenderProps {
+            id_prefix: "commit",
+            loaded: self.diff_loaded.as_ref(),
+            loading: self.diff_loading,
+            mode: self.diff_mode,
+            fold_unchanged: self.fold_unchanged,
+            ignore_whitespace: self.ignore_whitespace,
+            blame_enabled: self.blame_enabled,
+            blame_loading: self.commit_blame_loading,
+            blame_lines: self.commit_blame_lines.as_ref(),
+            maximized: self.diff_maximized,
+            font_size: self.code_font_size,
+            active_hunk: self.active_hunk,
+            selected_hunks: selected_hunks.as_ref(),
+            left_scroll: &self.diff_left_scroll,
+            right_scroll: &self.diff_right_scroll,
+            unified_scroll: &self.diff_unified_scroll,
+            left_label: "HEAD",
+            right_label: "Working Tree",
+            editable,
+            right_editor_focus: Some(&self.right_editor_focus),
+            right_caret,
+            right_selection,
+            left_selection,
+            left_origin_x: self.commit_left_origin_x.clone(),
+            right_origin_x: self.commit_right_origin_x.clone(),
+            dirty_edits: self.is_code_editor_dirty(),
+            search_open: self.diff_search_open,
+            search_input: &self.diff_search_input,
+            search_query: &search_query,
+            search_hits: &self.diff_search_hits,
+            active_search_idx: self.diff_search_idx,
+            header_subtitle: self
+                .selected_file_path
+                .as_deref()
+                .map(split_file_key)
+                .and_then(|(repo_rel, _)| {
+                    if repo_rel.is_empty() {
+                        None
+                    } else {
+                        Some(repo_rel.to_string())
+                    }
+                }),
+            file_position: {
+                let keys = self.all_changed_file_keys();
+                self.selected_file_path
+                    .as_deref()
+                    .and_then(|k| keys.iter().position(|x| x == k))
+                    .map(|idx| (idx + 1, keys.len()))
+            },
+            theme: self.theme,
+            callbacks,
+        })
+    }
+
+    // ─── Log View Rendering ──────────────────────────────────────────────────
+
+    fn render_log_view_wrapper(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity().clone();
+
+        let log_diff_el = if let Some(sel_file) = &self.log_selected_file {
+            let multi_entry = self
+                .log_multi_files
+                .iter()
+                .find(|m| m.file.path == sel_file.path);
+
+            let (left_lbl, right_lbl, subtitle) = if let Some(entry) = multi_entry {
+                let l = entry
+                    .base_rev
+                    .as_deref()
+                    .map(|h| h.chars().take(7).collect::<String>())
+                    .unwrap_or_else(|| "Empty".to_string());
+                let r: String = entry.target_rev.chars().take(7).collect();
+                let sub = if self.log_selected_indices.len() >= 2 {
+                    format!(
+                        "{} commits · {l} → {r}",
+                        self.log_selected_indices.len()
+                    )
+                } else {
+                    format!("Commit {r}")
+                };
+                (l, r, Some(sub))
+            } else if let Some(&idx) = self.log_selected_indices.first() {
+                let c = self.log_commits.get(idx);
+                let p = c
+                    .and_then(|e| e.parents.first())
+                    .map(|h| h.chars().take(7).collect::<String>())
+                    .unwrap_or_else(|| "Empty".to_string());
+                let h = c
+                    .map(|e| e.short_hash.clone())
+                    .unwrap_or_else(|| "Commit".to_string());
+                let sub = Some(format!("Commit {h}"));
+                (p, h, sub)
+            } else {
+                ("Before".to_string(), "After".to_string(), None)
+            };
+
+            let log_query = self.log_search_input.read(cx).text().to_string();
+            let diff_callbacks = DiffCallbacks {
+                on_set_mode: Arc::new({
+                    let e = entity.clone();
+                    move |mode, _, cx| {
+                        e.update(cx, |this, cx| {
+                            this.diff_mode = mode;
+                            this.recompute_log_search(cx);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_prev_hunk: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.navigate_diff_hunk(false, cx));
+                    }
+                }),
+                on_next_hunk: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.navigate_diff_hunk(true, cx));
+                    }
+                }),
+                on_prev_file: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.navigate_log_file(false, cx));
+                    }
+                })),
+                on_next_file: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.navigate_log_file(true, cx));
+                    }
+                })),
+                on_toggle_fold: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            this.fold_unchanged = !this.fold_unchanged;
+                            this.log_expanded_folds.clear();
+                            this.recompute_log_diff_from_loaded(cx);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_toggle_ignore_ws: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            this.ignore_whitespace = !this.ignore_whitespace;
+                            this.recompute_log_diff_from_loaded(cx);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_toggle_blame: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.toggle_blame(cx));
+                    }
+                })),
+                on_click_blame_commit: Some(Arc::new({
+                    let e = entity.clone();
+                    move |hash, _, cx| {
+                        e.update(cx, |this, cx| {
+                            let repo_rel = this.log_repo_rel.clone();
+                            this.jump_to_commit_in_log(repo_rel, hash, cx);
+                        });
+                    }
+                })),
+                on_toggle_search: Arc::new({
+                    let e = entity.clone();
+                    move |window, cx| {
+                        e.update(cx, |this, cx| {
+                            this.log_search_open = !this.log_search_open;
+                            if this.log_search_open {
+                                let fh = this.log_search_input.focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_toggle_maximize: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            this.log_diff_maximized = !this.log_diff_maximized;
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_expand_fold: Arc::new({
+                    let e = entity.clone();
+                    move |fid, _, cx| {
+                        e.update(cx, |this, cx| {
+                            this.log_expanded_folds.insert(fid);
+                            this.recompute_log_diff_from_loaded(cx);
+                        });
+                    }
+                }),
+                on_toggle_hunk_commit: None,
+                on_revert_hunk: None,
+                on_code_mouse_down: Some(Arc::new({
+                    let e = entity.clone();
+                    move |is_right, line_idx, col, click_count, shift, window, cx| {
+                        e.update(cx, |this, cx| {
+                            this.on_log_code_mouse_down(
+                                is_right,
+                                line_idx,
+                                col,
+                                click_count,
+                                shift,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                })),
+                on_code_mouse_drag: Some(Arc::new({
+                    let e = entity.clone();
+                    move |is_right, line_idx, col, _window, cx| {
+                        e.update(cx, |this, cx| {
+                            this.on_log_code_mouse_drag(is_right, line_idx, col, cx);
+                        });
+                    }
+                })),
+                on_right_key_down: None,
+                on_register_right_ime: None,
+                on_save_edits: None,
+                on_discard_edits: None,
+                on_search_prev: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.jump_log_search(false, cx));
+                    }
+                }),
+                on_search_next: Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.jump_log_search(true, cx));
+                    }
+                }),
+                on_close_search: Arc::new({
+                    let e = entity.clone();
+                    move |window, cx| {
+                        e.update(cx, |this, cx| {
+                            this.log_search_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_close_panel: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            this.log_selected_file = None;
+                            this.log_diff_loaded = None;
+                            this.log_diff_maximized = false;
+                            cx.notify();
+                        });
+                    }
+                })),
+                on_open_external: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| this.open_log_file_externally("open", cx));
+                    }
+                })),
+                on_quick_look: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            this.open_log_file_externally("quicklook", cx);
+                        });
+                    }
+                })),
+                on_reveal_in_finder: None,
+            };
+
+            Some(render_diff_pane(DiffRenderProps {
+                id_prefix: "log",
+                loaded: self.log_diff_loaded.as_ref(),
+                loading: self.log_diff_loading,
+                mode: self.diff_mode,
+                fold_unchanged: self.fold_unchanged,
+                ignore_whitespace: self.ignore_whitespace,
+                blame_enabled: self.blame_enabled,
+                blame_loading: self.log_blame_loading,
+                blame_lines: self.log_blame_lines.as_ref(),
+                maximized: self.log_diff_maximized,
+                font_size: self.code_font_size,
+                active_hunk: self.log_active_hunk,
+                selected_hunks: None,
+                left_scroll: &self.log_diff_left_scroll,
+                right_scroll: &self.log_diff_right_scroll,
+                unified_scroll: &self.log_diff_unified_scroll,
+                left_label: &left_lbl,
+                right_label: &right_lbl,
+                editable: false,
+                right_editor_focus: None,
+                right_caret: None,
+                right_selection: self
+                    .log_readonly_selection
+                    .as_ref()
+                    .filter(|s| s.is_right && !s.is_empty())
+                    .map(ReadOnlySelection::ordered),
+                left_selection: self
+                    .log_readonly_selection
+                    .as_ref()
+                    .filter(|s| !s.is_right && !s.is_empty())
+                    .map(ReadOnlySelection::ordered),
+                left_origin_x: self.log_left_origin_x.clone(),
+                right_origin_x: self.log_right_origin_x.clone(),
+                dirty_edits: false,
+                search_open: self.log_search_open,
+                search_input: &self.log_search_input,
+                search_query: &log_query,
+                search_hits: &self.log_search_hits,
+                active_search_idx: self.log_search_idx,
+                header_subtitle: subtitle,
+                file_position: self
+                    .log_commit_files
+                    .iter()
+                    .position(|f| f.path == sel_file.path)
+                    .map(|idx| (idx + 1, self.log_commit_files.len())),
+                theme: self.theme,
+                callbacks: diff_callbacks,
+            }))
+        } else {
+            None
+        };
+
+        let author_search_query = self.log_author_input.read(cx).text().to_string();
+        let path_query = self.log_path_input.read(cx).text().to_string();
+
+        let callbacks = LogCallbacks {
+            on_toggle_branches: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.show_branches_panel = !this.show_branches_panel;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_select_branch: Arc::new({
+                let e = entity.clone();
+                move |branch, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_selected_branch = branch;
+                        this.log_selected_indices.clear();
+                        this.log_last_clicked_idx = None;
+                        this.log_open_filter_menu = None;
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_select_log_repo: Arc::new({
+                let e = entity.clone();
+                move |rel, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.switch_log_repo(rel, cx);
+                    });
+                }
+            }),
+            on_toggle_author: Arc::new({
+                let e = entity.clone();
+                move |author, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if !this.log_selected_authors.remove(&author) {
+                            this.log_selected_authors.insert(author);
+                        }
+                        this.log_selected_indices.clear();
+                        this.log_last_clicked_idx = None;
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_authors: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_selected_authors.clear();
+                        this.log_author_input.update(cx, |i, cx| i.clear(cx));
+                        this.log_selected_indices.clear();
+                        this.log_last_clicked_idx = None;
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_select_date: Arc::new({
+                let e = entity.clone();
+                move |preset, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_selected_date = preset;
+                        this.log_open_filter_menu = None;
+                        this.log_selected_indices.clear();
+                        this.log_last_clicked_idx = None;
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_set_path_quick: Arc::new({
+                let e = entity.clone();
+                move |path, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_path_input.update(cx, |i, cx| i.set_text(path, cx));
+                        this.log_open_filter_menu = None;
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_path: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_path_input.update(cx, |i, cx| i.clear(cx));
+                        this.log_open_filter_menu = None;
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_filter_menu: Arc::new({
+                let e = entity.clone();
+                move |menu, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_open_filter_menu = menu;
+                        match menu {
+                            Some(LogFilterMenu::User) => {
+                                let fh = this.log_author_input.focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }
+                            Some(LogFilterMenu::Paths) => {
+                                let fh = this.log_path_input.focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_filters: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_selected_branch = None;
+                        this.log_selected_authors.clear();
+                        this.log_selected_date = DateRangePreset::All;
+                        this.log_open_filter_menu = None;
+                        this.log_author_input.update(cx, |i, cx| i.clear(cx));
+                        this.log_query_input.update(cx, |i, cx| i.clear(cx));
+                        this.log_path_input.update(cx, |i, cx| i.clear(cx));
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_click_commit: Arc::new({
+                let e = entity.clone();
+                move |idx, cmd_held, shift_held, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_open_filter_menu = None;
+                        if shift_held {
+                            let anchor = this
+                                .log_last_clicked_idx
+                                .or_else(|| this.log_selected_indices.first().copied())
+                                .unwrap_or(idx);
+                            let (lo, hi) = if anchor <= idx {
+                                (anchor, idx)
+                            } else {
+                                (idx, anchor)
+                            };
+                            this.log_selected_indices = (lo..=hi).collect();
+                        } else if cmd_held {
+                            if this.log_selected_indices.contains(&idx) {
+                                if this.log_selected_indices.len() > 1 {
+                                    this.log_selected_indices.retain(|&i| i != idx);
+                                }
+                            } else {
+                                this.log_selected_indices.push(idx);
+                                this.log_selected_indices.sort_unstable();
+                                this.log_selected_indices.dedup();
+                            }
+                            this.log_last_clicked_idx = Some(idx);
+                        } else {
+                            this.log_selected_indices = vec![idx];
+                            this.log_last_clicked_idx = Some(idx);
+                        }
+                        this.load_log_commit_files_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            on_clear_selection: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        if let Some(&first) = this.log_selected_indices.first() {
+                            this.log_selected_indices = vec![first];
+                            this.log_last_clicked_idx = Some(first);
+                            this.load_log_commit_files_async(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_toggle_log_dir: Arc::new({
+                let e = entity.clone();
+                move |dir_key, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if !this.log_collapsed_dirs.remove(&dir_key) {
+                            this.log_collapsed_dirs.insert(dir_key);
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_select_log_file: Arc::new({
+                let e = entity.clone();
+                move |file, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.select_log_file(file, cx);
+                    });
+                }
+            }),
+        };
+
+        render_log_view(LogRenderProps {
+            show_branches: self.show_branches_panel,
+            sub_repos: &self.sub_repos,
+            active_log_repo_rel: &self.log_repo_rel,
+            branches: &self.branches,
+            selected_branch: self.log_selected_branch.as_deref(),
+            authors: &self.log_authors,
+            current_git_user: self.log_git_me.as_deref(),
+            selected_authors: &self.log_selected_authors,
+            author_search_input: &self.log_author_input,
+            author_search_query: &author_search_query,
+            selected_date: self.log_selected_date,
+            query_input: &self.log_query_input,
+            path_input: &self.log_path_input,
+            path_query: &path_query,
+            top_level_dirs: &self.log_top_level_dirs,
+            open_filter_menu: self.log_open_filter_menu,
+            commits: &self.log_commits,
+            loading: self.log_loading,
+            selected_commit_indices: &self.log_selected_indices,
+            scroll_handle: &self.log_scroll,
+            branches_scroll: &self.log_branches_scroll,
+            files_scroll: &self.log_files_scroll,
+            commit_files: &self.log_commit_files,
+            commit_file_tree: &self.log_commit_tree,
+            collapsed_dirs: &self.log_collapsed_dirs,
+            selected_log_file: self.log_selected_file.as_ref().map(|f| f.path.as_str()),
+            diff_element: log_diff_el,
+            maximized_diff: self.log_diff_maximized,
+            theme: self.theme,
+            callbacks,
+        })
+    }
+
+    // ─── Overlays (Worktree Switcher, Context Menu, Confirmation Modal) ──────
+
+    fn render_worktree_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.worktree_menu_open {
+            return None;
+        }
+        let theme = self.theme;
+        let mut items = Vec::new();
+
+        if self.worktrees.len() > 1 {
+            items.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("LINKED WORKTREES")
+                    .into_any_element(),
+            );
+            for (wi, wt) in self.worktrees.iter().enumerate() {
+                let is_cur = self.repo_root.as_ref() == Some(&wt.path);
+                let path = wt.path.clone();
+                let branch = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
+                let path_str = shorten_home_path(&wt.path);
+                items.push(
+                    div()
+                        .id(SharedString::from(format!("wt-drop-{wi}")))
+                        .mx(px(4.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(if is_cur {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.list_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.worktree_menu_open = false;
+                                this.open_repository_path(path.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_bright)
+                                        .child(wt.display_name()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.badge_branch_fg)
+                                        .child(branch),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(path_str),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let recent_list: Vec<&PathBuf> = self
+            .recent_repos
+            .iter()
+            .filter(|t| !self.worktrees.iter().any(|w| &w.path == *t && self.worktrees.len() > 1))
+            .take(6)
+            .collect();
+        if !recent_list.is_empty() {
+            if !items.is_empty() {
+                items.push(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border).into_any_element());
+            }
+            items.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("RECENT REPOSITORIES")
+                    .into_any_element(),
+            );
+            for (ri, tab) in recent_list.into_iter().enumerate() {
+                let is_cur = self.repo_root.as_ref() == Some(tab);
+                let path = tab.clone();
+                let name = tab
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("repo")
+                    .to_string();
+                let short_p = shorten_home_path(tab);
+                items.push(
+                    div()
+                        .id(SharedString::from(format!("recent-drop-{ri}")))
+                        .mx(px(4.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(if is_cur {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.list_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.worktree_menu_open = false;
+                                this.open_repository_path(path.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_bright)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(short_p),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if !items.is_empty() {
+            items.push(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border).into_any_element());
+        }
+        items.push(
+            div()
+                .id("repo-drop-open-new")
+                .mx(px(4.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .hover(|s| s.bg(theme.list_selected))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.prompt_open_repository(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            svg()
+                                .data(icons::FOLDER_OPEN)
+                                .size(px(13.5))
+                                .text_color(theme.border_focus),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_bright)
+                                .child("Open Repository…"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("⌘O"),
+                )
+                .into_any_element(),
+        );
+
+        let panel = div()
+            .id("repo-switcher-panel")
+            .absolute()
+            .top(px(metrics::TOP_BAR_HEIGHT + 2.0))
+            .left(px(76.0))
+            .w(px(320.0))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(items);
+
+        Some(
+            div()
+                .id("repo-switcher-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.worktree_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_stash_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.stash_dialog_open {
+            return None;
+        }
+        let theme = self.theme;
+        let (_count, scope_desc) = self.stash_scope_summary();
+
+        Some(
+            div()
+                .id("stash-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000077))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.stash_dialog_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(410.0))
+                        .p(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(theme.panel_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_bright)
+                                        .child("Stash Changes"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.badge_branch_bg)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.badge_branch_fg)
+                                        .child(scope_desc),
+                                ),
+                        )
+                        .child(self.stash_message_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("stash-modal-cancel")
+                                        .h(px(27.0))
+                                        .px(px(12.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.button_bg)
+                                        .border_1()
+                                        .border_color(theme.border_strong)
+                                        .hover(|s| s.bg(theme.button_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.stash_dialog_open = false;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("stash-modal-confirm")
+                                        .h(px(27.0))
+                                        .px(px(14.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.button_primary)
+                                        .hover(|s| s.bg(theme.button_primary_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(gpui::white())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.stash_dialog_open = false;
+                                                this.stash_checked_or_all_async(cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Stash"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let theme = self.theme;
+        let is_unversioned = menu.file.status.is_unversioned();
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        let menu_w = 234.0f32;
+        let menu_h = 268.0f32;
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = raw_y
+            .min((vh - menu_h - 8.0).max(metrics::TOP_BAR_HEIGHT + 4.0))
+            .max(metrics::TOP_BAR_HEIGHT + 4.0);
+
+        let root_add = menu.repo_root.clone();
+        let path_add = menu.file.path.clone();
+        let root_rb = menu.repo_root.clone();
+        let file_rb = menu.file.clone();
+        let root_del = menu.repo_root.clone();
+        let file_del = menu.file.clone();
+        let root_stash = menu.repo_root.clone();
+        let file_stash = menu.file.clone();
+        let file_copy = menu.file.clone();
+        let root_patch = menu.repo_root.clone();
+        let file_patch = menu.file.clone();
+        let rel_hist = menu.repo_rel.clone();
+        let path_hist = menu.file.path.clone();
+        let root_open = menu.repo_root.clone();
+        let file_open = menu.file.clone();
+        let root_reveal = menu.repo_root.clone();
+        let file_reveal = menu.file.clone();
+
+        let menu_item =
+            |id: &'static str,
+             icon: &'static [u8],
+             label: &'static str,
+             shortcut: Option<&'static str>,
+             accent_color: Option<gpui::Hsla>| {
+                let fg = accent_color.unwrap_or(theme.text_primary);
+                let icon_fg = accent_color.unwrap_or(theme.text_secondary);
+                div()
+                    .id(id)
+                    .h(px(27.0))
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .rounded(px(4.5))
+                    .hover(|s| s.bg(theme.list_selected))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                svg()
+                                    .data(icon)
+                                    .size(px(13.5))
+                                    .flex_shrink_0()
+                                    .text_color(icon_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(fg)
+                                    .child(label),
+                            ),
+                    )
+                    .when_some(shortcut, |el, sc| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(sc),
+                        )
+                    })
+            };
+
+        let mut panel = div()
+            .id("file-context-menu-panel")
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        if is_unversioned {
+            panel = panel.child(
+                menu_item(
+                    "ctx-add-to-git",
+                    icons::ADD_VCS,
+                    "Add to Git",
+                    None,
+                    Some(theme.git_added),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.add_file_to_git_async(root_add.clone(), path_add.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        } else {
+            panel = panel.child(
+                menu_item(
+                    "ctx-rollback",
+                    icons::ROLLBACK,
+                    "Rollback…",
+                    Some("⌘⌥Z"),
+                    Some(theme.error_fg),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.confirm_modal = Some(ConfirmAction::RollbackFile {
+                            repo_root: root_rb.clone(),
+                            file: file_rb.clone(),
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        }
+
+        panel = panel
+            .child(
+                menu_item(
+                    "ctx-delete",
+                    icons::TRASH,
+                    "Delete…",
+                    None,
+                    Some(theme.error_fg),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.confirm_modal = Some(ConfirmAction::DeleteFile {
+                            repo_root: root_del.clone(),
+                            file: file_del.clone(),
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                menu_item("ctx-stash-file", icons::STASH, "Stash File", None, None).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.stash_single_file_async(root_stash.clone(), file_stash.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
+            .child(
+                menu_item("ctx-copy-path", icons::COPY, "Copy Relative Path", None, None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                file_copy.path.clone(),
+                            ));
+                            this.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Copied: {}", file_copy.path),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                menu_item("ctx-copy-patch", icons::FILE_CODE, "Copy as Patch", None, None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.copy_file_patch_async(root_patch.clone(), file_patch.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
+            .child(
+                menu_item(
+                    "ctx-file-history",
+                    icons::GIT_GRAPH,
+                    "Show File History",
+                    None,
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.show_file_history_in_log(rel_hist.clone(), path_hist.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                menu_item(
+                    "ctx-open-external",
+                    icons::EXTERNAL_OPEN,
+                    "Open in External Editor",
+                    None,
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        let full = root_open.join(&file_open.path);
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = Command::new("open").arg(full).status();
+                            })
+                            .detach();
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                menu_item("ctx-reveal-finder", icons::FOLDER, "Reveal in Finder", None, None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let full = root_reveal.join(&file_reveal.path);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = Command::new("open").args(["-R"]).arg(full).status();
+                                })
+                                .detach();
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+
+        // Full-window transparent click-outside backdrop guarantees instant dismissal on any outside click!
+        Some(
+            div()
+                .id("file-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let action = self.confirm_modal.as_ref()?.clone();
+        let theme = self.theme;
+
+        let (title, body, confirm_label) = match &action {
+            ConfirmAction::RollbackFile { file: f, .. } => (
+                "Rollback File Changes",
+                format!(
+                    "Discard all local changes in \"{}\" and restore HEAD?",
+                    f.path
+                ),
+                "Rollback",
+            ),
+            ConfirmAction::DeleteFile { file: f, .. } => (
+                "Delete File",
+                format!(
+                    "Permanently delete \"{}\" from disk{}?",
+                    f.path,
+                    if f.status.is_unversioned() {
+                        ""
+                    } else {
+                        " and stage removal"
+                    }
+                ),
+                "Delete",
+            ),
+            ConfirmAction::DropStash {
+                stash_ref, message, ..
+            } => (
+                "Drop Stash",
+                format!("Permanently delete {stash_ref} (\"{message}\")? This cannot be undone."),
+                "Drop Stash",
+            ),
+            ConfirmAction::RevertHunk { file, hunk_id, .. } => (
+                "Revert Diff Hunk",
+                format!(
+                    "Restore hunk #{} in \"{}\" back to HEAD? Other changes in this file remain untouched.",
+                    hunk_id + 1,
+                    file.path
+                ),
+                "Revert Hunk",
+            ),
+        };
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.confirm_modal = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(410.0))
+                        .p(px(20.0))
+                        .rounded(px(12.0))
+                        .bg(theme.panel_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_bright)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_secondary)
+                                .line_height(px(18.5))
+                                .child(body),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("confirm-modal-cancel")
+                                        .h(px(30.0))
+                                        .px(px(14.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.button_bg)
+                                        .border_1()
+                                        .border_color(theme.border_strong)
+                                        .hover(|s| s.bg(theme.button_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.confirm_modal = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-modal-ok")
+                                        .h(px(30.0))
+                                        .px(px(14.0))
+                                        .rounded(px(7.0))
+                                        .bg(gpui::rgb(0xd9434f))
+                                        .hover(|s| s.bg(gpui::rgb(0xe5535f)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(gpui::white())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.confirm_modal = None;
+                                                this.execute_confirmed_action(action.clone(), cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(confirm_label),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl EntityInputHandler for JetDiffApp {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let ed = self.code_editor.as_ref()?;
+        let line = ed.lines.get(ed.cursor.line)?;
+        let s = utf16_to_utf8(line, range_utf16.start);
+        let e = utf16_to_utf8(line, range_utf16.end);
+        let (a, b) = (s.min(e), s.max(e));
+        *actual_range = Some(utf8_to_utf16(line, a)..utf8_to_utf16(line, b));
+        Some(line[a..b].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let ed = self.code_editor.as_ref()?;
+        let line = ed.lines.get(ed.cursor.line)?;
+        let (s, e) = if ed.has_selection() && ed.anchor.line == ed.cursor.line {
+            let (st, en) = ed.ordered_selection();
+            (st.col, en.col)
+        } else {
+            (ed.cursor.col, ed.cursor.col)
+        };
+        Some(UTF16Selection {
+            range: utf8_to_utf16(line, s)..utf8_to_utf16(line, e),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let ed = self.code_editor.as_ref()?;
+        let (ml, mr) = ed.marked_range.as_ref()?;
+        let line = ed.lines.get(*ml)?;
+        Some(utf8_to_utf16(line, mr.start)..utf8_to_utf16(line, mr.end))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if let Some(ed) = &mut self.code_editor {
+            ed.marked_range = None;
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = &mut self.code_editor {
+            ed.ime_replace_current_line(range_utf16, new_text, false, None);
+            self.apply_code_editor_live_update(cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = &mut self.code_editor {
+            ed.ime_replace_current_line(range_utf16, new_text, true, new_selected_range_utf16);
+            self.apply_code_editor_live_update(cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let ed = self.code_editor.as_ref()?;
+        let line = ed.lines.get(ed.cursor.line)?;
+        Some(utf8_to_utf16(line, snap_char_boundary(line, ed.cursor.col)))
+    }
+}
+
+impl Render for JetDiffApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let top_bar = self.render_top_bar(cx);
+        let body = if self.repo_root.is_none() {
+            self.render_welcome_view(cx)
+        } else {
+            match self.active_view {
+                ActiveView::Commit => self.render_commit_view(window, cx),
+                ActiveView::Log => self.render_log_view_wrapper(cx),
+            }
+        };
+
+        let mut root = div()
+            .id("jetdiff-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(theme.editor_bg)
+            .text_color(theme.text_primary)
+            .font_family(UI_FONT_FAMILY)
+            .flex()
+            .flex_col()
+            .relative()
+            // Cmd+C copy for read-only left pane & Log diff selections
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                let mods = ev.keystroke.modifiers;
+                if (mods.platform || mods.control) && ev.keystroke.key.as_str() == "c"
+                    && this.copy_readonly_selection(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            // Sidebar resize drag handling
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.dragging_sidebar {
+                    let x: f32 = ev.position.x.into();
+                    this.sidebar_width =
+                        x.clamp(metrics::MIN_SIDEBAR_WIDTH, metrics::MAX_SIDEBAR_WIDTH);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    let mut changed = false;
+                    if this.dragging_sidebar {
+                        this.dragging_sidebar = false;
+                        changed = true;
+                    }
+                    if let Some(ed) = &mut this.code_editor
+                        && ed.dragging
+                    {
+                        ed.dragging = false;
+                        changed = true;
+                    }
+                    if let Some(sel) = &mut this.readonly_selection
+                        && sel.dragging
+                    {
+                        sel.dragging = false;
+                        changed = true;
+                    }
+                    if let Some(sel) = &mut this.log_readonly_selection
+                        && sel.dragging
+                    {
+                        sel.dragging = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            // JetBrains Keyboard Shortcuts
+            .on_action(cx.listener(|this, _: &NextDiff, _, cx| {
+                this.navigate_diff_hunk(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevDiff, _, cx| {
+                this.navigate_diff_hunk(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMaximizeDiff, _, cx| {
+                match this.active_view {
+                    ActiveView::Commit => this.diff_maximized = !this.diff_maximized,
+                    ActiveView::Log => this.log_diff_maximized = !this.log_diff_maximized,
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &RollbackSelected, _, cx| {
+                if this.active_view == ActiveView::Commit
+                    && let Some((repo_root, _, file)) = this.selected_file_and_repo()
+                {
+                    this.confirm_modal = Some(ConfirmAction::RollbackFile { repo_root, file });
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusCommitMessage, window, cx| {
+                this.active_view = ActiveView::Commit;
+                this.diff_maximized = false;
+                let fh = this.commit_input.focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteCommit, window, cx| {
+                if this.active_view == ActiveView::Commit {
+                    this.trigger_commit(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
+                match this.active_view {
+                    ActiveView::Commit => {
+                        this.diff_search_open = true;
+                        let fh = this.diff_search_input.focus_handle(cx);
+                        window.focus(&fh, cx);
+                    }
+                    ActiveView::Log if this.log_selected_file.is_some() => {
+                        this.log_search_open = true;
+                        let fh = this.log_search_input.focus_handle(cx);
+                        window.focus(&fh, cx);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
+                if this.confirm_modal.is_some() {
+                    this.confirm_modal = None;
+                } else if this.stash_dialog_open {
+                    this.stash_dialog_open = false;
+                    window.focus(&this.focus_handle, cx);
+                } else if this.right_editor_focus.is_focused(window) {
+                    if let Some(ed) = &mut this.code_editor
+                        && ed.has_selection()
+                    {
+                        ed.set_cursor(ed.cursor, false);
+                    } else {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                } else if this.readonly_selection.is_some() || this.log_readonly_selection.is_some()
+                {
+                    this.readonly_selection = None;
+                    this.log_readonly_selection = None;
+                } else if this.context_menu.is_some() {
+                    this.context_menu = None;
+                } else if this.log_open_filter_menu.is_some() {
+                    this.log_open_filter_menu = None;
+                } else if this.worktree_menu_open {
+                    this.worktree_menu_open = false;
+                } else if this.diff_search_open {
+                    this.diff_search_open = false;
+                    window.focus(&this.focus_handle, cx);
+                } else if this.log_search_open {
+                    this.log_search_open = false;
+                    window.focus(&this.focus_handle, cx);
+                } else if this.log_diff_maximized {
+                    this.log_diff_maximized = false;
+                } else if this.diff_maximized {
+                    this.diff_maximized = false;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToCommit, _, cx| {
+                this.active_view = ActiveView::Commit;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToLog, _, cx| {
+                this.active_view = ActiveView::Log;
+                if this.log_commits.is_empty() {
+                    this.load_log_async(cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.code_font_size =
+                    (this.code_font_size + 1.0).min(metrics::MAX_CODE_FONT_SIZE);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.code_font_size =
+                    (this.code_font_size - 1.0).max(metrics::MIN_CODE_FONT_SIZE);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.code_font_size = metrics::DEFAULT_CODE_FONT_SIZE;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SaveInlineEdits, _, cx| {
+                this.save_inline_edits(cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                this.handle_undo_action(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                this.handle_redo_action(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRepository, _, cx| {
+                this.prompt_open_repository(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshRepo, _, cx| {
+                this.refresh_repo_async(true, cx);
+                if this.active_view == ActiveView::Log {
+                    this.load_log_async(cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &QuitApp, _, cx| {
+                cx.quit();
+            }))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, _| {
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &HideApp, _, cx| {
+                cx.hide();
+            }))
+            .child(top_bar)
+            .child(body);
+
+        if let Some(dropdown) = self.render_worktree_dropdown(cx) {
+            root = root.child(dropdown);
+        }
+        if let Some(ctx_menu) = self.render_context_menu(window, cx) {
+            root = root.child(ctx_menu);
+        }
+        if let Some(modal) = self.render_confirm_modal(cx) {
+            root = root.child(modal);
+        }
+        if let Some(stash_modal) = self.render_stash_modal(cx) {
+            root = root.child(stash_modal);
+        }
+        if let Some(toast) = self.render_floating_toast(cx) {
+            root = root.child(toast);
+        }
+
+        root
+    }
+}
+
+impl JetDiffApp {
+    fn render_floating_toast(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let banner = self.status_banner.clone()?;
+
+        // Auto-schedule dismiss timer whenever a new toast message appears
+        if self.toast_last_seen.as_deref() != Some(banner.message.as_str()) {
+            self.toast_last_seen = Some(banner.message.clone());
+            self.toast_gen = self.toast_gen.wrapping_add(1);
+            let epoch = self.toast_gen;
+            let delay_ms = if banner.is_error { 4500 } else { 2600 };
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.toast_gen == epoch {
+                        app.status_banner = None;
+                        app.toast_last_seen = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        let theme = self.theme;
+        let dot_color = if banner.is_error {
+            theme.error_fg
+        } else {
+            theme.git_added
+        };
+        let border_color = if banner.is_error {
+            theme.error_fg
+        } else {
+            theme.border_strong
+        };
+
+        Some(
+            div()
+                .absolute()
+                .bottom(px(16.0))
+                .right(px(18.0))
+                .max_w(px(420.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.surface_elevated)
+                .border_1()
+                .border_color(border_color)
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_bright)
+                        .child(banner.message),
+                )
+                .child(
+                    div()
+                        .id("toast-dismiss")
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .hover(|s| s.text_color(theme.text_bright))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.status_banner = None;
+                                this.toast_last_seen = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("✕"),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn extract_blob_to_preview_file(
+    repo_root: &std::path::Path,
+    rev: &str,
+    rel_path: &str,
+) -> anyhow::Result<PathBuf> {
+    let spec = format!("{rev}:{rel_path}");
+    let out = Command::new("git")
+        .current_dir(repo_root)
+        .args(["cat-file", "blob", &spec])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git cat-file failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let dir = std::env::temp_dir().join("gitty-preview");
+    std::fs::create_dir_all(&dir)?;
+    let fname = std::path::Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("preview.bin");
+    let short_rev: String = rev.chars().take(8).collect();
+    let dest = dir.join(format!("{short_rev}-{fname}"));
+    std::fs::write(&dest, &out.stdout)?;
+    Ok(dest)
+}
+
+fn launch_macos_preview(path: &std::path::Path, mode: &str) -> anyhow::Result<()> {
+    match mode {
+        "quicklook" => {
+            Command::new("qlmanage")
+                .arg("-p")
+                .arg(path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+        }
+        "reveal" => {
+            Command::new("open").args(["-R"]).arg(path).spawn()?;
+        }
+        _ => {
+            Command::new("open").arg(path).spawn()?;
+        }
+    }
+    Ok(())
+}
+
+/// Encode `(repo_rel, file_path)` into a unique selection/check key.
+/// Root repository (`repo_rel == ""`) keeps plain `file_path` for 100% compatibility.
+pub(crate) fn make_file_key(repo_rel: &str, path: &str) -> String {
+    if repo_rel.is_empty() {
+        path.to_string()
+    } else {
+        format!("{repo_rel}::{path}")
+    }
+}
+
+/// Split an encoded key back into `(repo_rel, file_path)`.
+pub(crate) fn split_file_key(key: &str) -> (&str, &str) {
+    match key.split_once("::") {
+        Some((r, p)) => (r, p),
+        None => ("", key),
+    }
+}
+
+enum FlatCommitRow {
+    Repo {
+        rel_path: String,
+        name: String,
+        branch: String,
+        count: usize,
+        collapsed: bool,
+        check_state: CheckState,
+        all_keys: Vec<String>,
+    },
+    Group {
+        is_unversioned: bool,
+        title: &'static str,
+        count: usize,
+        collapsed: bool,
+        check_state: CheckState,
+        paths: Vec<String>,
+    },
+    Dir {
+        name: String,
+        full_path: String,
+        file_count: usize,
+        depth: usize,
+        collapsed: bool,
+        check_state: CheckState,
+        nested_paths: Vec<String>,
+    },
+    File {
+        repo_rel: String,
+        file_key: String,
+        display_name: String,
+        file: ChangedFile,
+        depth: usize,
+        check_state: CheckState,
+    },
+}
+
+fn flatten_commit_tree_rows(
+    repo_rel: &str,
+    nodes: &[FileTreeNode],
+    depth: usize,
+    collapsed_dirs: &HashSet<String>,
+    checked_files: &HashSet<String>,
+    partial_keys: &HashSet<String>,
+    out: &mut Vec<FlatCommitRow>,
+) {
+    for node in nodes {
+        match node {
+            FileTreeNode::Directory {
+                name,
+                full_path,
+                children,
+                file_count,
+            } => {
+                let dir_key = make_file_key(repo_rel, full_path);
+                let collapsed = collapsed_dirs.contains(&dir_key);
+                let mut raw_nested = Vec::new();
+                collect_node_paths(node, &mut raw_nested);
+                let nested: Vec<String> = raw_nested
+                    .into_iter()
+                    .map(|p| make_file_key(repo_rel, &p))
+                    .collect();
+                let state = compute_group_check_state(&nested, checked_files, partial_keys);
+                out.push(FlatCommitRow::Dir {
+                    name: name.clone(),
+                    full_path: dir_key,
+                    file_count: *file_count,
+                    depth,
+                    collapsed,
+                    check_state: state,
+                    nested_paths: nested,
+                });
+                if !collapsed {
+                    flatten_commit_tree_rows(
+                        repo_rel,
+                        children,
+                        depth + 1,
+                        collapsed_dirs,
+                        checked_files,
+                        partial_keys,
+                        out,
+                    );
+                }
+            }
+            FileTreeNode::File { name, file } => {
+                let file_key = make_file_key(repo_rel, &file.path);
+                let state = if partial_keys.contains(&file_key) {
+                    CheckState::Indeterminate
+                } else if checked_files.contains(&file_key) {
+                    CheckState::Checked
+                } else {
+                    CheckState::Unchecked
+                };
+                out.push(FlatCommitRow::File {
+                    repo_rel: repo_rel.to_string(),
+                    file_key,
+                    display_name: name.clone(),
+                    file: file.clone(),
+                    depth,
+                    check_state: state,
+                });
+            }
+        }
+    }
+}
+
+fn is_gitty_cli_installed() -> bool {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .is_some_and(|h| h.join(".local/bin/gitty").exists())
+}
+
+fn install_gitty_to_local_bin() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cannot determine executable directory"))?;
+
+    // Check bundle location `Contents/Resources/bin/gitty` first, then sibling `gitty`
+    let candidates = [
+        exe_dir.join("../Resources/bin/gitty"),
+        exe_dir.join("gitty"),
+    ];
+    let gitty_src = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "gitty CLI binary not found near {}. Build workspace or run scripts/install.sh.",
+                exe_dir.display()
+            )
+        })?;
+    let gitty_src = std::fs::canonicalize(&gitty_src).unwrap_or(gitty_src);
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("HOME environment variable not set"))?;
+    let bin_dir = home.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let dest = bin_dir.join("gitty");
+    if dest.exists() || dest.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&gitty_src, &dest)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(&gitty_src, &dest)?;
+    }
+    Ok(dest)
+}
+
+fn gitty_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".config/gitty/config"))
+}
+
+fn load_gitty_config() -> (ThemePreference, Vec<PathBuf>) {
+    let mut pref = ThemePreference::System;
+    let mut recents = Vec::new();
+    let Some(path) = gitty_config_path() else {
+        return (pref, recents);
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (pref, recents);
+    };
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("theme=") {
+            pref = ThemePreference::parse(val);
+        } else if let Some(val) = line.strip_prefix("recent=") {
+            let pb = PathBuf::from(val.trim());
+            if pb.is_dir() && !recents.contains(&pb) {
+                recents.push(pb);
+            }
+        }
+    }
+    recents.truncate(10);
+    (pref, recents)
+}
+
+fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf]) {
+    let Some(path) = gitty_config_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut buf = format!("theme={}\n", pref.as_str());
+    for p in recents.iter().take(10) {
+        buf.push_str("recent=");
+        buf.push_str(&p.to_string_lossy());
+        buf.push('\n');
+    }
+    let _ = std::fs::write(&path, buf);
+}
+
+fn shorten_home_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = home.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(h.as_ref()) {
+            return format!("~{rest}");
+        }
+    }
+    s.into_owned()
+}
+
+pub fn normalize_optional_initial_path(raw: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = raw {
+        return Some(std::fs::canonicalize(&p).unwrap_or(p));
+    }
+    // When launched directly from Finder/Spotlight (no CLI path arg), cwd is `/` or `$HOME`.
+    // Only auto-open cwd if it is actually inside a Git repository; otherwise show Welcome picker!
+    let cwd = std::env::current_dir().ok()?;
+    let root = discover_repo_root(&cwd).ok()?;
+    Some(std::fs::canonicalize(&root).unwrap_or(root))
+}

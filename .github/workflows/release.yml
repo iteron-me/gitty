@@ -1,0 +1,89 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty to derive from Cargo.toml."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-dmg:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+            [[ "$TAG" == v* ]] || TAG="v${TAG}"
+          else
+            CARGO_VER="$(awk '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version[[:space:]]*=/{gsub(/["[:space:]]/, "", $3); print $3; exit}' Cargo.toml)"
+            TAG="v${CARGO_VER}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${TAG} (version: ${VERSION})"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build Gitty.app and package DMG
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          ARCH: arm64
+        run: ./scripts/create_dmg.sh --build
+
+      - name: Verify artifacts
+        run: ls -lh dist/Gitty-*.dmg dist/Gitty-*.dmg.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Gitty ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          generate_release_notes: true
+          body: |
+            ## Installation (macOS Apple Silicon)
+
+            1. Download `Gitty-${{ steps.meta.outputs.tag }}-macos-arm64.dmg` below and open it.
+            2. Drag **Gitty.app** into **Applications**.
+            3. Since this build is ad-hoc signed, if macOS Gatekeeper blocks the first launch, run:
+               ```bash
+               xattr -cr /Applications/Gitty.app
+               ```
+            4. *(Optional)* Install the `gitty` CLI to open any repository from your terminal:
+               ```bash
+               mkdir -p ~/.local/bin
+               ln -sf /Applications/Gitty.app/Contents/Resources/bin/gitty ~/.local/bin/gitty
+               ```
+          files: |
+            dist/Gitty-*.dmg
+            dist/Gitty-*.dmg.sha256

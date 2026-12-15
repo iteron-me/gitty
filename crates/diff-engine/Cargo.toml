@@ -1,0 +1,9 @@
+[package]
+name = "jetdiff-diff-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imara-diff.workspace = true
+serde.workspace = true
+unicode-segmentation.workspace = true
