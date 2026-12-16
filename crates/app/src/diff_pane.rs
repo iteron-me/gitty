@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Entity, FocusHandle, FontStyle, FontWeight, Image,
-    ImageFormat, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, PathBuilder, Pixels, ScrollEvent, SharedString, StyledText, TextRun,
-    UniformListScrollHandle, Window, canvas, div, fill, img, point, prelude::*, px, size, svg,
-    uniform_list,
+    ImageFormat, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathBuilder,
+    Pixels, Point, ScrollEvent, SharedString, StyledText, TextRun, UniformListScrollHandle, Window,
+    canvas, div, fill, img, point, prelude::*, px, size, svg, uniform_list,
 };
 use jetdiff_diff_engine::{
     CellKind, DiffCell, DiffHunk, FileDiff, HunkKind, SideRow, UnifiedLineKind, UnifiedRow,
@@ -19,6 +18,7 @@ use jetdiff_syntax::FileHighlights;
 use jetdiff_theme::{JetBrainsDarkTheme, icons, metrics};
 
 use crate::code_editor::{TextPos, line_selection_for_bounds, snap_char_boundary};
+use crate::review::{ReviewAnchor, ReviewComment, ReviewDraft, ReviewStatus};
 use crate::text_input::TextInput;
 use crate::ui_helpers::{
     build_code_runs, checkbox_visual, code_font, file_type_icon, find_matches_in_line, icon_button,
@@ -203,13 +203,264 @@ pub type UiCallback = Arc<dyn Fn(&mut Window, &mut App)>;
 pub type IndexCallback = Arc<dyn Fn(usize, &mut Window, &mut App)>;
 pub type ModeCallback = Arc<dyn Fn(DiffViewMode, &mut Window, &mut App)>;
 pub type BlameClickCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
+pub type ReviewLineCallback = Arc<dyn Fn(usize, &mut Window, &mut App)>;
+pub type ReviewIdCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
+type CardScrollCallback = Rc<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
+
+/// Optional review-comment state & callbacks passed into `render_diff_pane` (enabled in Commit view).
+pub struct DiffReviewProps<'a> {
+    pub comments: &'a [ReviewComment],
+    pub draft: Option<&'a ReviewDraft>,
+    pub input: &'a Entity<TextInput>,
+    pub on_start_line_comment: ReviewLineCallback,
+    pub on_start_file_comment: UiCallback,
+    pub on_save_draft: UiCallback,
+    pub on_cancel_draft: UiCallback,
+    pub on_edit_comment: ReviewIdCallback,
+    pub on_toggle_expand: ReviewIdCallback,
+    pub on_toggle_resolve: ReviewIdCallback,
+    pub on_delete_comment: ReviewIdCallback,
+}
 /// `(is_right, line_idx, byte_col, click_count, shift_held, window, cx)`
 pub type CodeMouseDownCallback =
     Arc<dyn Fn(bool, usize, usize, usize, bool, &mut Window, &mut App)>;
-/// `(is_right, line_idx, byte_col, window, cx)`
-pub type CodeMouseDragCallback = Arc<dyn Fn(bool, usize, usize, &mut Window, &mut App)>;
 pub type CodeKeyDownCallback = Arc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 pub type RegisterImeCallback = Arc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
+/// Which border line of the center Diff gutter is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDragEdge {
+    Left,
+    Right,
+}
+
+/// `(edge, is_double_click, window, cx)`
+pub type SplitDragStartCallback = Arc<dyn Fn(SplitDragEdge, bool, &mut Window, &mut App)>;
+
+/// Window-space rectangle recorded during `paint` for a Diff pane viewport.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaneRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PaneRect {
+    fn from_bounds(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        }
+    }
+}
+
+/// Live painted geometry & right-pane display-row plan for Side-by-Side Diff.
+/// Allows root-level drag-selection to keep tracking smoothly even when the mouse
+/// moves outside the code pane (into line numbers, gutter, opposite pane, sidebar,
+/// or above/below the editor viewport).
+#[derive(Clone, Default)]
+pub struct DiffPaneLayoutCache {
+    left_rect: Rc<Cell<PaneRect>>,
+    right_rect: Rc<Cell<PaneRect>>,
+    right_plan: Rc<RefCell<Option<Arc<InlineDisplayPlan>>>>,
+}
+
+impl DiffPaneLayoutCache {
+    /// Compute the left-pane split ratio `[0.20, 0.80]` from a window X coordinate
+    /// when dragging either the left or right vertical divider line of the center gutter.
+    pub fn compute_split_ratio(&self, edge: SplitDragEdge, window_x: Pixels) -> Option<f32> {
+        let left = self.left_rect.get();
+        let right = self.right_rect.get();
+        let total_w = (right.x + right.width) - left.x;
+        let available_w = total_w - metrics::CENTER_GUTTER_WIDTH;
+        if available_w <= 40.0 {
+            return None;
+        }
+        let desired_left = match edge {
+            SplitDragEdge::Left => f32::from(window_x) - left.x,
+            SplitDragEdge::Right => f32::from(window_x) - left.x - metrics::CENTER_GUTTER_WIDTH,
+        };
+        Some((desired_left / available_w).clamp(0.20, 0.80))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_drag_position(
+        &self,
+        is_right: bool,
+        window_pos: Point<Pixels>,
+        diff: &FileDiff,
+        left_scroll: &UniformListScrollHandle,
+        right_scroll: &UniformListScrollHandle,
+        font_size: f32,
+        blame_enabled: bool,
+        window: &Window,
+    ) -> Option<(usize, usize, bool)> {
+        let rect = if is_right {
+            self.right_rect.get()
+        } else {
+            self.left_rect.get()
+        };
+        if rect.height <= 0.0 || rect.width <= 0.0 {
+            return None;
+        }
+
+        let line_height = metrics::code_line_height(font_size);
+        let pos_y = f32::from(window_pos.y);
+        let active_scroll = if is_right { right_scroll } else { left_scroll };
+        let opposite_scroll = if is_right { left_scroll } else { right_scroll };
+
+        let right_plan = self
+            .right_plan
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Arc::new(InlineDisplayPlan::passthrough(diff.right_rows.len())));
+
+        let mut scrolled = false;
+        let top_edge = rect.y;
+        let bot_edge = rect.y + rect.height;
+        if pos_y < top_edge {
+            let overshoot = top_edge - pos_y;
+            let delta = (overshoot * 0.35).clamp(4.0, line_height * 1.8);
+            let cur_y = read_scroll_y(active_scroll);
+            let next_y = (cur_y + delta).min(0.0);
+            if (next_y - cur_y).abs() > 0.25 {
+                set_scroll_y(active_scroll, next_y);
+                sync_opposite_scroll(
+                    active_scroll,
+                    opposite_scroll,
+                    diff,
+                    &right_plan,
+                    line_height,
+                    !is_right,
+                );
+                scrolled = true;
+            }
+        } else if pos_y > bot_edge {
+            let overshoot = pos_y - bot_edge;
+            let delta = (overshoot * 0.35).clamp(4.0, line_height * 1.8);
+            let cur_y = read_scroll_y(active_scroll);
+            let max_y = read_max_scroll_y(active_scroll).max(0.0);
+            let next_y = (cur_y - delta).max(-max_y);
+            if (next_y - cur_y).abs() > 0.25 {
+                set_scroll_y(active_scroll, next_y);
+                sync_opposite_scroll(
+                    active_scroll,
+                    opposite_scroll,
+                    diff,
+                    &right_plan,
+                    line_height,
+                    !is_right,
+                );
+                scrolled = true;
+            }
+        }
+
+        let scroll_y = read_scroll_y(active_scroll);
+        let clamped_y = pos_y.clamp(top_edge, (bot_edge - 1.0).max(top_edge));
+        let content_y = (clamped_y - top_edge - scroll_y).max(0.0);
+
+        let rows = if is_right {
+            &diff.right_rows
+        } else {
+            &diff.left_rows
+        };
+        if rows.is_empty() {
+            return None;
+        }
+
+        let total_display_rows = if is_right {
+            right_plan.items.len()
+        } else {
+            rows.len()
+        };
+        if total_display_rows == 0 {
+            return None;
+        }
+
+        let raw_disp_idx = (content_y / line_height).floor() as usize;
+        let past_end = raw_disp_idx >= total_display_rows;
+        let disp_idx = raw_disp_idx.min(total_display_rows - 1);
+
+        let orig_idx = if is_right {
+            resolve_display_row_to_orig(&right_plan.items, disp_idx)
+                .filter(|&idx| idx < rows.len())
+                .unwrap_or_else(|| disp_idx.min(rows.len() - 1))
+        } else {
+            disp_idx.min(rows.len() - 1)
+        };
+
+        let (line_idx, line_text) = nearest_code_cell(rows, orig_idx)?;
+
+        let col = if pos_y < top_edge && disp_idx == 0 && scroll_y >= -0.5 {
+            0
+        } else if past_end || (pos_y > bot_edge && disp_idx + 1 >= total_display_rows) {
+            line_text.len()
+        } else {
+            col_for_window_x(
+                window,
+                line_text,
+                font_size,
+                rect.x,
+                is_right,
+                blame_enabled,
+                window_pos.x,
+            )
+        };
+
+        Some((line_idx, col, scrolled))
+    }
+}
+
+fn resolve_display_row_to_orig(items: &[DisplayRowItem], disp_idx: usize) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let idx = disp_idx.min(items.len() - 1);
+    if let DisplayRowItem::Code(orig) = items[idx] {
+        return Some(orig);
+    }
+    for i in (0..idx).rev() {
+        if let DisplayRowItem::Code(orig) = items[i] {
+            return Some(orig);
+        }
+    }
+    for item in &items[(idx + 1)..] {
+        if let DisplayRowItem::Code(orig) = *item {
+            return Some(orig);
+        }
+    }
+    None
+}
+
+fn nearest_code_cell(rows: &[SideRow], orig_idx: usize) -> Option<(usize, &str)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let idx = orig_idx.min(rows.len() - 1);
+    if let SideRow::Line { cell, .. } = &rows[idx]
+        && let Some(li) = cell.line_index
+    {
+        return Some((li, cell.text.as_str()));
+    }
+    for d in 1..rows.len() {
+        if let Some(prev) = idx.checked_sub(d)
+            && let SideRow::Line { cell, .. } = &rows[prev]
+            && let Some(li) = cell.line_index
+        {
+            return Some((li, cell.text.as_str()));
+        }
+        let next = idx + d;
+        if next < rows.len()
+            && let SideRow::Line { cell, .. } = &rows[next]
+            && let Some(li) = cell.line_index
+        {
+            return Some((li, cell.text.as_str()));
+        }
+    }
+    None
+}
 
 /// Callbacks triggered by user interactions inside the Diff Pane.
 pub struct DiffCallbacks {
@@ -228,7 +479,7 @@ pub struct DiffCallbacks {
     pub on_toggle_hunk_commit: Option<IndexCallback>,
     pub on_revert_hunk: Option<IndexCallback>,
     pub on_code_mouse_down: Option<CodeMouseDownCallback>,
-    pub on_code_mouse_drag: Option<CodeMouseDragCallback>,
+    pub on_split_drag_start: Option<SplitDragStartCallback>,
     pub on_right_key_down: Option<CodeKeyDownCallback>,
     pub on_register_right_ime: Option<RegisterImeCallback>,
     pub on_save_edits: Option<UiCallback>,
@@ -266,8 +517,9 @@ pub struct DiffRenderProps<'a> {
     pub right_caret: Option<TextPos>,
     pub right_selection: Option<(TextPos, TextPos)>,
     pub left_selection: Option<(TextPos, TextPos)>,
-    pub left_origin_x: Rc<Cell<f32>>,
-    pub right_origin_x: Rc<Cell<f32>>,
+    pub layout_cache: DiffPaneLayoutCache,
+    pub split_ratio: f32,
+    pub dragging_split: Option<SplitDragEdge>,
     pub dirty_edits: bool,
     pub search_open: bool,
     pub search_input: &'a Entity<TextInput>,
@@ -277,12 +529,308 @@ pub struct DiffRenderProps<'a> {
     pub header_subtitle: Option<String>,
     /// Optional 1-based `(current_file_index, total_files)` for Android Studio `← 4/12 files →` bar.
     pub file_position: Option<(usize, usize)>,
+    pub review: Option<DiffReviewProps<'a>>,
     pub theme: JetBrainsDarkTheme,
     pub callbacks: DiffCallbacks,
 }
 
+#[derive(Debug, Clone)]
+enum DisplayRowItem {
+    Code(usize),
+    Spacer,
+}
+
+#[derive(Debug, Clone)]
+enum PositionedCardKind {
+    Saved(ReviewComment),
+    Draft(ReviewDraft),
+}
+
+#[derive(Debug, Clone)]
+struct PositionedReviewCard {
+    display_row_start: usize,
+    slot_count: usize,
+    kind: PositionedCardKind,
+}
+
+#[derive(Debug, Clone)]
+struct InlineDisplayPlan {
+    items: Vec<DisplayRowItem>,
+    orig_to_display: Vec<usize>,
+    cards: Vec<PositionedReviewCard>,
+    file_level_comments: Vec<ReviewComment>,
+    file_level_draft: Option<ReviewDraft>,
+    commented_lines: HashSet<usize>,
+    draft_lines: HashSet<usize>,
+}
+
+impl InlineDisplayPlan {
+    fn passthrough(orig_len: usize) -> Self {
+        Self {
+            items: (0..orig_len).map(DisplayRowItem::Code).collect(),
+            orig_to_display: (0..orig_len).collect(),
+            cards: Vec::new(),
+            file_level_comments: Vec::new(),
+            file_level_draft: None,
+            commented_lines: HashSet::new(),
+            draft_lines: HashSet::new(),
+        }
+    }
+
+    fn build(
+        row_line_nos: &[Option<usize>],
+        comments: &[ReviewComment],
+        draft: Option<&ReviewDraft>,
+        line_height: f32,
+    ) -> Self {
+        if comments.is_empty() && draft.is_none() {
+            return Self::passthrough(row_line_nos.len());
+        }
+
+        let composer_slots = ((126.0 / line_height).ceil() as usize).max(5);
+        let mut commented_lines = HashSet::new();
+        let mut draft_lines = HashSet::new();
+        let mut file_level_comments = Vec::new();
+        let mut file_level_draft = None;
+
+        let editing_id = draft.and_then(|d| d.editing_id.as_deref());
+        let mut line_comments: Vec<&ReviewComment> = Vec::new();
+
+        for c in comments {
+            match c.anchor {
+                ReviewAnchor::File => {
+                    if editing_id == Some(c.id.as_str()) {
+                        if let Some(d) = draft {
+                            file_level_draft = Some(d.clone());
+                        }
+                    } else {
+                        file_level_comments.push(c.clone());
+                    }
+                }
+                ReviewAnchor::LineRange {
+                    start_line,
+                    end_line,
+                } => {
+                    if c.status != ReviewStatus::Resolved {
+                        for ln in start_line..=end_line {
+                            commented_lines.insert(ln);
+                        }
+                    }
+                    line_comments.push(c);
+                }
+            }
+        }
+
+        let mut new_line_draft: Option<&ReviewDraft> = None;
+        if let Some(d) = draft {
+            match d.anchor {
+                ReviewAnchor::File => {
+                    file_level_draft = Some(d.clone());
+                }
+                ReviewAnchor::LineRange {
+                    start_line,
+                    end_line,
+                } => {
+                    for ln in start_line..=end_line {
+                        draft_lines.insert(ln);
+                    }
+                    if d.editing_id.is_none() {
+                        new_line_draft = Some(d);
+                    }
+                }
+            }
+        }
+
+        let max_visible_line = row_line_nos.iter().flatten().copied().max();
+        let mut items = Vec::with_capacity(row_line_nos.len() + comments.len() * 4 + 8);
+        let mut orig_to_display = Vec::with_capacity(row_line_nos.len());
+        let mut cards = Vec::new();
+        let mut placed_comment_ids: HashSet<&str> = HashSet::new();
+        let mut placed_new_draft = false;
+
+        for (orig_idx, line_no_opt) in row_line_nos.iter().enumerate() {
+            orig_to_display.push(items.len());
+            items.push(DisplayRowItem::Code(orig_idx));
+
+            let Some(ln) = *line_no_opt else {
+                continue;
+            };
+            let is_last_visible = max_visible_line == Some(ln);
+
+            for c in &line_comments {
+                let target = c.anchor.display_after_line().unwrap_or(ln);
+                let matches = target == ln || (is_last_visible && target > ln);
+                if matches && placed_comment_ids.insert(c.id.as_str()) {
+                    if editing_id == Some(c.id.as_str()) {
+                        if let Some(d) = draft {
+                            let start = items.len();
+                            for _ in 0..composer_slots {
+                                items.push(DisplayRowItem::Spacer);
+                            }
+                            cards.push(PositionedReviewCard {
+                                display_row_start: start,
+                                slot_count: composer_slots,
+                                kind: PositionedCardKind::Draft(d.clone()),
+                            });
+                        }
+                    } else {
+                        let slots = if c.is_collapsed_bar() {
+                            2
+                        } else {
+                            estimate_saved_card_slots(&c.body, line_height)
+                        };
+                        let start = items.len();
+                        for _ in 0..slots {
+                            items.push(DisplayRowItem::Spacer);
+                        }
+                        cards.push(PositionedReviewCard {
+                            display_row_start: start,
+                            slot_count: slots,
+                            kind: PositionedCardKind::Saved((*c).clone()),
+                        });
+                    }
+                }
+            }
+
+            if let Some(d) = new_line_draft
+                && !placed_new_draft
+            {
+                let target = d.anchor.display_after_line().unwrap_or(ln);
+                if target == ln || (is_last_visible && target > ln) {
+                    placed_new_draft = true;
+                    let start = items.len();
+                    for _ in 0..composer_slots {
+                        items.push(DisplayRowItem::Spacer);
+                    }
+                    cards.push(PositionedReviewCard {
+                        display_row_start: start,
+                        slot_count: composer_slots,
+                        kind: PositionedCardKind::Draft(d.clone()),
+                    });
+                }
+            }
+        }
+
+        // Any comment anchored to a folded or vanished line still surfaces cleanly in the file strip.
+        for c in &line_comments {
+            if !placed_comment_ids.contains(c.id.as_str()) {
+                if editing_id == Some(c.id.as_str()) {
+                    if let Some(d) = draft {
+                        file_level_draft = Some(d.clone());
+                    }
+                } else {
+                    file_level_comments.push((*c).clone());
+                }
+            }
+        }
+        if let Some(d) = new_line_draft
+            && !placed_new_draft
+        {
+            file_level_draft = Some(d.clone());
+        }
+
+        Self {
+            items,
+            orig_to_display,
+            cards,
+            file_level_comments,
+            file_level_draft,
+            commented_lines,
+            draft_lines,
+        }
+    }
+
+    fn map_orig_boundary_to_display(&self, orig_row: usize) -> f32 {
+        if self.orig_to_display.is_empty() {
+            return orig_row as f32;
+        }
+        if orig_row < self.orig_to_display.len() {
+            self.orig_to_display[orig_row] as f32
+        } else {
+            self.items.len() as f32
+        }
+    }
+
+    fn map_orig_f32_to_display(&self, orig_f: f32) -> f32 {
+        if self.orig_to_display.is_empty() {
+            return orig_f;
+        }
+        let clamped = orig_f.max(0.0);
+        let lo = (clamped.floor() as usize).min(self.orig_to_display.len() - 1);
+        let frac = clamped - (clamped.floor());
+        let d_lo = self.orig_to_display[lo] as f32;
+        let d_hi = if lo + 1 < self.orig_to_display.len() {
+            self.orig_to_display[lo + 1] as f32
+        } else {
+            self.items.len() as f32
+        };
+        d_lo + frac * (d_hi - d_lo)
+    }
+
+    fn map_display_f32_to_orig(&self, disp_f: f32) -> f32 {
+        if self.orig_to_display.is_empty() {
+            return disp_f;
+        }
+        let target = disp_f.max(0.0);
+        let idx = self
+            .orig_to_display
+            .partition_point(|&d| (d as f32) <= target)
+            .saturating_sub(1);
+        let d_lo = self.orig_to_display[idx] as f32;
+        let d_hi = if idx + 1 < self.orig_to_display.len() {
+            self.orig_to_display[idx + 1] as f32
+        } else {
+            self.items.len() as f32
+        };
+        let span = (d_hi - d_lo).max(1.0);
+        idx as f32 + ((target - d_lo) / span).clamp(0.0, 1.0)
+    }
+}
+
+fn estimate_saved_card_slots(body: &str, line_height: f32) -> usize {
+    let mut wrapped_lines = 0usize;
+    for raw_line in body.trim().lines() {
+        let chars = raw_line.chars().count();
+        wrapped_lines += (chars / 52) + 1;
+    }
+    let body_lines = wrapped_lines.clamp(1, 6);
+    let px_needed = 46.0 + (body_lines as f32) * 18.0;
+    ((px_needed / line_height).ceil() as usize).clamp(3, 8)
+}
+
+/// Convert a 1-based line number in the Working Tree to its display row index in Side-by-Side
+/// (accounting for any inserted inline review comment ViewZones).
+pub fn side_by_side_display_row_for_line(
+    diff: &FileDiff,
+    comments: &[ReviewComment],
+    draft: Option<&ReviewDraft>,
+    line_height: f32,
+    target_line: usize,
+) -> Option<usize> {
+    let row_nos: Vec<Option<usize>> = diff
+        .right_rows
+        .iter()
+        .map(|r| match r {
+            SideRow::Line { cell, .. } => cell.line_no,
+            SideRow::Folded { .. } => None,
+        })
+        .collect();
+    let plan = InlineDisplayPlan::build(&row_nos, comments, draft, line_height);
+    let orig_idx = row_nos
+        .iter()
+        .position(|ln| *ln == Some(target_line))?;
+    plan.orig_to_display.get(orig_idx).copied()
+}
+
+/// Read the vertical scroll offset clamped to GPUI's exact valid range `[-max_y, 0.0]`.
+/// GPUI's `ScrollEvent` listener increments `scroll_offset.y` unclamped before `uniform_list`
+/// clamps it during `prepaint`; clamping here keeps center-gutter hunk controls, Bezier ribbons,
+/// and inline review cards 100% pixel-locked to code lines even during fast overscroll at top/bottom.
 fn read_scroll_y(handle: &UniformListScrollHandle) -> f32 {
-    handle.0.borrow().base_handle.offset().y.into()
+    let state = handle.0.borrow();
+    let raw_y: f32 = state.base_handle.offset().y.into();
+    let max_y: f32 = state.base_handle.max_offset().y.into();
+    raw_y.clamp(-max_y.max(0.0), 0.0)
 }
 
 fn read_max_scroll_y(handle: &UniformListScrollHandle) -> f32 {
@@ -297,11 +845,13 @@ fn set_scroll_y(handle: &UniformListScrollHandle, y: f32) {
     state.base_handle.set_offset(point(cur.x, px(clamped)));
 }
 
-/// Synchronize opposite pane's vertical scroll position using JetBrains piecewise-linear anchor mapping.
+/// Synchronize opposite pane's vertical scroll position using JetBrains piecewise-linear anchor mapping,
+/// accounting for any inline review comment ViewZones inserted into the right pane.
 fn sync_opposite_scroll(
     src_handle: &UniformListScrollHandle,
     dst_handle: &UniformListScrollHandle,
     diff: &FileDiff,
+    right_plan: &InlineDisplayPlan,
     line_height: f32,
     left_to_right: bool,
 ) {
@@ -316,9 +866,11 @@ fn sync_opposite_scroll(
     let src_focus_row = ((-src_y + focus_offset) / line_height).max(0.0);
 
     let dst_focus_row = if left_to_right {
-        diff.map_left_to_right_row(src_focus_row)
+        let orig_right = diff.map_left_to_right_row(src_focus_row);
+        right_plan.map_orig_f32_to_display(orig_right)
     } else {
-        diff.map_right_to_left_row(src_focus_row)
+        let orig_right = right_plan.map_display_f32_to_orig(src_focus_row);
+        diff.map_right_to_left_row(orig_right)
     };
 
     let dst_top_px = (dst_focus_row * line_height - focus_offset).max(0.0);
@@ -705,6 +1257,32 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
         );
     }
 
+    if let Some(ref rev) = props.review
+        && props.loaded.is_some()
+    {
+        let on_add_comment = rev.on_start_file_comment.clone();
+        let has_active_draft = rev.draft.is_some();
+        let sc = if cfg!(target_os = "macos") {
+            Some("⌘⇧C")
+        } else {
+            Some("Ctrl+⇧C")
+        };
+        right_controls = right_controls.child(
+            icon_button(
+                format!("{pfx}-add-review"),
+                icons::SPARKLES,
+                has_active_draft,
+                "Add AI Review Note (selection or file)",
+                sc,
+                &theme,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                on_add_comment(window, cx);
+                cx.stop_propagation();
+            }),
+        );
+    }
+
     right_controls = right_controls
         .child(
             icon_button(
@@ -850,21 +1428,23 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 props.right_caret,
                 props.right_selection,
                 props.left_selection,
-                props.left_origin_x,
-                props.right_origin_x,
+                props.layout_cache,
+                props.split_ratio,
+                props.dragging_split,
                 props.dirty_edits,
                 props.blame_enabled,
                 props.blame_loading,
                 props.blame_lines.cloned(),
                 props.search_query,
                 props.search_hits.get(props.active_search_idx),
+                props.review.as_ref(),
                 theme,
                 callbacks.on_expand_fold,
                 callbacks.on_toggle_hunk_commit,
                 callbacks.on_revert_hunk,
                 callbacks.on_click_blame_commit,
                 callbacks.on_code_mouse_down,
-                callbacks.on_code_mouse_drag,
+                callbacks.on_split_drag_start,
                 callbacks.on_right_key_down,
                 callbacks.on_register_right_ime,
             )
@@ -880,6 +1460,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 props.blame_lines.cloned(),
                 props.search_query,
                 props.search_hits.get(props.active_search_idx),
+                props.review.as_ref(),
                 theme,
                 callbacks.on_expand_fold,
                 callbacks.on_click_blame_commit,
@@ -963,21 +1544,23 @@ fn render_jetbrains_dual_pane(
     right_caret: Option<TextPos>,
     right_selection: Option<(TextPos, TextPos)>,
     left_selection: Option<(TextPos, TextPos)>,
-    left_origin_x: Rc<Cell<f32>>,
-    right_origin_x: Rc<Cell<f32>>,
+    layout_cache: DiffPaneLayoutCache,
+    split_ratio: f32,
+    dragging_split: Option<SplitDragEdge>,
     dirty_edits: bool,
     blame_enabled: bool,
     blame_loading: bool,
     blame_lines: Option<Arc<Vec<BlameLine>>>,
     search_query: &str,
     active_search_hit: Option<&SearchHit>,
+    review: Option<&DiffReviewProps<'_>>,
     theme: JetBrainsDarkTheme,
     on_expand_fold: IndexCallback,
     on_toggle_hunk_commit: Option<IndexCallback>,
     on_revert_hunk: Option<IndexCallback>,
     on_click_blame_commit: Option<BlameClickCallback>,
     on_code_mouse_down: Option<CodeMouseDownCallback>,
-    on_code_mouse_drag: Option<CodeMouseDragCallback>,
+    on_split_drag_start: Option<SplitDragStartCallback>,
     on_right_key_down: Option<CodeKeyDownCallback>,
     on_register_right_ime: Option<RegisterImeCallback>,
 ) -> AnyElement {
@@ -985,12 +1568,72 @@ fn render_jetbrains_dual_pane(
     let left_hl = loaded.left_highlights.clone();
     let right_hl = loaded.right_highlights.clone();
     let left_count = diff.left_rows.len();
-    let right_count = diff.right_rows.len();
+    let right_row_nos: Vec<Option<usize>> = diff
+        .right_rows
+        .iter()
+        .map(|r| match r {
+            SideRow::Line { cell, .. } => cell.line_no,
+            SideRow::Folded { .. } => None,
+        })
+        .collect();
+    let right_plan = Arc::new(match review {
+        Some(rev) => InlineDisplayPlan::build(&right_row_nos, rev.comments, rev.draft, line_height),
+        None => InlineDisplayPlan::passthrough(diff.right_rows.len()),
+    });
+    *layout_cache.right_plan.borrow_mut() = Some(right_plan.clone());
+    let right_display_count = right_plan.items.len();
     let query_lower = search_query.trim().to_lowercase();
     let active_hit = active_search_hit.cloned();
 
     let gutter_w = metrics::CENTER_GUTTER_WIDTH;
+    let ratio = split_ratio.clamp(0.20, 0.80);
+    let left_grow = ratio * 100.0;
+    let right_grow = (1.0 - ratio) * 100.0;
     let _ = dirty_edits;
+
+    let make_edge_sash = |sash_id: String, edge: SplitDragEdge| -> AnyElement {
+        let is_active = dragging_split == Some(edge);
+        let mut sash = div()
+            .id(SharedString::from(sash_id))
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .w(px(4.0));
+        sash = match edge {
+            SplitDragEdge::Left => sash.left(px(0.0)).border_l_1(),
+            SplitDragEdge::Right => sash.right(px(0.0)).border_r_1(),
+        };
+        sash = sash.border_color(if is_active {
+            theme.border_focus
+        } else {
+            theme.border
+        });
+        if let Some(drag_start) = on_split_drag_start.clone() {
+            sash = sash
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|s| s.border_color(theme.border_focus))
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                    drag_start(edge, ev.click_count >= 2, window, cx);
+                    cx.stop_propagation();
+                });
+        }
+        sash.into_any_element()
+    };
+
+    let rev_header_center = div()
+        .relative()
+        .w(px(gutter_w))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.titlebar_bg)
+        .child(make_edge_sash(
+            format!("{id_prefix}-hdr-sash-l"),
+            SplitDragEdge::Left,
+        ))
+        .child(make_edge_sash(
+            format!("{id_prefix}-hdr-sash-r"),
+            SplitDragEdge::Right,
+        ));
 
     let rev_header = div()
         .h(px(26.0))
@@ -1004,6 +1647,7 @@ fn render_jetbrains_dual_pane(
         .child(
             div()
                 .flex_1()
+                .flex_grow(left_grow)
                 .min_w_0()
                 .px(px(12.0))
                 .flex()
@@ -1023,18 +1667,11 @@ fn render_jetbrains_dual_pane(
                         .child(format!("{} lines", diff.old_line_count)),
                 ),
         )
-        .child(
-            div()
-                .w(px(gutter_w))
-                .h_full()
-                .flex_shrink_0()
-                .border_x_1()
-                .border_color(theme.border)
-                .bg(theme.titlebar_bg),
-        )
+        .child(rev_header_center)
         .child(
             div()
                 .flex_1()
+                .flex_grow(right_grow)
                 .min_w_0()
                 .px(px(12.0))
                 .flex()
@@ -1061,8 +1698,7 @@ fn render_jetbrains_dual_pane(
     let q_left = query_lower.clone();
     let hit_left = active_hit.clone();
     let left_md = on_code_mouse_down.clone();
-    let left_drag = on_code_mouse_drag.clone();
-    let left_ox_row = left_origin_x.clone();
+    let left_rect_row = layout_cache.left_rect.clone();
     let id_prefix_left = id_prefix.to_string();
     let left_list = uniform_list(
         SharedString::from(format!("{id_prefix}-sbs-left")),
@@ -1081,14 +1717,16 @@ fn render_jetbrains_dual_pane(
                         active_hunk,
                         None,
                         left_selection,
-                        &left_ox_row,
+                        &left_rect_row,
                         false,
                         false,
                         None,
                         (0, 0),
                         None,
                         left_md.as_ref(),
-                        left_drag.as_ref(),
+                        None,
+                        false,
+                        false,
                         &q_left,
                         hit_left.as_ref(),
                         &theme,
@@ -1104,11 +1742,12 @@ fn render_jetbrains_dual_pane(
     let ls_for_left = left_scroll.clone();
     let rs_for_left = right_scroll.clone();
     let diff_for_left_sync = diff.clone();
-    let left_ox_paint = left_origin_x;
+    let plan_for_left_sync = right_plan.clone();
+    let left_rect_paint = layout_cache.left_rect.clone();
     let left_bounds_tracker = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), _window, _cx| {
-            left_ox_paint.set(f32::from(bounds.origin.x));
+            left_rect_paint.set(PaneRect::from_bounds(bounds));
         },
     )
     .absolute()
@@ -1116,63 +1755,85 @@ fn render_jetbrains_dual_pane(
     let left_pane = div()
         .relative()
         .flex_1()
+        .flex_grow(left_grow)
         .min_w_0()
         .h_full()
         .bg(theme.editor_bg)
         .on_scroll(move |_ev: &ScrollEvent, window, _cx| {
-            let l = ls_for_left.clone();
-            let r = rs_for_left.clone();
-            let d = diff_for_left_sync.clone();
-            window.on_next_frame(move |window, _cx| {
-                sync_opposite_scroll(&l, &r, &d, line_height, true);
-                window.refresh();
-            });
+            sync_opposite_scroll(
+                &ls_for_left,
+                &rs_for_left,
+                &diff_for_left_sync,
+                &plan_for_left_sync,
+                line_height,
+                true,
+            );
+            window.refresh();
         })
         .child(left_bounds_tracker)
         .child(left_list);
 
-    // 2. Right Editor Pane (live IDE-grade editable working-tree pane in Commit view!)
+    // 2. Right Editor Pane (live IDE-grade editable working-tree pane + inline Review ViewZones!)
     let diff_right = diff.clone();
     let expand_right = on_expand_fold;
     let q_right = query_lower;
     let hit_right = active_hit;
     let right_md = on_code_mouse_down;
-    let right_drag = on_code_mouse_drag;
-    let right_ox_row = right_origin_x.clone();
+    let right_rect_row = layout_cache.right_rect.clone();
     let id_prefix_right = id_prefix.to_string();
     let right_blame_lines = blame_lines;
     let right_blame_bounds = blame_time_bounds(right_blame_lines.as_deref().map(Vec::as_slice));
     let right_blame_cb = on_click_blame_commit;
+    let right_plan_list = right_plan.clone();
+    let on_line_comment = review.map(|r| r.on_start_line_comment.clone());
     let right_list = uniform_list(
         SharedString::from(format!("{id_prefix}-sbs-right")),
-        right_count,
+        right_display_count,
         move |range, _window, _cx| {
             range
-                .map(|row_idx| {
-                    render_side_row(
-                        &id_prefix_right,
-                        &diff_right.right_rows[row_idx],
-                        row_idx,
-                        true,
-                        &right_hl,
-                        font_size,
-                        line_height,
-                        active_hunk,
-                        right_caret,
-                        right_selection,
-                        &right_ox_row,
-                        blame_enabled,
-                        blame_loading,
-                        right_blame_lines.as_deref().map(Vec::as_slice),
-                        right_blame_bounds,
-                        right_blame_cb.as_ref(),
-                        right_md.as_ref(),
-                        right_drag.as_ref(),
-                        &q_right,
-                        hit_right.as_ref(),
-                        &theme,
-                        &expand_right,
-                    )
+                .map(|disp_idx| match right_plan_list.items[disp_idx] {
+                    DisplayRowItem::Spacer => div()
+                        .h(px(line_height))
+                        .w_full()
+                        .bg(theme.editor_bg)
+                        .into_any_element(),
+                    DisplayRowItem::Code(orig_idx) => {
+                        let row = &diff_right.right_rows[orig_idx];
+                        let line_no = match row {
+                            SideRow::Line { cell, .. } => cell.line_no,
+                            SideRow::Folded { .. } => None,
+                        };
+                        let has_comment = line_no
+                            .is_some_and(|ln| right_plan_list.commented_lines.contains(&ln));
+                        let in_draft =
+                            line_no.is_some_and(|ln| right_plan_list.draft_lines.contains(&ln));
+                        render_side_row(
+                            &id_prefix_right,
+                            row,
+                            orig_idx,
+                            true,
+                            &right_hl,
+                            font_size,
+                            line_height,
+                            active_hunk,
+                            right_caret,
+                            right_selection,
+                            &right_rect_row,
+                            blame_enabled,
+                            blame_loading,
+                            right_blame_lines.as_deref().map(Vec::as_slice),
+                            right_blame_bounds,
+                            right_blame_cb.as_ref(),
+                            right_md.as_ref(),
+                            on_line_comment.as_ref(),
+                            has_comment,
+                            in_draft,
+                            &q_right,
+                            hit_right.as_ref(),
+                            &theme,
+                            &expand_right,
+                        )
+                    }
                 })
                 .collect()
         },
@@ -1183,11 +1844,12 @@ fn render_jetbrains_dual_pane(
     let ls_for_right = left_scroll.clone();
     let rs_for_right = right_scroll.clone();
     let diff_for_right_sync = diff.clone();
-    let right_ox_paint = right_origin_x;
+    let plan_for_right_sync = right_plan.clone();
+    let right_rect_paint = layout_cache.right_rect;
     let right_bounds_tracker = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, cx| {
-            right_ox_paint.set(f32::from(bounds.origin.x));
+            right_rect_paint.set(PaneRect::from_bounds(bounds));
             if let Some(ref reg_ime) = on_register_right_ime {
                 reg_ime(bounds, window, cx);
             }
@@ -1198,20 +1860,59 @@ fn render_jetbrains_dual_pane(
     let mut right_pane = div()
         .relative()
         .flex_1()
+        .flex_grow(right_grow)
         .min_w_0()
         .h_full()
+        .overflow_hidden()
         .bg(theme.editor_bg)
         .on_scroll(move |_ev: &ScrollEvent, window, _cx| {
-            let l = ls_for_right.clone();
-            let r = rs_for_right.clone();
-            let d = diff_for_right_sync.clone();
-            window.on_next_frame(move |window, _cx| {
-                sync_opposite_scroll(&r, &l, &d, line_height, false);
-                window.refresh();
-            });
+            sync_opposite_scroll(
+                &rs_for_right,
+                &ls_for_right,
+                &diff_for_right_sync,
+                &plan_for_right_sync,
+                line_height,
+                false,
+            );
+            window.refresh();
         })
         .child(right_bounds_tracker)
         .child(right_list);
+
+    // Mount inline review comment cards & active composer into the reserved ViewZone gaps
+    let right_y_now = read_scroll_y(right_scroll);
+    if let Some(rev) = review {
+        let on_card_scroll: CardScrollCallback = {
+            let l = left_scroll.clone();
+            let r = right_scroll.clone();
+            let d = diff.clone();
+            let p = right_plan.clone();
+            Rc::new(move |ev: &ScrollEvent, window: &mut Window, _cx: &mut App| {
+                let delta_y: f32 = ev.delta.pixel_delta(px(line_height)).y.into();
+                let next_ry = read_scroll_y(&r) + delta_y;
+                set_scroll_y(&r, next_ry);
+                sync_opposite_scroll(&r, &l, &d, &p, line_height, false);
+                window.refresh();
+            })
+        };
+        for (card_idx, card) in right_plan.cards.iter().enumerate() {
+            let top_y = card.display_row_start as f32 * line_height + right_y_now;
+            let card_h = card.slot_count as f32 * line_height;
+            if top_y + card_h < -80.0 || top_y > 2400.0 {
+                continue;
+            }
+            right_pane = right_pane.child(render_positioned_review_card(
+                id_prefix,
+                card_idx,
+                top_y,
+                card_h,
+                &card.kind,
+                rev,
+                on_card_scroll.clone(),
+                &theme,
+            ));
+        }
+    }
 
     if editable {
         if let Some(fh) = right_editor_focus {
@@ -1228,8 +1929,8 @@ fn render_jetbrains_dual_pane(
     let hunks_arc = loaded.hunks_arc.clone();
     let ls_for_canvas = left_scroll.clone();
     let rs_for_canvas = right_scroll.clone();
+    let plan_for_canvas = right_plan.clone();
     let left_y_now = read_scroll_y(left_scroll);
-    let right_y_now = read_scroll_y(right_scroll);
 
     let ribbon_canvas = canvas(
         move |_bounds, _window, _cx| (),
@@ -1253,8 +1954,19 @@ fn render_jetbrains_dual_pane(
                     l_bot = l_top + 1.8;
                 }
 
-                let mut r_top = oy + hunk.right_side_rows.start as f32 * line_height + ry;
-                let mut r_bot = oy + hunk.right_side_rows.end as f32 * line_height + ry;
+                let mut r_top = oy
+                    + plan_for_canvas.map_orig_boundary_to_display(hunk.right_side_rows.start)
+                        * line_height
+                    + ry;
+                let mut r_bot = if hunk.right_side_rows.end > hunk.right_side_rows.start {
+                    oy + (plan_for_canvas
+                        .map_orig_boundary_to_display(hunk.right_side_rows.end - 1)
+                        + 1.0)
+                        * line_height
+                        + ry
+                } else {
+                    r_top
+                };
                 if (r_bot - r_top) < 2.0 {
                     r_top -= 0.8;
                     r_bot = r_top + 1.8;
@@ -1330,27 +2042,43 @@ fn render_jetbrains_dual_pane(
         .h_full()
         .flex_shrink_0()
         .bg(theme.panel_bg)
-        .border_x_1()
-        .border_color(theme.border)
         .relative()
         .overflow_hidden()
-        .child(ribbon_canvas);
+        .child(ribbon_canvas)
+        .child(make_edge_sash(
+            format!("{id_prefix}-gutter-sash-l"),
+            SplitDragEdge::Left,
+        ))
+        .child(make_edge_sash(
+            format!("{id_prefix}-gutter-sash-r"),
+            SplitDragEdge::Right,
+        ));
 
     let ls_for_center = left_scroll.clone();
     let rs_for_center = right_scroll.clone();
     let diff_for_center = diff.clone();
+    let plan_for_center = right_plan.clone();
     center_gutter = center_gutter.on_scroll(move |ev: &ScrollEvent, window, _cx| {
         let delta_y: f32 = ev.delta.pixel_delta(px(line_height)).y.into();
         let next_ly = read_scroll_y(&ls_for_center) + delta_y;
         set_scroll_y(&ls_for_center, next_ly);
-        sync_opposite_scroll(&ls_for_center, &rs_for_center, &diff_for_center, line_height, true);
+        sync_opposite_scroll(
+            &ls_for_center,
+            &rs_for_center,
+            &diff_for_center,
+            &plan_for_center,
+            line_height,
+            true,
+        );
         window.refresh();
     });
 
     if on_toggle_hunk_commit.is_some() || on_revert_hunk.is_some() {
         for hunk in loaded.hunks_arc.iter() {
             let l_top = hunk.left_side_rows.start as f32 * line_height + left_y_now;
-            let r_top = hunk.right_side_rows.start as f32 * line_height + right_y_now;
+            let r_top = right_plan.map_orig_boundary_to_display(hunk.right_side_rows.start)
+                * line_height
+                + right_y_now;
             let anchor_y = if hunk.left_side_rows.is_empty() {
                 r_top
             } else {
@@ -1441,13 +2169,27 @@ fn render_jetbrains_dual_pane(
         }
     }
 
-    div()
+    let mut container = div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .flex_col()
-        .child(rev_header)
+        .child(rev_header);
+
+    if let Some(rev) = review
+        && (!right_plan.file_level_comments.is_empty() || right_plan.file_level_draft.is_some())
+    {
+        container = container.child(render_file_level_review_strip(
+            id_prefix,
+            &right_plan.file_level_comments,
+            right_plan.file_level_draft.as_ref(),
+            rev,
+            &theme,
+        ));
+    }
+
+    container
         .child(
             div()
                 .flex_1()
@@ -1684,14 +2426,16 @@ fn render_side_row(
     active_hunk: Option<usize>,
     caret: Option<TextPos>,
     selection: Option<(TextPos, TextPos)>,
-    pane_origin_x: &Rc<Cell<f32>>,
+    pane_rect: &Rc<Cell<PaneRect>>,
     blame_enabled: bool,
     blame_loading: bool,
     blame_lines: Option<&[BlameLine]>,
     blame_time_bounds: (i64, i64),
     on_click_blame: Option<&BlameClickCallback>,
     on_mouse_down: Option<&CodeMouseDownCallback>,
-    on_mouse_drag: Option<&CodeMouseDragCallback>,
+    on_start_line_comment: Option<&ReviewLineCallback>,
+    has_review_comment: bool,
+    in_review_draft: bool,
     query_lower: &str,
     active_search_hit: Option<&SearchHit>,
     theme: &JetBrainsDarkTheme,
@@ -1757,6 +2501,11 @@ fn render_side_row(
                 None
             };
 
+            let row_group: Option<SharedString> = if is_right && on_start_line_comment.is_some() {
+                Some(SharedString::from(format!("{id_prefix}-rrow-{row_idx}")))
+            } else {
+                None
+            };
             let mut el = render_code_cell(
                 cell,
                 is_right,
@@ -1767,6 +2516,10 @@ fn render_side_row(
                 caret_col,
                 line_sel.as_ref(),
                 blame_el,
+                row_group.clone(),
+                on_start_line_comment,
+                has_review_comment,
+                in_review_draft,
                 query_lower,
                 active_range,
                 theme,
@@ -1775,14 +2528,14 @@ fn render_side_row(
             if let Some(line_idx) = cell.line_index {
                 el = el.cursor(CursorStyle::IBeam);
                 if let Some(md_cb) = on_mouse_down.cloned() {
-                    let ox_cell = pane_origin_x.clone();
+                    let rect_cell = pane_rect.clone();
                     let line_txt = cell.text.clone();
                     el = el.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                         let col = col_for_window_x(
                             window,
                             &line_txt,
                             font_size,
-                            ox_cell.get(),
+                            rect_cell.get().x,
                             is_right,
                             blame_enabled,
                             ev.position.x,
@@ -1797,24 +2550,6 @@ fn render_side_row(
                             cx,
                         );
                         cx.stop_propagation();
-                    });
-                }
-                if let Some(drag_cb) = on_mouse_drag.cloned() {
-                    let ox_cell = pane_origin_x.clone();
-                    let line_txt = cell.text.clone();
-                    el = el.on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
-                        if ev.pressed_button == Some(MouseButton::Left) {
-                            let col = col_for_window_x(
-                                window,
-                                &line_txt,
-                                font_size,
-                                ox_cell.get(),
-                                is_right,
-                                blame_enabled,
-                                ev.position.x,
-                            );
-                            drag_cb(is_right, line_idx, col, window, cx);
-                        }
                     });
                 }
             }
@@ -1836,7 +2571,11 @@ fn render_side_row(
                 el = el.border_b_1().border_color(c);
             }
 
-            el.into_any_element()
+            if let Some(grp) = row_group {
+                el.id(grp.clone()).group(grp).into_any_element()
+            } else {
+                el.into_any_element()
+            }
         }
     }
 }
@@ -1852,6 +2591,10 @@ fn render_code_cell(
     caret_col: Option<usize>,
     line_sel: Option<&crate::code_editor::LineSelection>,
     blame_el: Option<AnyElement>,
+    row_group: Option<SharedString>,
+    on_start_line_comment: Option<&ReviewLineCallback>,
+    has_review_comment: bool,
+    in_review_draft: bool,
     query_lower: &str,
     active_search_range: Option<&Range<usize>>,
     theme: &JetBrainsDarkTheme,
@@ -1884,7 +2627,11 @@ fn render_code_cell(
 
     let line_no_text = cell.line_no.map(|n| n.to_string()).unwrap_or_default();
 
-    let gutter_bar_color = if is_caret_line {
+    let gutter_bar_color = if in_review_draft {
+        theme.border_focus
+    } else if has_review_comment {
+        theme.border_focus.opacity(0.85)
+    } else if is_caret_line {
         theme.border_focus
     } else if is_active_hunk && gutter_accent.is_some() {
         theme.diff_active_hunk_border
@@ -1988,12 +2735,15 @@ fn render_code_cell(
         .flex_shrink_0()
         .bg(gutter_bar_color);
 
-    let line_num_col = div()
+    let mut line_num_col = div()
+        .relative()
         .w(px(metrics::LINE_NUMBER_WIDTH - 3.0))
         .h_full()
         .flex_shrink_0()
         .pr(px(8.0))
-        .bg(if is_caret_line {
+        .bg(if in_review_draft {
+            theme.list_selected.opacity(0.65)
+        } else if is_caret_line {
             theme.caret_line_bg
         } else {
             theme.editor_bg
@@ -2003,7 +2753,9 @@ fn render_code_cell(
         .justify_end()
         .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
         .text_size(px((font_size - 1.0).max(10.0)))
-        .text_color(if is_caret_line {
+        .text_color(if in_review_draft || has_review_comment {
+            theme.border_focus
+        } else if is_caret_line {
             theme.text_bright
         } else if is_active_hunk {
             theme.line_number_active
@@ -2011,6 +2763,51 @@ fn render_code_cell(
             theme.line_number
         })
         .child(line_no_text);
+
+    // AI Sparkles hover button in the right-pane line-number gutter to add an inline AI review note
+    if is_right
+        && let (Some(ln), Some(grp), Some(cb)) = (cell.line_no, row_group, on_start_line_comment)
+    {
+        let cb_clone = cb.clone();
+        let btn_top = ((line_height - 17.0) * 0.5).max(1.0);
+        line_num_col = line_num_col.child(
+            div()
+                .id(SharedString::from(format!("rev-plus-{grp}")))
+                .absolute()
+                .left(px(2.0))
+                .top(px(btn_top))
+                .w(px(17.0))
+                .h(px(17.0))
+                .rounded(px(4.5))
+                .bg(theme.button_primary)
+                .hover(|s| s.bg(theme.button_primary_hover))
+                .opacity(0.0)
+                .group_hover(grp, |s| s.opacity(1.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(move |_, cx| {
+                    cx.new(move |_| {
+                        crate::ui_helpers::GittyTooltip::new(
+                            format!("Add AI review note on L{ln}"),
+                            None,
+                        )
+                    })
+                    .into()
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cb_clone(ln, window, cx);
+                    cx.stop_propagation();
+                })
+                .child(
+                    svg()
+                        .data(icons::SPARKLES)
+                        .size(px(11.5))
+                        .text_color(gpui::white()),
+                ),
+        );
+    }
 
     let mut row = div()
         .h(px(line_height))
@@ -2050,6 +2847,7 @@ fn render_unified_list(
     blame_lines: Option<Arc<Vec<BlameLine>>>,
     search_query: &str,
     active_search_hit: Option<&SearchHit>,
+    review: Option<&DiffReviewProps<'_>>,
     theme: JetBrainsDarkTheme,
     on_expand_fold: IndexCallback,
     on_click_blame_commit: Option<BlameClickCallback>,
@@ -2057,16 +2855,36 @@ fn render_unified_list(
     let diff = loaded.diff.clone();
     let left_hl = loaded.left_highlights.clone();
     let right_hl = loaded.right_highlights.clone();
-    let row_count = diff.unified_rows.len();
+    let row_line_nos: Vec<Option<usize>> = diff
+        .unified_rows
+        .iter()
+        .map(|r| match r {
+            UnifiedRow::Line { new_line_no, .. } => *new_line_no,
+            UnifiedRow::Folded { .. } => None,
+        })
+        .collect();
+    let plan = Arc::new(match review {
+        Some(rev) => InlineDisplayPlan::build(&row_line_nos, rev.comments, rev.draft, line_height),
+        None => InlineDisplayPlan::passthrough(diff.unified_rows.len()),
+    });
+    let display_count = plan.items.len();
     let query_lower = search_query.trim().to_lowercase();
     let active_hit = active_search_hit.cloned();
     let pfx_owned = id_prefix.to_string();
     let u_blame_bounds = blame_time_bounds(blame_lines.as_deref().map(Vec::as_slice));
+    let on_line_comment = review.map(|r| r.on_start_line_comment.clone());
+    let plan_list = plan.clone();
 
     let list_id = SharedString::from(format!("{id_prefix}-unified-list"));
-    let list = uniform_list(list_id, row_count, move |range, _window, _cx| {
+    let list = uniform_list(list_id, display_count, move |range, _window, _cx| {
         range
-            .map(|row_idx| {
+            .map(|disp_idx| match plan_list.items[disp_idx] {
+                DisplayRowItem::Spacer => div()
+                    .h(px(line_height))
+                    .w_full()
+                    .bg(theme.editor_bg)
+                    .into_any_element(),
+                DisplayRowItem::Code(row_idx) => {
                 let row = &diff.unified_rows[row_idx];
                 match row {
                     UnifiedRow::Folded {
@@ -2107,6 +2925,10 @@ fn render_unified_list(
                         hunk_id,
                     } => {
                         let is_active = hunk_id.is_some() && *hunk_id == active_hunk;
+                        let has_comment = new_line_no
+                            .is_some_and(|ln| plan_list.commented_lines.contains(&ln));
+                        let in_draft =
+                            new_line_no.is_some_and(|ln| plan_list.draft_lines.contains(&ln));
                         let (bg, word_bg, prefix, prefix_fg) = match kind {
                             UnifiedLineKind::Context => {
                                 (theme.editor_bg, None, " ", theme.text_muted)
@@ -2153,6 +2975,75 @@ fn render_unified_list(
                             &theme,
                         );
 
+                        let row_group: Option<SharedString> =
+                            if new_line_no.is_some() && on_line_comment.is_some() {
+                                Some(SharedString::from(format!("{pfx_owned}-urow-{row_idx}")))
+                            } else {
+                                None
+                            };
+
+                        let mut new_num_col = div()
+                            .relative()
+                            .w(px(42.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .pr(px(6.0))
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .bg(if in_draft {
+                                theme.list_selected.opacity(0.65)
+                            } else {
+                                theme.editor_bg
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
+                            .text_size(px((font_size - 1.0).max(10.0)))
+                            .text_color(if has_comment || in_draft {
+                                theme.border_focus
+                            } else if is_active {
+                                theme.line_number_active
+                            } else {
+                                theme.line_number
+                            })
+                            .child(new_line_no.map(|n| n.to_string()).unwrap_or_default());
+
+                        if let (Some(ln), Some(grp), Some(cb)) =
+                            (*new_line_no, row_group.clone(), on_line_comment.as_ref())
+                        {
+                            let cb_clone = cb.clone();
+                            let btn_top = ((line_height - 16.0) * 0.5).max(1.0);
+                            new_num_col = new_num_col.child(
+                                div()
+                                    .id(SharedString::from(format!("urev-plus-{grp}")))
+                                    .absolute()
+                                    .left(px(2.0))
+                                    .top(px(btn_top))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.button_primary)
+                                    .hover(|s| s.bg(theme.button_primary_hover))
+                                    .opacity(0.0)
+                                    .group_hover(grp, |s| s.opacity(1.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cb_clone(ln, window, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(icons::SPARKLES)
+                                            .size(px(11.5))
+                                            .text_color(gpui::white()),
+                                    ),
+                            );
+                        }
+
                         let mut urow = div()
                             .h(px(line_height))
                             .w_full()
@@ -2179,27 +3070,7 @@ fn render_unified_list(
                                     })
                                     .child(old_line_no.map(|n| n.to_string()).unwrap_or_default()),
                             )
-                            .child(
-                                div()
-                                    .w(px(42.0))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .pr(px(6.0))
-                                    .border_r_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.editor_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
-                                    .text_size(px((font_size - 1.0).max(10.0)))
-                                    .text_color(if is_active {
-                                        theme.line_number_active
-                                    } else {
-                                        theme.line_number
-                                    })
-                                    .child(new_line_no.map(|n| n.to_string()).unwrap_or_default()),
-                            );
+                            .child(new_num_col);
 
                         if blame_enabled {
                             urow = urow.child(render_blame_gutter_cell(
@@ -2215,31 +3086,38 @@ fn render_unified_list(
                             ));
                         }
 
-                        urow.child(
-                            div()
-                                .w(px(18.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font(code_font(FontWeight::BOLD, FontStyle::Normal))
-                                .text_size(px(font_size))
-                                .text_color(prefix_fg)
-                                .child(prefix),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .pr(px(8.0))
-                                .text_size(px(font_size))
-                                .line_height(px(line_height))
-                                .child(StyledText::new(text.clone()).with_runs(runs)),
-                        )
-                        .into_any_element()
+                        let urow = urow
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font(code_font(FontWeight::BOLD, FontStyle::Normal))
+                                    .text_size(px(font_size))
+                                    .text_color(prefix_fg)
+                                    .child(prefix),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .pr(px(8.0))
+                                    .text_size(px(font_size))
+                                    .line_height(px(line_height))
+                                    .child(StyledText::new(text.clone()).with_runs(runs)),
+                            );
+
+                        if let Some(grp) = row_group {
+                            urow.id(grp.clone()).group(grp).into_any_element()
+                        } else {
+                            urow.into_any_element()
+                        }
                     }
+                }
                 }
             })
             .collect()
@@ -2247,7 +3125,729 @@ fn render_unified_list(
     .track_scroll(scroll_handle)
     .size_full();
 
-    div().flex_1().min_h_0().w_full().child(list).into_any_element()
+    let scroll_y_now = read_scroll_y(scroll_handle);
+    let mut list_wrap = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .on_scroll(|_ev: &ScrollEvent, window, _cx| {
+            window.refresh();
+        })
+        .child(list);
+
+    if let Some(rev) = review {
+        let sh_card = scroll_handle.clone();
+        let on_card_scroll: CardScrollCallback =
+            Rc::new(move |ev: &ScrollEvent, window: &mut Window, _cx: &mut App| {
+                let delta_y: f32 = ev.delta.pixel_delta(px(line_height)).y.into();
+                let next_y = read_scroll_y(&sh_card) + delta_y;
+                set_scroll_y(&sh_card, next_y);
+                window.refresh();
+            });
+        for (card_idx, card) in plan.cards.iter().enumerate() {
+            let top_y = card.display_row_start as f32 * line_height + scroll_y_now;
+            let card_h = card.slot_count as f32 * line_height;
+            if top_y + card_h < -80.0 || top_y > 2400.0 {
+                continue;
+            }
+            list_wrap = list_wrap.child(render_positioned_review_card(
+                id_prefix,
+                card_idx,
+                top_y,
+                card_h,
+                &card.kind,
+                rev,
+                on_card_scroll.clone(),
+                &theme,
+            ));
+        }
+    }
+
+    let mut container = div().flex_1().min_h_0().w_full().flex().flex_col();
+    if let Some(rev) = review
+        && (!plan.file_level_comments.is_empty() || plan.file_level_draft.is_some())
+    {
+        container = container.child(render_file_level_review_strip(
+            id_prefix,
+            &plan.file_level_comments,
+            plan.file_level_draft.as_ref(),
+            rev,
+            &theme,
+        ));
+    }
+    container.child(list_wrap).into_any_element()
+}
+
+fn render_file_level_review_strip(
+    id_prefix: &str,
+    comments: &[ReviewComment],
+    draft: Option<&ReviewDraft>,
+    review: &DiffReviewProps<'_>,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let mut strip = div()
+        .w_full()
+        .flex_shrink_0()
+        .bg(theme.panel_bg)
+        .border_b_1()
+        .border_color(theme.border)
+        .px(px(12.0))
+        .py(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    for (idx, c) in comments.iter().enumerate() {
+        strip = strip.child(render_saved_review_card_inner(
+            &format!("{id_prefix}-frev-{idx}"),
+            c,
+            review,
+            theme,
+        ));
+    }
+    if let Some(d) = draft {
+        strip = strip.child(render_review_composer_inner(
+            &format!("{id_prefix}-frev-draft"),
+            d,
+            review,
+            theme,
+        ));
+    }
+    strip.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_positioned_review_card(
+    id_prefix: &str,
+    card_idx: usize,
+    top_y: f32,
+    card_h: f32,
+    kind: &PositionedCardKind,
+    review: &DiffReviewProps<'_>,
+    on_scroll_forward: CardScrollCallback,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let inner = match kind {
+        PositionedCardKind::Saved(c) => render_saved_review_card_inner(
+            &format!("{id_prefix}-irev-{card_idx}"),
+            c,
+            review,
+            theme,
+        ),
+        PositionedCardKind::Draft(d) => render_review_composer_inner(
+            &format!("{id_prefix}-idraft-{card_idx}"),
+            d,
+            review,
+            theme,
+        ),
+    };
+
+    div()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .top(px(top_y))
+        .h(px(card_h))
+        .pl(px(metrics::LINE_NUMBER_WIDTH + 8.0))
+        .pr(px(16.0))
+        .py(px(4.0))
+        .flex()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_scroll(move |ev: &ScrollEvent, window, cx| {
+            on_scroll_forward(ev, window, cx);
+            cx.stop_propagation();
+        })
+        .child(inner)
+        .into_any_element()
+}
+
+fn render_saved_review_card_inner(
+    id_base: &str,
+    comment: &ReviewComment,
+    review: &DiffReviewProps<'_>,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let is_resolved = comment.status == ReviewStatus::Resolved;
+    let is_updated = comment.status == ReviewStatus::Updated;
+    let anchor_label = comment.anchor.short_label();
+
+    // Auto-collapsed sleek 1-line confirmation bar when AI has modified the anchored lines
+    if comment.is_collapsed_bar() {
+        let expand_cb = review.on_toggle_expand.clone();
+        let dismiss_cb = review.on_delete_comment.clone();
+        let id_exp = comment.id.clone();
+        let id_dis = comment.id.clone();
+        let preview = comment.body.lines().next().unwrap_or("").to_string();
+
+        return div()
+            .id(SharedString::from(format!("{id_base}-updated-bar")))
+            .w_full()
+            .max_w(px(500.0))
+            .h(px(30.0))
+            .rounded(px(7.0))
+            .bg(if theme.is_dark {
+                gpui::rgb(0x162d23)
+            } else {
+                gpui::rgb(0xe8f8ee)
+            })
+            .border_1()
+            .border_color(theme.git_added.opacity(0.60))
+            .shadow_sm()
+            .pl(px(5.0))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .w(px(3.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(theme.git_added),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                svg()
+                                    .data(icons::SPARKLES)
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.git_added),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font(code_font(FontWeight::MEDIUM, FontStyle::Normal))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(anchor_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.git_added.opacity(0.18))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.git_added)
+                                    .child("Updated"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(preview),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_base}-expand")))
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.5))
+                                    .hover(|s| s.bg(theme.button_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        expand_cb(id_exp.clone(), window, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .child("Expand"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_base}-dismiss")))
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.5))
+                                    .bg(theme.git_added.opacity(0.16))
+                                    .hover(|s| s.bg(theme.git_added.opacity(0.28)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.git_added)
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| {
+                                            crate::ui_helpers::GittyTooltip::new(
+                                                "Confirm fix & dismiss note",
+                                                None,
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        dismiss_cb(id_dis.clone(), window, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(icons::CHECK)
+                                            .size(px(11.0))
+                                            .text_color(theme.git_added),
+                                    )
+                                    .child("Dismiss"),
+                            ),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let (accent, badge_bg, badge_fg) = match comment.status {
+        ReviewStatus::Pending => (
+            theme.border_focus,
+            theme.border_focus.opacity(0.15),
+            theme.border_focus,
+        ),
+        ReviewStatus::Copied => (
+            theme.text_muted,
+            theme.surface_elevated,
+            theme.text_secondary,
+        ),
+        ReviewStatus::Updated | ReviewStatus::Resolved => (
+            theme.git_added,
+            theme.git_added.opacity(0.15),
+            theme.git_added,
+        ),
+    };
+
+    let edit_cb = review.on_edit_comment.clone();
+    let expand_cb = review.on_toggle_expand.clone();
+    let resolve_cb = review.on_toggle_resolve.clone();
+    let delete_cb = review.on_delete_comment.clone();
+    let id_edit = comment.id.clone();
+    let id_col = comment.id.clone();
+    let id_res = comment.id.clone();
+    let id_del = comment.id.clone();
+
+    let (card_bg, card_border) = match comment.status {
+        ReviewStatus::Pending => {
+            if theme.is_dark {
+                (gpui::rgb(0x1c2538).into(), theme.border_focus.opacity(0.62))
+            } else {
+                (gpui::rgb(0xf2f7ff).into(), gpui::rgb(0x9bc0fa).into())
+            }
+        }
+        ReviewStatus::Copied => {
+            if theme.is_dark {
+                (gpui::rgb(0x1d212d).into(), theme.border_strong)
+            } else {
+                (gpui::rgb(0xf4f6fa).into(), theme.border_strong)
+            }
+        }
+        ReviewStatus::Updated => {
+            if theme.is_dark {
+                (gpui::rgb(0x162d23).into(), theme.git_added.opacity(0.60))
+            } else {
+                (gpui::rgb(0xe8f8ee).into(), theme.git_added.opacity(0.55))
+            }
+        }
+        ReviewStatus::Resolved => (theme.panel_bg.opacity(0.75), theme.border),
+    };
+
+    div()
+        .w_full()
+        .max_w(px(500.0))
+        .rounded(px(8.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .shadow_sm()
+        .pl(px(5.0))
+        .flex()
+        .items_stretch()
+        .child(
+            div()
+                .w(px(3.0))
+                .my(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    svg()
+                                        .data(icons::SPARKLES)
+                                        .size(px(12.5))
+                                        .text_color(accent),
+                                )
+                                .child(
+                                    div()
+                                        .font(code_font(FontWeight::MEDIUM, FontStyle::Normal))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(anchor_label),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(badge_bg)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_fg)
+                                        .child(comment.status.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .when(is_updated, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("{id_base}-collapse")))
+                                            .h(px(20.0))
+                                            .px(px(5.0))
+                                            .rounded(px(4.5))
+                                            .hover(|s| s.bg(theme.button_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                                expand_cb(id_col.clone(), window, cx);
+                                                cx.stop_propagation();
+                                            })
+                                            .child("Collapse"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_base}-edit")))
+                                        .w(px(22.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(theme.button_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|_, cx| {
+                                            cx.new(|_| {
+                                                crate::ui_helpers::GittyTooltip::new(
+                                                    "Edit Note",
+                                                    None,
+                                                )
+                                            })
+                                            .into()
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            edit_cb(id_edit.clone(), window, cx);
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(icons::EDIT)
+                                                .size(px(12.5))
+                                                .text_color(theme.text_secondary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_base}-res")))
+                                        .w(px(22.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(theme.button_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(move |_, cx| {
+                                            let lbl = if is_updated {
+                                                "Confirm fix & dismiss"
+                                            } else if is_resolved {
+                                                "Reopen Note"
+                                            } else {
+                                                "Mark Resolved"
+                                            };
+                                            cx.new(move |_| {
+                                                crate::ui_helpers::GittyTooltip::new(lbl, None)
+                                            })
+                                            .into()
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            resolve_cb(id_res.clone(), window, cx);
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(icons::CHECK)
+                                                .size(px(12.5))
+                                                .text_color(if is_resolved || is_updated {
+                                                    theme.git_added
+                                                } else {
+                                                    theme.text_secondary
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_base}-del")))
+                                        .w(px(22.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(theme.button_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|_, cx| {
+                                            cx.new(|_| {
+                                                crate::ui_helpers::GittyTooltip::new(
+                                                    "Delete Note",
+                                                    None,
+                                                )
+                                            })
+                                            .into()
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            delete_cb(id_del.clone(), window, cx);
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            svg()
+                                                .data(icons::TRASH)
+                                                .size(px(12.5))
+                                                .text_color(theme.text_secondary),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(if is_resolved {
+                            theme.text_muted
+                        } else if comment.status == ReviewStatus::Pending {
+                            theme.text_bright
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(comment.body.clone()),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_review_composer_inner(
+    id_base: &str,
+    draft: &ReviewDraft,
+    review: &DiffReviewProps<'_>,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let on_save = review.on_save_draft.clone();
+    let on_cancel = review.on_cancel_draft.clone();
+    let on_cancel_x = review.on_cancel_draft.clone();
+    let title = if draft.editing_id.is_some() {
+        format!("Edit AI review note · {}", draft.anchor.short_label())
+    } else {
+        format!("AI review note · {}", draft.anchor.short_label())
+    };
+    let save_hint = if cfg!(target_os = "macos") {
+        "⌘↵ Save · Esc Cancel"
+    } else {
+        "Ctrl+↵ Save · Esc Cancel"
+    };
+
+    div()
+        .w_full()
+        .max_w(px(480.0))
+        .rounded(px(8.0))
+        .bg(if theme.is_dark {
+            gpui::rgb(0x1e283d)
+        } else {
+            gpui::rgb(0xf2f7ff)
+        })
+        .border_1()
+        .border_color(theme.border_focus)
+        .shadow_md()
+        .px(px(10.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg()
+                                .data(icons::SPARKLES)
+                                .size(px(13.0))
+                                .text_color(theme.border_focus),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_bright)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_base}-close")))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(theme.button_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            on_cancel_x(window, cx);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            svg()
+                                .data(icons::CLOSE)
+                                .size(px(11.5))
+                                .text_color(theme.text_muted),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .rounded(px(6.0))
+                .bg(theme.input_bg)
+                .border_1()
+                .border_color(theme.border_strong)
+                .overflow_hidden()
+                .child(review.input.clone()),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(save_hint),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_base}-cancel")))
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(theme.button_bg)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(|s| s.bg(theme.button_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    on_cancel(window, cx);
+                                    cx.stop_propagation();
+                                })
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_base}-save")))
+                                .h(px(24.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(theme.button_primary)
+                                .hover(|s| s.bg(theme.button_primary_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(gpui::white())
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    on_save(window, cx);
+                                    cx.stop_propagation();
+                                })
+                                .child("Save"),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 /// Compute all search hits across the currently loaded diff (Side-by-Side continuous panes or Unified).
@@ -2662,4 +4262,103 @@ fn render_binary_preview_pane(
                 .child(actions),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_line(line_idx: usize, text: &str) -> SideRow {
+        SideRow::Line {
+            cell: DiffCell {
+                line_no: Some(line_idx + 1),
+                line_index: Some(line_idx),
+                text: text.to_string(),
+                kind: CellKind::Unchanged,
+                word_highlights: Vec::new(),
+            },
+            hunk_id: None,
+            marker_before: None,
+            marker_after: None,
+        }
+    }
+
+    #[test]
+    fn spacer_rows_resolve_to_preceding_code_row() {
+        let items = vec![
+            DisplayRowItem::Code(0),
+            DisplayRowItem::Code(1),
+            DisplayRowItem::Spacer,
+            DisplayRowItem::Spacer,
+            DisplayRowItem::Code(2),
+        ];
+        assert_eq!(resolve_display_row_to_orig(&items, 0), Some(0));
+        assert_eq!(resolve_display_row_to_orig(&items, 2), Some(1));
+        assert_eq!(resolve_display_row_to_orig(&items, 3), Some(1));
+        assert_eq!(resolve_display_row_to_orig(&items, 4), Some(2));
+        assert_eq!(resolve_display_row_to_orig(&items, 99), Some(2));
+    }
+
+    #[test]
+    fn folded_row_resolves_to_nearest_code_cell() {
+        let rows = vec![
+            mk_line(0, "fn main() {"),
+            SideRow::Folded {
+                fold_id: 1,
+                hidden_count: 10,
+            },
+            mk_line(11, "}"),
+        ];
+        assert_eq!(nearest_code_cell(&rows, 0), Some((0, "fn main() {")));
+        assert_eq!(nearest_code_cell(&rows, 1), Some((0, "fn main() {")));
+        assert_eq!(nearest_code_cell(&rows, 2), Some((11, "}")));
+    }
+
+    #[test]
+    fn split_ratio_maps_and_clamps_window_x() {
+        let cache = DiffPaneLayoutCache::default();
+        let gutter = metrics::CENTER_GUTTER_WIDTH;
+        cache.left_rect.set(PaneRect {
+            x: 200.0,
+            y: 100.0,
+            width: 480.0,
+            height: 600.0,
+        });
+        cache.right_rect.set(PaneRect {
+            x: 200.0 + 480.0 + gutter,
+            y: 100.0,
+            width: 480.0,
+            height: 600.0,
+        });
+        // Exact left border line -> 0.50 (zero jump)
+        let left_edge_x = 200.0 + 480.0;
+        let mid_l = cache
+            .compute_split_ratio(SplitDragEdge::Left, px(left_edge_x))
+            .unwrap();
+        assert!((mid_l - 0.5).abs() < 1e-4);
+        // Exact right border line -> 0.50 (zero jump)
+        let right_edge_x = 200.0 + 480.0 + gutter;
+        let mid_r = cache
+            .compute_split_ratio(SplitDragEdge::Right, px(right_edge_x))
+            .unwrap();
+        assert!((mid_r - 0.5).abs() < 1e-4);
+        // Dragging far left clamps to 0.20
+        assert!(
+            (cache
+                .compute_split_ratio(SplitDragEdge::Left, px(100.0))
+                .unwrap()
+                - 0.20)
+                .abs()
+                < 1e-4
+        );
+        // Dragging far right clamps to 0.80
+        assert!(
+            (cache
+                .compute_split_ratio(SplitDragEdge::Right, px(2000.0))
+                .unwrap()
+                - 0.80)
+                .abs()
+                < 1e-4
+        );
+    }
 }

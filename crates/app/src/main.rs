@@ -8,6 +8,7 @@ mod code_editor;
 mod diff_pane;
 mod ipc;
 mod log_pane;
+mod review;
 mod text_input;
 mod ui_helpers;
 mod updater;
@@ -23,10 +24,11 @@ use gpui::{
 use jetdiff_theme::register_embedded_fonts;
 
 use crate::app_view::{
-    ActiveView, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage, JetDiffApp,
-    LaunchOptions, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction, RefreshRepo,
-    RollbackSelected, SaveInlineEdits, SwitchToCommit, SwitchToLog, ThemePreference, ToggleFind,
-    ToggleMaximizeDiff, UndoAction, ZoomIn, ZoomOut, ZoomReset, normalize_optional_initial_path,
+    ActiveView, AddReviewComment, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage,
+    JetDiffApp, LaunchOptions, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction,
+    RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry, SwitchToCommit,
+    SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction, ZoomIn, ZoomOut,
+    ZoomReset, load_saved_window_geometry, normalize_optional_initial_path,
 };
 #[cfg(target_os = "macos")]
 use crate::app_view::{HideApp, MinimizeWindow};
@@ -108,6 +110,7 @@ fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
             initial_blame,
             initial_stash,
             initial_theme,
+            persist_window_geometry: snapshot_out.is_none(),
         },
         isolated,
         snapshot_out,
@@ -124,6 +127,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-k", FocusCommitMessage, None),
         KeyBinding::new("cmd-enter", ExecuteCommit, None),
         KeyBinding::new("cmd-f", ToggleFind, None),
+        KeyBinding::new("cmd-shift-c", AddReviewComment, None),
         KeyBinding::new("escape", EscapeAction, None),
         KeyBinding::new("cmd-1", SwitchToCommit, None),
         KeyBinding::new("cmd-2", SwitchToLog, None),
@@ -153,6 +157,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-k", FocusCommitMessage, None),
         KeyBinding::new("ctrl-enter", ExecuteCommit, None),
         KeyBinding::new("ctrl-f", ToggleFind, None),
+        KeyBinding::new("ctrl-shift-c", AddReviewComment, None),
         KeyBinding::new("escape", EscapeAction, None),
         KeyBinding::new("ctrl-1", SwitchToCommit, None),
         KeyBinding::new("ctrl-2", SwitchToLog, None),
@@ -204,7 +209,21 @@ fn main() {
 
             bind_jetbrains_shortcuts(cx);
 
-            let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
+            let geom = if snapshot_out.is_some() {
+                SavedWindowGeometry {
+                    width: 1420.0,
+                    height: 880.0,
+                    maximized: false,
+                }
+            } else {
+                load_saved_window_geometry()
+            };
+            let bounds = Bounds::centered(None, size(px(geom.width), px(geom.height)), cx);
+            let window_bounds = if geom.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let opts = launch_opts.clone();
             let titlebar = {
                 #[cfg(target_os = "macos")]
@@ -226,7 +245,7 @@ fn main() {
             };
             let opening = cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     titlebar,
                     focus: true,
                     show: true,

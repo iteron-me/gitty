@@ -1,9 +1,7 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command;
-use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -35,11 +33,17 @@ use crate::code_editor::{
     word_range_at,
 };
 use crate::diff_pane::{
-    DiffCallbacks, DiffRenderProps, DiffViewMode, LoadedDiff, SearchHit, compute_search_hits,
-    render_diff_pane,
+    DiffCallbacks, DiffPaneLayoutCache, DiffRenderProps, DiffReviewProps, DiffViewMode, LoadedDiff,
+    SearchHit, SplitDragEdge, compute_search_hits, render_diff_pane,
+    side_by_side_display_row_for_line,
 };
 use crate::log_pane::{
     DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, render_log_view,
+};
+use crate::review::{
+    ReviewAnchor, ReviewComment, ReviewDraft, ReviewStatus, detect_updated_comments_for_file,
+    extract_code_snippet, format_review_prompt, load_reviews, prune_clean_file_comments,
+    save_reviews,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::ui_helpers::{
@@ -58,6 +62,7 @@ actions!(
         FocusCommitMessage,
         ExecuteCommit,
         ToggleFind,
+        AddReviewComment,
         EscapeAction,
         SwitchToCommit,
         SwitchToLog,
@@ -156,6 +161,45 @@ impl ThemePreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavedWindowGeometry {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Default for SavedWindowGeometry {
+    fn default() -> Self {
+        Self {
+            width: 1600.0,
+            height: 980.0,
+            maximized: false,
+        }
+    }
+}
+
+impl SavedWindowGeometry {
+    pub fn clamped(width: f32, height: f32, maximized: bool) -> Self {
+        Self {
+            width: if width.is_finite() {
+                width.clamp(720.0, 3840.0).round()
+            } else {
+                1600.0
+            },
+            height: if height.is_finite() {
+                height.clamp(480.0, 2160.0).round()
+            } else {
+                980.0
+            },
+            maximized,
+        }
+    }
+}
+
+pub fn load_saved_window_geometry() -> SavedWindowGeometry {
+    load_gitty_config().2
+}
+
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
     pub initial_path: Option<PathBuf>,
@@ -165,6 +209,7 @@ pub struct LaunchOptions {
     pub initial_blame: bool,
     pub initial_stash: bool,
     pub initial_theme: Option<ThemePreference>,
+    pub persist_window_geometry: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -174,10 +219,16 @@ enum ConfirmAction {
         repo_root: PathBuf,
         file: ChangedFile,
     },
+    RollbackFiles {
+        items: Vec<(String, PathBuf, ChangedFile)>,
+    },
     DeleteFile {
         repo_rel: String,
         repo_root: PathBuf,
         file: ChangedFile,
+    },
+    DeleteFiles {
+        items: Vec<(String, PathBuf, ChangedFile)>,
     },
     DropStash {
         repo_root: PathBuf,
@@ -219,6 +270,9 @@ pub struct JetDiffApp {
     focus_handle: FocusHandle,
     theme: JetBrainsDarkTheme,
     theme_pref: ThemePreference,
+    window_geometry: SavedWindowGeometry,
+    persist_window_geometry: bool,
+    bounds_save_gen: u64,
     active_view: ActiveView,
 
     // Repositories, Recent Projects, Sub-Repositories & Worktrees
@@ -234,6 +288,14 @@ pub struct JetDiffApp {
     branch_filter_input: Entity<TextInput>,
     branch_new_input: Entity<TextInput>,
     branch_scroll: ScrollHandle,
+
+    // Inline Code Review Comments (Phase 1: annotate diff & send to Agent)
+    review_comments: Vec<ReviewComment>,
+    review_loaded_branch: Option<(PathBuf, String)>,
+    review_draft: Option<ReviewDraft>,
+    review_input: Entity<TextInput>,
+    review_popover_open: bool,
+    review_popover_scroll: ScrollHandle,
     /// Root repo (index 0) + all discovered Git submodules / nested `.git` sub-repositories.
     sub_repos: Vec<SubRepoInfo>,
     /// Changed files keyed by `repo_rel` (`""` for root repo, `"libs/im_sdk"` for sub-repo).
@@ -260,6 +322,8 @@ pub struct JetDiffApp {
     /// Per-file hunk selection override (present only when a subset of hunks is selected).
     partial_hunk_selections: HashMap<String, HashSet<usize>>,
     selected_file_path: Option<String>,
+    /// Multi-selected file keys in the left Changes tree (populated via Cmd/Ctrl+Click & Shift+Click).
+    selected_file_keys: HashSet<String>,
     sidebar_width: f32,
     dragging_sidebar: bool,
     file_tree_scroll: UniformListScrollHandle,
@@ -278,8 +342,7 @@ pub struct JetDiffApp {
     stash_diff_left_scroll: UniformListScrollHandle,
     stash_diff_right_scroll: UniformListScrollHandle,
     stash_diff_unified_scroll: UniformListScrollHandle,
-    stash_left_origin_x: Rc<Cell<f32>>,
-    stash_right_origin_x: Rc<Cell<f32>>,
+    stash_diff_layout: DiffPaneLayoutCache,
     stash_expanded_folds: HashSet<usize>,
     stash_active_hunk: Option<usize>,
 
@@ -320,10 +383,10 @@ pub struct JetDiffApp {
     code_editor: Option<CodeEditorBuffer>,
     readonly_selection: Option<ReadOnlySelection>,
     log_readonly_selection: Option<ReadOnlySelection>,
-    commit_left_origin_x: Rc<Cell<f32>>,
-    commit_right_origin_x: Rc<Cell<f32>>,
-    log_left_origin_x: Rc<Cell<f32>>,
-    log_right_origin_x: Rc<Cell<f32>>,
+    commit_diff_layout: DiffPaneLayoutCache,
+    log_diff_layout: DiffPaneLayoutCache,
+    diff_split_ratio: f32,
+    dragging_diff_split: Option<SplitDragEdge>,
     /// Undo stack for instant one-click hunk reverts: `(repo_root, file_key, rel_path, previous_disk_text)`.
     hunk_revert_undo: Vec<(PathBuf, String, String, String)>,
     cli_installed: bool,
@@ -419,8 +482,12 @@ impl JetDiffApp {
         let log_path_input = cx.new(|cx| TextInput::new("Filter by path…", false, cx));
         let branch_filter_input = cx.new(|cx| TextInput::new("Filter branches…", false, cx));
         let branch_new_input = cx.new(|cx| TextInput::new("New branch name…", false, cx));
+        let review_input = cx.new(|cx| {
+            TextInput::new("Write a review comment for your AI agent…", true, cx)
+                .with_borderless(true)
+        });
 
-        let (saved_theme_pref, saved_recent_repos) = load_gitty_config();
+        let (saved_theme_pref, saved_recent_repos, saved_window_geometry) = load_gitty_config();
         let theme_pref = opts.initial_theme.unwrap_or(saved_theme_pref);
         let initial_is_dark = theme_pref.resolve_is_dark(window.appearance());
         JetBrainsDarkTheme::set_active_dark(initial_is_dark);
@@ -431,6 +498,11 @@ impl JetDiffApp {
         // Automatically follow macOS Light/Dark system appearance when in System Auto mode
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             this.sync_theme_with_window(window, cx);
+        }));
+
+        // Remember the user's preferred window size & maximized state (debounced 300ms)
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
         }));
 
         // Automatically refresh repo status & diff whenever user switches back to Gitty
@@ -557,6 +629,20 @@ impl JetDiffApp {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &review_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => {
+                    this.save_review_draft(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.cancel_review_draft(window, cx);
+                }
+                TextInputEvent::Changed => cx.notify(),
+            },
+        ));
+
         let focus_handle = cx.focus_handle();
         let right_editor_focus = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -565,6 +651,9 @@ impl JetDiffApp {
             focus_handle,
             theme: initial_theme,
             theme_pref,
+            window_geometry: saved_window_geometry,
+            persist_window_geometry: opts.persist_window_geometry,
+            bounds_save_gen: 0,
             active_view: opts.initial_view,
             repo_root: None,
             recent_repos: saved_recent_repos,
@@ -578,6 +667,12 @@ impl JetDiffApp {
             branch_filter_input,
             branch_new_input,
             branch_scroll: ScrollHandle::new(),
+            review_comments: Vec::new(),
+            review_loaded_branch: None,
+            review_draft: None,
+            review_input,
+            review_popover_open: false,
+            review_popover_scroll: ScrollHandle::new(),
             sub_repos: Vec::new(),
             sub_repo_files: HashMap::new(),
             sub_repo_trees: HashMap::new(),
@@ -600,6 +695,7 @@ impl JetDiffApp {
             checked_files: HashSet::new(),
             partial_hunk_selections: HashMap::new(),
             selected_file_path: None,
+            selected_file_keys: HashSet::new(),
             sidebar_width: metrics::DEFAULT_SIDEBAR_WIDTH,
             dragging_sidebar: false,
             file_tree_scroll: UniformListScrollHandle::new(),
@@ -616,8 +712,7 @@ impl JetDiffApp {
             stash_diff_left_scroll: UniformListScrollHandle::new(),
             stash_diff_right_scroll: UniformListScrollHandle::new(),
             stash_diff_unified_scroll: UniformListScrollHandle::new(),
-            stash_left_origin_x: Rc::new(Cell::new(0.0)),
-            stash_right_origin_x: Rc::new(Cell::new(0.0)),
+            stash_diff_layout: DiffPaneLayoutCache::default(),
             stash_expanded_folds: HashSet::new(),
             stash_active_hunk: None,
             blame_enabled: opts.initial_blame,
@@ -650,10 +745,10 @@ impl JetDiffApp {
             code_editor: None,
             readonly_selection: None,
             log_readonly_selection: None,
-            commit_left_origin_x: Rc::new(Cell::new(0.0)),
-            commit_right_origin_x: Rc::new(Cell::new(0.0)),
-            log_left_origin_x: Rc::new(Cell::new(0.0)),
-            log_right_origin_x: Rc::new(Cell::new(0.0)),
+            commit_diff_layout: DiffPaneLayoutCache::default(),
+            log_diff_layout: DiffPaneLayoutCache::default(),
+            diff_split_ratio: 0.5,
+            dragging_diff_split: None,
             hunk_revert_undo: Vec::new(),
             cli_installed: is_gitty_cli_installed(),
             update_state: UpdateState::Idle,
@@ -793,12 +888,47 @@ impl JetDiffApp {
         }
     }
 
+    fn on_window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.persist_window_geometry {
+            return;
+        }
+        let maximized = window.is_maximized();
+        let vp = window.viewport_size();
+        let w: f32 = vp.width.into();
+        let h: f32 = vp.height.into();
+        let next = if maximized {
+            SavedWindowGeometry {
+                maximized: true,
+                ..self.window_geometry
+            }
+        } else {
+            SavedWindowGeometry::clamped(w, h, false)
+        };
+        if next == self.window_geometry {
+            return;
+        }
+        self.window_geometry = next;
+        self.bounds_save_gen = self.bounds_save_gen.wrapping_add(1);
+        let epoch = self.bounds_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |app, _| {
+                if app.bounds_save_gen == epoch {
+                    save_gitty_config(app.theme_pref, &app.recent_repos, app.window_geometry);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn cycle_theme_preference(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.theme_pref = self.theme_pref.next();
         let is_dark = self.theme_pref.resolve_is_dark(window.appearance());
         JetBrainsDarkTheme::set_active_dark(is_dark);
         self.theme = JetBrainsDarkTheme::for_dark(is_dark);
-        save_gitty_config(self.theme_pref, &self.recent_repos);
+        save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
         cx.notify();
     }
 
@@ -824,7 +954,7 @@ impl JetDiffApp {
 
     fn remove_recent_repo(&mut self, target: &PathBuf, cx: &mut Context<Self>) {
         self.recent_repos.retain(|p| p != target);
-        save_gitty_config(self.theme_pref, &self.recent_repos);
+        save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
         cx.notify();
     }
 
@@ -879,7 +1009,7 @@ impl JetDiffApp {
                 app.recent_repos.retain(|p| p != &root);
                 app.recent_repos.insert(0, root.clone());
                 app.recent_repos.truncate(10);
-                save_gitty_config(app.theme_pref, &app.recent_repos);
+                save_gitty_config(app.theme_pref, &app.recent_repos, app.window_geometry);
 
                 if app.repo_root.as_ref() == Some(&root) {
                     app.refresh_repo_async(true, cx);
@@ -892,6 +1022,11 @@ impl JetDiffApp {
 
                 app.repo_root = Some(root);
                 app.worktree_menu_open = false;
+                app.review_popover_open = false;
+                app.review_draft = None;
+                app.review_comments.clear();
+                app.review_loaded_branch = None;
+                app.selected_file_keys.clear();
                 app.sub_repos.clear();
                 app.sub_repo_files.clear();
                 app.sub_repo_trees.clear();
@@ -1360,6 +1495,7 @@ impl JetDiffApp {
                         log_root,
                     )) => {
                         app.repo_info = Some(info);
+                        app.sync_reviews_for_current_branch();
                         app.worktrees = worktrees;
                         app.branches = branches;
                         app.log_top_level_dirs = top_dirs;
@@ -1501,6 +1637,73 @@ impl JetDiffApp {
             self.changes_tree.clear();
             self.unversioned_tree.clear();
         }
+        let dirty_keys: HashSet<String> = self.all_changed_file_keys().into_iter().collect();
+        self.selected_file_keys.retain(|k| dirty_keys.contains(k));
+        // Automatically prune AI review notes for files that are now clean (committed / rolled back)
+        if self.review_loaded_branch.is_some()
+            && !self.review_comments.is_empty()
+            && prune_clean_file_comments(&mut self.review_comments, &dirty_keys)
+        {
+            if self.review_comments.is_empty() {
+                self.review_popover_open = false;
+            }
+            self.persist_reviews();
+        }
+    }
+
+    /// Return all currently multi-selected files (falling back to the single active file if only one is selected).
+    fn selected_files_with_repos(&self) -> Vec<(PathBuf, String, ChangedFile)> {
+        let mut out = Vec::new();
+        if !self.selected_file_keys.is_empty() {
+            for sr in &self.sub_repos {
+                let files = self
+                    .sub_repo_files
+                    .get(&sr.rel_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for f in files {
+                    let fk = make_file_key(&sr.rel_path, &f.path);
+                    if self.selected_file_keys.contains(&fk) {
+                        out.push((sr.root.clone(), sr.rel_path.clone(), f.clone()));
+                    }
+                }
+            }
+        }
+        if out.is_empty()
+            && let Some(single) = self.selected_file_and_repo()
+        {
+            out.push(single);
+        }
+        out
+    }
+
+    fn request_rollback_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_files_with_repos();
+        let tracked: Vec<(String, PathBuf, ChangedFile)> = selected
+            .into_iter()
+            .filter(|(_, _, f)| !f.status.is_unversioned())
+            .map(|(root, rel, f)| (rel, root, f))
+            .collect();
+        if tracked.is_empty() {
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: "No tracked files selected to rollback (use Delete for unversioned files)"
+                    .to_string(),
+            });
+            cx.notify();
+            return;
+        }
+        if tracked.len() == 1 {
+            let (repo_rel, repo_root, file) = tracked.into_iter().next().unwrap();
+            self.confirm_modal = Some(ConfirmAction::RollbackFile {
+                repo_rel,
+                repo_root,
+                file,
+            });
+        } else {
+            self.confirm_modal = Some(ConfirmAction::RollbackFiles { items: tracked });
+        }
+        cx.notify();
     }
 
     fn selected_changed_file(&self) -> Option<ChangedFile> {
@@ -1597,6 +1800,22 @@ impl JetDiffApp {
                         Some(0)
                     };
                     app.diff_loaded = Some(loaded);
+                    // Detect when AI has edited anchored lines of Copied notes -> auto-collapse to 1-line Updated bar
+                    if let (Some(sel_key), Some(loaded_ref)) =
+                        (app.selected_file_path.clone(), app.diff_loaded.as_ref())
+                        && !loaded_ref.pair.is_binary
+                        && !app.review_comments.is_empty()
+                    {
+                        let wt_lines: Vec<String> =
+                            loaded_ref.pair.new_text.lines().map(str::to_string).collect();
+                        if detect_updated_comments_for_file(
+                            &mut app.review_comments,
+                            &sel_key,
+                            &wt_lines,
+                        ) {
+                            app.persist_reviews();
+                        }
+                    }
                     app.recompute_commit_search(cx);
                     if app.blame_enabled {
                         app.load_commit_blame_async(cx);
@@ -2230,6 +2449,46 @@ impl JetDiffApp {
                 })
                 .detach();
             }
+            ConfirmAction::RollbackFiles { items } => {
+                let count = items.len();
+                for (repo_rel, _, file) in &items {
+                    self.optimistic_remove_file(repo_rel, &file.path, cx);
+                }
+                self.selected_file_keys.clear();
+                self.suppress_watcher_until =
+                    Some(std::time::Instant::now() + Duration::from_millis(750));
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            for (_, repo_root, file) in items {
+                                rollback_file(&repo_root, &file)?;
+                            }
+                            anyhow::Ok(())
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(()) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Rolled back {count} files"),
+                                });
+                                app.refresh_status_fast_async(None, false, cx);
+                            }
+                            Err(err) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: err.to_string(),
+                                });
+                                app.refresh_status_fast_async(None, true, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             ConfirmAction::DeleteFile {
                 repo_rel,
                 repo_root,
@@ -2276,6 +2535,57 @@ impl JetDiffApp {
                                     message: err.to_string(),
                                 });
                                 app.refresh_status_fast_async(Some(target_rel), true, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::DeleteFiles { items } => {
+                let count = items.len();
+                for (repo_rel, _, file) in &items {
+                    let removes = file.status.is_unversioned() || file.status == FileStatus::Added;
+                    if removes {
+                        self.optimistic_remove_file(repo_rel, &file.path, cx);
+                    } else {
+                        self.optimistic_update_file_status(
+                            repo_rel,
+                            &file.path,
+                            FileStatus::Deleted,
+                            false,
+                            cx,
+                        );
+                    }
+                }
+                self.selected_file_keys.clear();
+                self.suppress_watcher_until =
+                    Some(std::time::Instant::now() + Duration::from_millis(750));
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            for (_, repo_root, file) in items {
+                                delete_file_from_repo(&repo_root, &file)?;
+                            }
+                            anyhow::Ok(())
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(()) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Deleted {count} files"),
+                                });
+                                app.refresh_status_fast_async(None, true, cx);
+                            }
+                            Err(err) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: err.to_string(),
+                                });
+                                app.refresh_status_fast_async(None, true, cx);
                             }
                         }
                         cx.notify();
@@ -3048,6 +3358,152 @@ impl JetDiffApp {
                 sel.head = next;
                 cx.notify();
             }
+        }
+    }
+
+    fn handle_root_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_down = ev.pressed_button == Some(MouseButton::Left);
+
+        if self.dragging_sidebar {
+            if !left_down {
+                self.dragging_sidebar = false;
+                cx.notify();
+                return;
+            }
+            let x: f32 = ev.position.x.into();
+            self.sidebar_width = x.clamp(metrics::MIN_SIDEBAR_WIDTH, metrics::MAX_SIDEBAR_WIDTH);
+            cx.notify();
+            return;
+        }
+
+        if let Some(edge) = self.dragging_diff_split {
+            if !left_down {
+                self.dragging_diff_split = None;
+                cx.notify();
+                return;
+            }
+            let layout = match self.active_view {
+                ActiveView::Commit if self.sidebar_tab == CommitSidebarTab::Stash => {
+                    &self.stash_diff_layout
+                }
+                ActiveView::Commit => &self.commit_diff_layout,
+                ActiveView::Log => &self.log_diff_layout,
+            };
+            if let Some(ratio) = layout.compute_split_ratio(edge, ev.position.x)
+                && (self.diff_split_ratio - ratio).abs() > 0.0005
+            {
+                self.diff_split_ratio = ratio;
+                cx.notify();
+            }
+            return;
+        }
+
+        if !left_down {
+            let mut cleared = false;
+            if let Some(ed) = &mut self.code_editor
+                && ed.dragging
+            {
+                ed.dragging = false;
+                cleared = true;
+            }
+            if let Some(sel) = &mut self.readonly_selection
+                && sel.dragging
+            {
+                sel.dragging = false;
+                cleared = true;
+            }
+            if let Some(sel) = &mut self.log_readonly_selection
+                && sel.dragging
+            {
+                sel.dragging = false;
+                cleared = true;
+            }
+            if cleared {
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.diff_mode != DiffViewMode::SideBySide {
+            return;
+        }
+
+        match self.active_view {
+            ActiveView::Commit if self.sidebar_tab == CommitSidebarTab::Changes => {
+                let editor_dragging = self.code_editor.as_ref().is_some_and(|e| e.dragging);
+                let ro_dragging = self
+                    .readonly_selection
+                    .as_ref()
+                    .filter(|s| s.dragging)
+                    .map(|s| s.is_right);
+
+                if !editor_dragging && ro_dragging.is_none() {
+                    return;
+                }
+                let Some(diff) = self.diff_loaded.as_ref().map(|l| l.diff.clone()) else {
+                    return;
+                };
+                let is_right = if editor_dragging {
+                    true
+                } else {
+                    ro_dragging.unwrap_or(false)
+                };
+                if let Some((line_idx, col, scrolled)) =
+                    self.commit_diff_layout.resolve_drag_position(
+                        is_right,
+                        ev.position,
+                        &diff,
+                        &self.diff_left_scroll,
+                        &self.diff_right_scroll,
+                        self.code_font_size,
+                        self.blame_enabled,
+                        window,
+                    )
+                {
+                    self.on_commit_code_mouse_drag(is_right, editor_dragging, line_idx, col, cx);
+                    if scrolled {
+                        window.refresh();
+                        cx.notify();
+                    }
+                }
+            }
+            ActiveView::Log => {
+                let Some(is_right) = self
+                    .log_readonly_selection
+                    .as_ref()
+                    .filter(|s| s.dragging)
+                    .map(|s| s.is_right)
+                else {
+                    return;
+                };
+                let Some(diff) = self.log_diff_loaded.as_ref().map(|l| l.diff.clone()) else {
+                    return;
+                };
+                if let Some((line_idx, col, scrolled)) =
+                    self.log_diff_layout.resolve_drag_position(
+                        is_right,
+                        ev.position,
+                        &diff,
+                        &self.log_diff_left_scroll,
+                        &self.log_diff_right_scroll,
+                        self.code_font_size,
+                        self.blame_enabled,
+                        window,
+                    )
+                {
+                    self.on_log_code_mouse_drag(is_right, line_idx, col, cx);
+                    if scrolled {
+                        window.refresh();
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4152,6 +4608,106 @@ impl JetDiffApp {
         .detach();
     }
 
+    fn add_multiple_files_to_git_async(
+        &mut self,
+        items: Vec<(String, PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let count = items.len();
+        for (repo_rel, _, path) in &items {
+            self.optimistic_update_file_status(repo_rel, path, FileStatus::Added, true, cx);
+        }
+        self.suppress_watcher_until =
+            Some(std::time::Instant::now() + Duration::from_millis(750));
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    for (_, repo_root, path) in items {
+                        add_file_to_git(&repo_root, &path)?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Added {count} files to Git"),
+                        });
+                        app.refresh_status_fast_async(None, false, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                        app.refresh_status_fast_async(None, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stash_selected_files_direct_async(
+        &mut self,
+        items: Vec<(PathBuf, String, ChangedFile)>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.save_inline_edits(cx);
+        let count = items.len();
+        let mut by_repo: std::collections::BTreeMap<PathBuf, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (root, _, file) in items {
+            by_repo.entry(root).or_default().push(file.path);
+        }
+        let msg = format!("Stash {count} files");
+        let batches: Vec<(PathBuf, Vec<String>)> = by_repo.into_iter().collect();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    for (root, paths) in batches {
+                        stash_push(&root, Some(&msg), &paths, true)?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.selected_file_keys.clear();
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Stashed {count} selected files"),
+                        });
+                        app.active_stash_key = None;
+                        app.expanded_stashes.clear();
+                        app.stash_files_cache.clear();
+                        app.refresh_repo_async(true, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn stash_single_file_async(
         &mut self,
         repo_root: PathBuf,
@@ -4199,24 +4755,46 @@ impl JetDiffApp {
         let msg = self.stash_message_input.read(cx).text().trim().to_string();
         let msg_opt = (!msg.is_empty()).then_some(msg);
 
-        // Group checked files by repository; if nothing is checked, stash all dirty repos!
+        // Priority: 1) Multi-selected files (Cmd/Shift+Click) > 2) Checked files > 3) All dirty repos!
         let mut batches: Vec<(PathBuf, String, Vec<String>)> = Vec::new();
-        for sr in &self.sub_repos {
-            let files = self
-                .sub_repo_files
-                .get(&sr.rel_path)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let checked: Vec<String> = files
-                .iter()
-                .filter(|f| {
-                    let fk = make_file_key(&sr.rel_path, &f.path);
-                    self.checked_files.contains(&fk)
-                })
-                .map(|f| f.path.clone())
-                .collect();
-            if !checked.is_empty() {
-                batches.push((sr.root.clone(), sr.name.clone(), checked));
+        if self.selected_file_keys.len() > 1 {
+            for sr in &self.sub_repos {
+                let files = self
+                    .sub_repo_files
+                    .get(&sr.rel_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let sel: Vec<String> = files
+                    .iter()
+                    .filter(|f| {
+                        let fk = make_file_key(&sr.rel_path, &f.path);
+                        self.selected_file_keys.contains(&fk)
+                    })
+                    .map(|f| f.path.clone())
+                    .collect();
+                if !sel.is_empty() {
+                    batches.push((sr.root.clone(), sr.name.clone(), sel));
+                }
+            }
+        }
+        if batches.is_empty() {
+            for sr in &self.sub_repos {
+                let files = self
+                    .sub_repo_files
+                    .get(&sr.rel_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let checked: Vec<String> = files
+                    .iter()
+                    .filter(|f| {
+                        let fk = make_file_key(&sr.rel_path, &f.path);
+                        self.checked_files.contains(&fk)
+                    })
+                    .map(|f| f.path.clone())
+                    .collect();
+                if !checked.is_empty() {
+                    batches.push((sr.root.clone(), sr.name.clone(), checked));
+                }
             }
         }
         if batches.is_empty() {
@@ -4279,6 +4857,13 @@ impl JetDiffApp {
 
     /// Compute human-clear description of exactly what files will be stashed.
     fn stash_scope_summary(&self) -> (usize, String) {
+        if self.selected_file_keys.len() > 1 {
+            let sel = self.selected_files_with_repos();
+            if sel.len() > 1 {
+                let n = sel.len();
+                return (n, format!("{n} selected files"));
+            }
+        }
         let mut checked_count = 0usize;
         let mut checked_repos = Vec::new();
         for sr in &self.sub_repos {
@@ -4697,6 +5282,178 @@ impl JetDiffApp {
             .items_center()
             .gap(px(5.0))
             .flex_shrink_0();
+
+        // Compact AI Review Notes & Copy Capsule (only visible when repo has ≥ 1 review note).
+        // Uses nested inner rounded buttons inside a 2.5px-padded pill (matching Changes | Log)
+        // so inner button backgrounds never bleed past the outer border radius.
+        if self.repo_root.is_some() && !self.review_comments.is_empty() {
+            let pending_count = self
+                .review_comments
+                .iter()
+                .filter(|c| c.status == ReviewStatus::Pending)
+                .count();
+            let active_count = self
+                .review_comments
+                .iter()
+                .filter(|c| !matches!(c.status, ReviewStatus::Resolved | ReviewStatus::Updated))
+                .count();
+            let total_count = self.review_comments.len();
+            let count_display = if pending_count > 0 {
+                pending_count
+            } else {
+                total_count
+            };
+            let has_pending = pending_count > 0;
+            let copy_tip = if has_pending {
+                format!(
+                    "Copy {pending_count} pending AI review {} to clipboard",
+                    if pending_count == 1 { "note" } else { "notes" }
+                )
+            } else if active_count > 0 {
+                format!("Copy {active_count} AI review notes to clipboard")
+            } else {
+                format!("Copy all {total_count} AI review notes to clipboard")
+            };
+
+            let review_capsule = div()
+                .h(px(28.0))
+                .p(px(2.5))
+                .rounded(px(8.0))
+                .bg(if theme.is_dark {
+                    theme.editor_bg
+                } else {
+                    gpui::rgb(0xe5e8f0).into()
+                })
+                .border_1()
+                .border_color(if has_pending {
+                    theme.border_focus.opacity(0.42)
+                } else {
+                    theme.border
+                })
+                .flex()
+                .items_center()
+                .gap(px(2.5))
+                .child(
+                    div()
+                        .id("top-review-popover-btn")
+                        .h(px(21.0))
+                        .px(px(7.5))
+                        .rounded(px(5.5))
+                        .bg(if self.review_popover_open {
+                            theme.surface_elevated
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.button_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .tooltip(move |_, cx| {
+                            cx.new(move |_| {
+                                crate::ui_helpers::GittyTooltip::new(
+                                    format!(
+                                        "AI Review Notes ({pending_count} pending · {total_count} total)"
+                                    ),
+                                    None,
+                                )
+                            })
+                            .into()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.review_popover_open = !this.review_popover_open;
+                                this.worktree_menu_open = false;
+                                this.branch_menu_open = false;
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::SPARKLES)
+                                .size(px(12.5))
+                                .text_color(if has_pending {
+                                    theme.border_focus
+                                } else {
+                                    theme.git_added
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if has_pending {
+                                    theme.text_bright
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(count_display.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("top-review-copy-btn")
+                        .h(px(21.0))
+                        .px(px(8.5))
+                        .rounded(px(5.5))
+                        .bg(if has_pending {
+                            theme.button_primary
+                        } else {
+                            theme.surface_elevated
+                        })
+                        .hover(|s| {
+                            s.bg(if has_pending {
+                                theme.button_primary_hover
+                            } else {
+                                theme.button_hover
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .tooltip(move |_, cx| {
+                            let tip = copy_tip.clone();
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip, None))
+                                .into()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.copy_reviews_for_ai(false, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::COPY)
+                                .size(px(11.5))
+                                .text_color(if has_pending {
+                                    gpui::white()
+                                } else {
+                                    theme.text_secondary
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if has_pending {
+                                    gpui::white()
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child("Copy"),
+                        ),
+                );
+
+            right = right
+                .child(review_capsule)
+                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border));
+        }
 
         if !self.cli_installed {
             right = right.child(
@@ -6007,7 +6764,9 @@ impl JetDiffApp {
                             "sidebar-stash-quick",
                             icons::STASH,
                             false,
-                            if !self.checked_files.is_empty() {
+                            if self.selected_file_keys.len() > 1 {
+                                "Stash Selected Files…"
+                            } else if !self.checked_files.is_empty() {
                                 "Stash Checked Files…"
                             } else {
                                 "Stash All Changes…"
@@ -6052,22 +6811,18 @@ impl JetDiffApp {
                             "sidebar-rollback",
                             icons::ROLLBACK,
                             false,
-                            "Rollback Selected File",
+                            if self.selected_file_keys.len() > 1 {
+                                "Rollback Selected Files"
+                            } else {
+                                "Rollback Selected File"
+                            },
                             Some("⌘⌥Z"),
                             &theme,
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                if let Some((repo_root, repo_rel, f)) = this.selected_file_and_repo()
-                                {
-                                    this.confirm_modal = Some(ConfirmAction::RollbackFile {
-                                        repo_rel,
-                                        repo_root,
-                                        file: f,
-                                    });
-                                    cx.notify();
-                                }
+                                this.request_rollback_selected(cx);
                             }),
                         ),
                     ),
@@ -6240,9 +6995,31 @@ impl JetDiffApp {
                 .child("Working tree is clean — no local changes.")
                 .into_any_element()
         } else {
+            let visible_file_keys: Arc<Vec<String>> = Arc::new(
+                flat_rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        FlatCommitRow::File { file_key, .. } => Some(file_key.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
             let rows_arc = Arc::new(flat_rows);
             let row_count = rows_arc.len();
             let selected_path = self.selected_file_path.clone();
+            let selected_keys = Arc::new(self.selected_file_keys.clone());
+            let mut file_review_counts: HashMap<String, (usize, usize)> = HashMap::new();
+            for c in &self.review_comments {
+                if c.status == ReviewStatus::Resolved {
+                    continue;
+                }
+                let entry = file_review_counts.entry(c.file_path.clone()).or_insert((0, 0));
+                if c.status == ReviewStatus::Pending {
+                    entry.0 += 1;
+                }
+                entry.1 += 1;
+            }
+            let file_review_counts = Arc::new(file_review_counts);
             let entity = cx.entity().clone();
 
             let list = uniform_list("commit-file-tree-list", row_count, move |range, _window, _cx| {
@@ -6483,13 +7260,15 @@ impl JetDiffApp {
                             check_state,
                         } => {
                             let indent = 6.0 + *depth as f32 * 13.0 + 12.0;
-                            let is_selected = selected_path.as_deref() == Some(file_key.as_str());
+                            let is_primary = selected_path.as_deref() == Some(file_key.as_str());
+                            let is_selected = is_primary || selected_keys.contains(file_key.as_str());
                             let status_color = file_status_color(file.status, &theme);
                             let path_sel = file_key.clone();
                             let path_chk = file_key.clone();
                             let repo_rel_ctx = repo_rel.clone();
                             let file_key_ctx = file_key.clone();
                             let file_ctx = file.clone();
+                            let visible_keys_sel = visible_file_keys.clone();
                             let e_sel = entity.clone();
                             let e_chk = entity.clone();
                             let e_ctx = entity.clone();
@@ -6504,8 +7283,10 @@ impl JetDiffApp {
                                         .pl(px(indent))
                                         .pr(px(8.0))
                                         .rounded(px(6.0))
-                                        .bg(if is_selected {
+                                        .bg(if is_primary {
                                             theme.list_selected
+                                        } else if is_selected {
+                                            theme.list_selected.opacity(0.82)
                                         } else {
                                             gpui::transparent_black()
                                         })
@@ -6521,18 +7302,74 @@ impl JetDiffApp {
                                         .items_center()
                                         .gap(px(6.0))
                                         .overflow_hidden()
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                                             let ps = path_sel.clone();
+                                            let vis = visible_keys_sel.clone();
+                                            let cmd_held = ev.modifiers.platform || ev.modifiers.control;
+                                            let shift_held = ev.modifiers.shift;
                                             e_sel.update(cx, |this, cx| {
                                                 this.context_menu = None;
                                                 this.worktree_menu_open = false;
-                                                if this.selected_file_path.as_deref()
-                                                    != Some(ps.as_str())
+                                                let prev_selected = this.selected_file_path.clone();
+                                                if cmd_held {
+                                                    if this.selected_file_keys.is_empty()
+                                                        && let Some(cur) = &this.selected_file_path
+                                                    {
+                                                        this.selected_file_keys.insert(cur.clone());
+                                                    }
+                                                    if this.selected_file_keys.contains(&ps) {
+                                                        if this.selected_file_keys.len() > 1 {
+                                                            this.selected_file_keys.remove(&ps);
+                                                            if this.selected_file_path.as_deref() == Some(ps.as_str()) {
+                                                                let next = vis
+                                                                    .iter()
+                                                                    .find(|k| this.selected_file_keys.contains(*k))
+                                                                    .cloned();
+                                                                if let Some(nk) = next {
+                                                                    this.save_inline_edits(cx);
+                                                                    this.selected_file_path = Some(nk);
+                                                                    this.expanded_folds.clear();
+                                                                    this.load_selected_commit_diff_async(cx);
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        this.selected_file_keys.insert(ps.clone());
+                                                        if prev_selected.as_deref() != Some(ps.as_str()) {
+                                                            this.save_inline_edits(cx);
+                                                            this.selected_file_path = Some(ps);
+                                                            this.expanded_folds.clear();
+                                                            this.load_selected_commit_diff_async(cx);
+                                                        }
+                                                    }
+                                                } else if shift_held
+                                                    && let Some(anchor) = &this.selected_file_path
+                                                    && let (Some(a), Some(b)) = (
+                                                        vis.iter().position(|k| k == anchor),
+                                                        vis.iter().position(|k| k == &ps),
+                                                    )
                                                 {
-                                                    this.save_inline_edits(cx);
-                                                    this.selected_file_path = Some(ps);
-                                                    this.expanded_folds.clear();
-                                                    this.load_selected_commit_diff_async(cx);
+                                                    let lo = a.min(b);
+                                                    let hi = a.max(b);
+                                                    this.selected_file_keys.clear();
+                                                    for k in &vis[lo..=hi] {
+                                                        this.selected_file_keys.insert(k.clone());
+                                                    }
+                                                    if prev_selected.as_deref() != Some(ps.as_str()) {
+                                                        this.save_inline_edits(cx);
+                                                        this.selected_file_path = Some(ps);
+                                                        this.expanded_folds.clear();
+                                                        this.load_selected_commit_diff_async(cx);
+                                                    }
+                                                } else {
+                                                    this.selected_file_keys.clear();
+                                                    this.selected_file_keys.insert(ps.clone());
+                                                    if prev_selected.as_deref() != Some(ps.as_str()) {
+                                                        this.save_inline_edits(cx);
+                                                        this.selected_file_path = Some(ps);
+                                                        this.expanded_folds.clear();
+                                                        this.load_selected_commit_diff_async(cx);
+                                                    }
                                                 }
                                                 cx.notify();
                                             });
@@ -6545,7 +7382,16 @@ impl JetDiffApp {
                                                 let fk = file_key_ctx.clone();
                                                 let pos = ev.position;
                                                 e_ctx.update(cx, |this, cx| {
-                                                    this.selected_file_path = Some(fk);
+                                                    if !this.selected_file_keys.contains(&fk) {
+                                                        this.selected_file_keys.clear();
+                                                        this.selected_file_keys.insert(fk.clone());
+                                                        if this.selected_file_path.as_deref() != Some(fk.as_str()) {
+                                                            this.save_inline_edits(cx);
+                                                            this.selected_file_path = Some(fk);
+                                                            this.expanded_folds.clear();
+                                                            this.load_selected_commit_diff_async(cx);
+                                                        }
+                                                    }
                                                     if let Some(root) = this.repo_root_for_rel(&rr) {
                                                         this.context_menu = Some(ContextMenuState {
                                                             repo_rel: rr,
@@ -6569,28 +7415,70 @@ impl JetDiffApp {
                                                 .child(checkbox_visual(*check_state, &theme)),
                                         )
                                         .child(file_type_icon(&file.path, &theme))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(13.0))
-                                                .text_color(if is_selected {
-                                                    theme.text_bright
-                                                } else {
-                                                    status_color
-                                                })
-                                                .child(display_name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(status_color)
-                                                .child(file.status.short_label()),
-                                        ),
+                                         .child(
+                                             div()
+                                                 .flex_1()
+                                                 .min_w_0()
+                                                 .overflow_hidden()
+                                                 .whitespace_nowrap()
+                                                 .text_size(px(13.0))
+                                                 .text_color(if is_selected {
+                                                     theme.text_bright
+                                                 } else {
+                                                     status_color
+                                                 })
+                                                 .child(display_name.clone()),
+                                         )
+                                         .when_some(
+                                             file_review_counts.get(file_key.as_str()).copied(),
+                                             |el, (pending_n, active_n)| {
+                                                 let has_pending = pending_n > 0;
+                                                 el.child(
+                                                     div()
+                                                         .flex_shrink_0()
+                                                         .px(px(4.5))
+                                                         .py(px(0.5))
+                                                         .rounded(px(4.0))
+                                                         .bg(if has_pending {
+                                                             theme.border_focus.opacity(0.18)
+                                                         } else {
+                                                             theme.surface_elevated
+                                                         })
+                                                         .flex()
+                                                         .items_center()
+                                                         .gap(px(2.5))
+                                                         .child(
+                                                             svg()
+                                                                 .data(icons::SPARKLES)
+                                                                 .size(px(10.5))
+                                                                 .text_color(if has_pending {
+                                                                     theme.border_focus
+                                                                 } else {
+                                                                     theme.text_muted
+                                                                 }),
+                                                         )
+                                                         .child(
+                                                             div()
+                                                                 .text_size(px(10.0))
+                                                                 .font_weight(FontWeight::MEDIUM)
+                                                                 .text_color(if has_pending {
+                                                                     theme.border_focus
+                                                                 } else {
+                                                                     theme.text_muted
+                                                                 })
+                                                                 .child(active_n.to_string()),
+                                                         ),
+                                                 )
+                                             },
+                                         )
+                                         .child(
+                                             div()
+                                                 .flex_shrink_0()
+                                                 .text_size(px(11.0))
+                                                 .font_weight(FontWeight::SEMIBOLD)
+                                                 .text_color(status_color)
+                                                 .child(file.status.short_label()),
+                                         ),
                                 )
                                 .into_any_element()
                         }
@@ -7505,7 +8393,7 @@ impl JetDiffApp {
                 }
             }),
             on_expand_fold: Arc::new({
-                let e = entity;
+                let e = entity.clone();
                 move |fid, _, cx| {
                     e.update(cx, |this, cx| {
                         this.stash_expanded_folds.insert(fid);
@@ -7516,7 +8404,20 @@ impl JetDiffApp {
             on_toggle_hunk_commit: None,
             on_revert_hunk: None,
             on_code_mouse_down: None,
-            on_code_mouse_drag: None,
+            on_split_drag_start: Some(Arc::new({
+                let e = entity.clone();
+                move |edge, is_double_click, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if is_double_click {
+                            this.diff_split_ratio = 0.5;
+                            this.dragging_diff_split = None;
+                        } else {
+                            this.dragging_diff_split = Some(edge);
+                        }
+                        cx.notify();
+                    });
+                }
+            })),
             on_right_key_down: None,
             on_register_right_ime: None,
             on_save_edits: None,
@@ -7554,8 +8455,9 @@ impl JetDiffApp {
             right_caret: None,
             right_selection: None,
             left_selection: None,
-            left_origin_x: self.stash_left_origin_x.clone(),
-            right_origin_x: self.stash_right_origin_x.clone(),
+            layout_cache: self.stash_diff_layout.clone(),
+            split_ratio: self.diff_split_ratio,
+            dragging_split: self.dragging_diff_split,
             dirty_edits: false,
             search_open: false,
             search_input: &self.diff_search_input,
@@ -7564,6 +8466,7 @@ impl JetDiffApp {
             active_search_idx: 0,
             header_subtitle: sub,
             file_position: stash_file_pos,
+            review: None,
             theme: self.theme,
             callbacks,
         })
@@ -7754,11 +8657,17 @@ impl JetDiffApp {
                     });
                 }
             })),
-            on_code_mouse_drag: Some(Arc::new({
+            on_split_drag_start: Some(Arc::new({
                 let e = entity.clone();
-                move |is_right, line_idx, col, _window, cx| {
+                move |edge, is_double_click, _, cx| {
                     e.update(cx, |this, cx| {
-                        this.on_commit_code_mouse_drag(is_right, editable, line_idx, col, cx);
+                        if is_double_click {
+                            this.diff_split_ratio = 0.5;
+                            this.dragging_diff_split = None;
+                        } else {
+                            this.dragging_diff_split = Some(edge);
+                        }
+                        cx.notify();
                     });
                 }
             })),
@@ -7836,6 +8745,92 @@ impl JetDiffApp {
             })),
         };
 
+        let current_file_key = self.selected_file_path.clone();
+        let current_file_comments: Vec<ReviewComment> = current_file_key
+            .as_deref()
+            .map(|fk| {
+                self.review_comments
+                    .iter()
+                    .filter(|c| c.file_path == fk)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let current_file_draft = self.review_draft.as_ref().filter(|d| {
+            current_file_key
+                .as_deref()
+                .is_some_and(|fk| d.file_path == fk)
+        });
+        let review_props = current_file_key.as_ref().map(|_| DiffReviewProps {
+            comments: &current_file_comments,
+            draft: current_file_draft,
+            input: &self.review_input,
+            on_start_line_comment: Arc::new({
+                let e = entity.clone();
+                move |line_no, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.open_review_draft_for_line(line_no, window, cx);
+                    });
+                }
+            }),
+            on_start_file_comment: Arc::new({
+                let e = entity.clone();
+                move |window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.open_review_draft_from_selection_or_file(window, cx);
+                    });
+                }
+            }),
+            on_save_draft: Arc::new({
+                let e = entity.clone();
+                move |window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.save_review_draft(window, cx);
+                    });
+                }
+            }),
+            on_cancel_draft: Arc::new({
+                let e = entity.clone();
+                move |window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.cancel_review_draft(window, cx);
+                    });
+                }
+            }),
+            on_edit_comment: Arc::new({
+                let e = entity.clone();
+                move |id, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.edit_review_comment(&id, window, cx);
+                    });
+                }
+            }),
+            on_toggle_expand: Arc::new({
+                let e = entity.clone();
+                move |id, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.toggle_review_expanded(&id, cx);
+                    });
+                }
+            }),
+            on_toggle_resolve: Arc::new({
+                let e = entity.clone();
+                move |id, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.toggle_review_resolved(&id, cx);
+                    });
+                }
+            }),
+            on_delete_comment: Arc::new({
+                let e = entity.clone();
+                move |id, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.delete_review_comment(&id, cx);
+                    });
+                }
+            }),
+        });
+
         render_diff_pane(DiffRenderProps {
             id_prefix: "commit",
             loaded: self.diff_loaded.as_ref(),
@@ -7860,8 +8855,9 @@ impl JetDiffApp {
             right_caret,
             right_selection,
             left_selection,
-            left_origin_x: self.commit_left_origin_x.clone(),
-            right_origin_x: self.commit_right_origin_x.clone(),
+            layout_cache: self.commit_diff_layout.clone(),
+            split_ratio: self.diff_split_ratio,
+            dragging_split: self.dragging_diff_split,
             dirty_edits: self.is_code_editor_dirty(),
             search_open: self.diff_search_open,
             search_input: &self.diff_search_input,
@@ -7886,6 +8882,7 @@ impl JetDiffApp {
                     .and_then(|k| keys.iter().position(|x| x == k))
                     .map(|idx| (idx + 1, keys.len()))
             },
+            review: review_props,
             theme: self.theme,
             callbacks,
         })
@@ -8054,11 +9051,17 @@ impl JetDiffApp {
                         });
                     }
                 })),
-                on_code_mouse_drag: Some(Arc::new({
+                on_split_drag_start: Some(Arc::new({
                     let e = entity.clone();
-                    move |is_right, line_idx, col, _window, cx| {
+                    move |edge, is_double_click, _, cx| {
                         e.update(cx, |this, cx| {
-                            this.on_log_code_mouse_drag(is_right, line_idx, col, cx);
+                            if is_double_click {
+                                this.diff_split_ratio = 0.5;
+                                this.dragging_diff_split = None;
+                            } else {
+                                this.dragging_diff_split = Some(edge);
+                            }
+                            cx.notify();
                         });
                     }
                 })),
@@ -8148,8 +9151,9 @@ impl JetDiffApp {
                     .as_ref()
                     .filter(|s| !s.is_right && !s.is_empty())
                     .map(ReadOnlySelection::ordered),
-                left_origin_x: self.log_left_origin_x.clone(),
-                right_origin_x: self.log_right_origin_x.clone(),
+                layout_cache: self.log_diff_layout.clone(),
+                split_ratio: self.diff_split_ratio,
+                dragging_split: self.dragging_diff_split,
                 dirty_edits: false,
                 search_open: self.log_search_open,
                 search_input: &self.log_search_input,
@@ -8162,6 +9166,7 @@ impl JetDiffApp {
                     .iter()
                     .position(|f| f.path == sel_file.path)
                     .map(|idx| (idx + 1, self.log_commit_files.len())),
+                review: None,
                 theme: self.theme,
                 callbacks: diff_callbacks,
             }))
@@ -9158,7 +10163,7 @@ impl JetDiffApp {
         let menu_item =
             |id: &'static str,
              icon: &'static [u8],
-             label: &'static str,
+             label: String,
              shortcut: Option<&'static str>,
              accent_color: Option<gpui::Hsla>| {
                 let fg = accent_color.unwrap_or(theme.text_primary);
@@ -9204,6 +10209,9 @@ impl JetDiffApp {
                     })
             };
 
+        let multi_items = self.selected_files_with_repos();
+        let multi_count = multi_items.len();
+
         let mut panel = div()
             .id("file-context-menu-panel")
             .absolute()
@@ -9221,90 +10229,228 @@ impl JetDiffApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
-        if is_unversioned {
-            panel = panel.child(
-                menu_item(
-                    "ctx-add-to-git",
-                    icons::ADD_VCS,
-                    "Add to Git",
-                    None,
-                    Some(theme.git_added),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.add_file_to_git_async(
-                            rel_add.clone(),
-                            root_add.clone(),
-                            path_add.clone(),
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }),
-                ),
-            );
-        } else {
-            panel = panel.child(
-                menu_item(
-                    "ctx-rollback",
-                    icons::ROLLBACK,
-                    "Rollback…",
-                    Some("⌘⌥Z"),
-                    Some(theme.error_fg),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.confirm_modal = Some(ConfirmAction::RollbackFile {
-                            repo_rel: rel_rb.clone(),
-                            repo_root: root_rb.clone(),
-                            file: file_rb.clone(),
-                        });
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                ),
-            );
-        }
+        if multi_count > 1 {
+            let untracked_batch: Vec<(String, PathBuf, String)> = multi_items
+                .iter()
+                .filter(|(_, _, f)| f.status.is_unversioned())
+                .map(|(root, rel, f)| (rel.clone(), root.clone(), f.path.clone()))
+                .collect();
+            let tracked_batch: Vec<(String, PathBuf, ChangedFile)> = multi_items
+                .iter()
+                .filter(|(_, _, f)| !f.status.is_unversioned())
+                .map(|(root, rel, f)| (rel.clone(), root.clone(), f.clone()))
+                .collect();
+            let delete_batch: Vec<(String, PathBuf, ChangedFile)> = multi_items
+                .iter()
+                .map(|(root, rel, f)| (rel.clone(), root.clone(), f.clone()))
+                .collect();
+            let stash_batch = multi_items.clone();
+            let paths_joined = multi_items
+                .iter()
+                .map(|(_, _, f)| f.path.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
 
-        panel = panel
-            .child(
-                menu_item(
-                    "ctx-delete",
-                    icons::TRASH,
-                    "Delete…",
-                    None,
-                    Some(theme.error_fg),
+            if !untracked_batch.is_empty() {
+                let n_add = untracked_batch.len();
+                panel = panel.child(
+                    menu_item(
+                        "ctx-add-multi",
+                        icons::ADD_VCS,
+                        format!("Add {n_add} Files to Git"),
+                        None,
+                        Some(theme.git_added),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.add_multiple_files_to_git_async(untracked_batch.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+            }
+            if !tracked_batch.is_empty() {
+                let n_rb = tracked_batch.len();
+                panel = panel.child(
+                    menu_item(
+                        "ctx-rollback-multi",
+                        icons::ROLLBACK,
+                        format!("Rollback {n_rb} Files…"),
+                        Some("⌘⌥Z"),
+                        Some(theme.error_fg),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.confirm_modal = Some(ConfirmAction::RollbackFiles {
+                                items: tracked_batch.clone(),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+            }
+            panel = panel
+                .child(
+                    menu_item(
+                        "ctx-delete-multi",
+                        icons::TRASH,
+                        format!("Delete {multi_count} Files…"),
+                        None,
+                        Some(theme.error_fg),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.confirm_modal = Some(ConfirmAction::DeleteFiles {
+                                items: delete_batch.clone(),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.confirm_modal = Some(ConfirmAction::DeleteFile {
-                            repo_rel: rel_del.clone(),
-                            repo_root: root_del.clone(),
-                            file: file_del.clone(),
-                        });
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(
-                menu_item("ctx-stash-file", icons::STASH, "Stash File", None, None).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.stash_single_file_async(root_stash.clone(), file_stash.clone(), cx);
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
-            .child(
-                menu_item("ctx-copy-path", icons::COPY, "Copy Relative Path", None, None)
+                .child(
+                    menu_item(
+                        "ctx-stash-multi",
+                        icons::STASH,
+                        format!("Stash {multi_count} Files"),
+                        None,
+                        None,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.stash_selected_files_direct_async(stash_batch.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
+                .child(
+                    menu_item(
+                        "ctx-copy-paths-multi",
+                        icons::COPY,
+                        format!("Copy {multi_count} Paths"),
+                        None,
+                        None,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(paths_joined.clone()));
+                            this.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Copied {multi_count} file paths"),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+        } else {
+            if is_unversioned {
+                panel = panel.child(
+                    menu_item(
+                        "ctx-add-to-git",
+                        icons::ADD_VCS,
+                        "Add to Git".to_string(),
+                        None,
+                        Some(theme.git_added),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.add_file_to_git_async(
+                                rel_add.clone(),
+                                root_add.clone(),
+                                path_add.clone(),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+            } else {
+                panel = panel.child(
+                    menu_item(
+                        "ctx-rollback",
+                        icons::ROLLBACK,
+                        "Rollback…".to_string(),
+                        Some("⌘⌥Z"),
+                        Some(theme.error_fg),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.confirm_modal = Some(ConfirmAction::RollbackFile {
+                                repo_rel: rel_rb.clone(),
+                                repo_root: root_rb.clone(),
+                                file: file_rb.clone(),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+            }
+
+            panel = panel
+                .child(
+                    menu_item(
+                        "ctx-delete",
+                        icons::TRASH,
+                        "Delete…".to_string(),
+                        None,
+                        Some(theme.error_fg),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.confirm_modal = Some(ConfirmAction::DeleteFile {
+                                repo_rel: rel_del.clone(),
+                                repo_root: root_del.clone(),
+                                file: file_del.clone(),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(
+                    menu_item("ctx-stash-file", icons::STASH, "Stash File".to_string(), None, None)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.stash_single_file_async(
+                                    root_stash.clone(),
+                                    file_stash.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
+                .child(
+                    menu_item(
+                        "ctx-copy-path",
+                        icons::COPY,
+                        "Copy Relative Path".to_string(),
+                        None,
+                        None,
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -9320,9 +10466,15 @@ impl JetDiffApp {
                             cx.stop_propagation();
                         }),
                     ),
-            )
-            .child(
-                menu_item("ctx-copy-patch", icons::FILE_CODE, "Copy as Patch", None, None)
+                )
+                .child(
+                    menu_item(
+                        "ctx-copy-patch",
+                        icons::FILE_CODE,
+                        "Copy as Patch".to_string(),
+                        None,
+                        None,
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -9331,60 +10483,60 @@ impl JetDiffApp {
                             cx.stop_propagation();
                         }),
                     ),
-            )
-            .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
-            .child(
-                menu_item(
-                    "ctx-file-history",
-                    icons::GIT_GRAPH,
-                    "Show File History",
-                    None,
-                    None,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.show_file_history_in_log(rel_hist.clone(), path_hist.clone(), cx);
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(
-                menu_item(
-                    "ctx-open-external",
-                    icons::EXTERNAL_OPEN,
-                    "Open in External Editor",
-                    None,
-                    None,
+                .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
+                .child(
+                    menu_item(
+                        "ctx-file-history",
+                        icons::GIT_GRAPH,
+                        "Show File History".to_string(),
+                        None,
+                        None,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.show_file_history_in_log(rel_hist.clone(), path_hist.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        let full = root_open.join(&file_open.path);
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = launch_macos_preview(&full, "open");
-                            })
-                            .detach();
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(
-                menu_item(
-                    "ctx-reveal-finder",
-                    icons::FOLDER,
-                    if cfg!(target_os = "windows") {
-                        "Reveal in Explorer"
-                    } else {
-                        "Reveal in Finder"
-                    },
-                    None,
-                    None,
+                .child(
+                    menu_item(
+                        "ctx-open-external",
+                        icons::EXTERNAL_OPEN,
+                        "Open in External Editor".to_string(),
+                        None,
+                        None,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let full = root_open.join(&file_open.path);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = launch_macos_preview(&full, "open");
+                                })
+                                .detach();
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
                 )
+                .child(
+                    menu_item(
+                        "ctx-reveal-finder",
+                        icons::FOLDER,
+                        if cfg!(target_os = "windows") {
+                            "Reveal in Explorer".to_string()
+                        } else {
+                            "Reveal in Finder".to_string()
+                        },
+                        None,
+                        None,
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -9399,7 +10551,8 @@ impl JetDiffApp {
                             cx.stop_propagation();
                         }),
                     ),
-            );
+                );
+        }
 
         // Full-window transparent click-outside backdrop guarantees instant dismissal on any outside click!
         Some(
@@ -9439,6 +10592,27 @@ impl JetDiffApp {
                 ),
                 "Rollback",
             ),
+            ConfirmAction::RollbackFiles { items } => {
+                let n = items.len();
+                let preview = items
+                    .iter()
+                    .take(4)
+                    .map(|(_, _, f)| format!("• {}", f.path))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let more = if n > 4 {
+                    format!("\n… and {} more", n - 4)
+                } else {
+                    String::new()
+                };
+                (
+                    "Rollback Selected Files",
+                    format!(
+                        "Discard all local changes in {n} selected files and restore HEAD?\n\n{preview}{more}"
+                    ),
+                    "Rollback All",
+                )
+            }
             ConfirmAction::DeleteFile { file: f, .. } => (
                 "Delete File",
                 format!(
@@ -9452,6 +10626,27 @@ impl JetDiffApp {
                 ),
                 "Delete",
             ),
+            ConfirmAction::DeleteFiles { items } => {
+                let n = items.len();
+                let preview = items
+                    .iter()
+                    .take(4)
+                    .map(|(_, _, f)| format!("• {}", f.path))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let more = if n > 4 {
+                    format!("\n… and {} more", n - 4)
+                } else {
+                    String::new()
+                };
+                (
+                    "Delete Selected Files",
+                    format!(
+                        "Permanently delete {n} selected files from disk?\n\n{preview}{more}"
+                    ),
+                    "Delete All",
+                )
+            }
             ConfirmAction::DropStash {
                 stash_ref, message, ..
             } => (
@@ -9708,14 +10903,9 @@ impl Render for JetDiffApp {
                     cx.stop_propagation();
                 }
             }))
-            // Sidebar resize drag handling
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.dragging_sidebar {
-                    let x: f32 = ev.position.x.into();
-                    this.sidebar_width =
-                        x.clamp(metrics::MIN_SIDEBAR_WIDTH, metrics::MAX_SIDEBAR_WIDTH);
-                    cx.notify();
-                }
+            // Sidebar resize & window-wide code drag-selection handling
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                this.handle_root_mouse_move(ev, window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -9723,6 +10913,10 @@ impl Render for JetDiffApp {
                     let mut changed = false;
                     if this.dragging_sidebar {
                         this.dragging_sidebar = false;
+                        changed = true;
+                    }
+                    if this.dragging_diff_split.is_some() {
+                        this.dragging_diff_split = None;
                         changed = true;
                     }
                     if let Some(ed) = &mut this.code_editor
@@ -9763,15 +10957,8 @@ impl Render for JetDiffApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &RollbackSelected, _, cx| {
-                if this.active_view == ActiveView::Commit
-                    && let Some((repo_root, repo_rel, file)) = this.selected_file_and_repo()
-                {
-                    this.confirm_modal = Some(ConfirmAction::RollbackFile {
-                        repo_rel,
-                        repo_root,
-                        file,
-                    });
-                    cx.notify();
+                if this.active_view == ActiveView::Commit {
+                    this.request_rollback_selected(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusCommitMessage, window, cx| {
@@ -9782,8 +10969,17 @@ impl Render for JetDiffApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExecuteCommit, window, cx| {
-                if this.active_view == ActiveView::Commit {
+                if this.review_draft.is_some()
+                    && this.review_input.focus_handle(cx).is_focused(window)
+                {
+                    this.save_review_draft(window, cx);
+                } else if this.active_view == ActiveView::Commit {
                     this.trigger_commit(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddReviewComment, window, cx| {
+                if this.active_view == ActiveView::Commit && this.selected_file_path.is_some() {
+                    this.open_review_draft_from_selection_or_file(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
@@ -9824,6 +11020,11 @@ impl Render for JetDiffApp {
                     this.context_menu = None;
                 } else if this.log_open_filter_menu.is_some() {
                     this.log_open_filter_menu = None;
+                } else if this.review_draft.is_some() {
+                    this.cancel_review_draft(window, cx);
+                    return;
+                } else if this.review_popover_open {
+                    this.review_popover_open = false;
                 } else if this.worktree_menu_open {
                     this.worktree_menu_open = false;
                 } else if this.branch_menu_open {
@@ -9906,6 +11107,9 @@ impl Render for JetDiffApp {
         if let Some(branch_dropdown) = self.render_branch_dropdown(cx) {
             root = root.child(branch_dropdown);
         }
+        if let Some(review_popover) = self.render_review_popover(cx) {
+            root = root.child(review_popover);
+        }
         if let Some(ctx_menu) = self.render_context_menu(window, cx) {
             root = root.child(ctx_menu);
         }
@@ -9924,6 +11128,786 @@ impl Render for JetDiffApp {
 }
 
 impl JetDiffApp {
+    // ─── Inline Code Review Comments (Phase 1) ───────────────────────────────
+
+    fn current_review_branch(&self) -> String {
+        self.repo_info
+            .as_ref()
+            .map(|i| i.branch.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string())
+    }
+
+    fn sync_reviews_for_current_branch(&mut self) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let branch = self.current_review_branch();
+        let key = (root.clone(), branch.clone());
+        if self.review_loaded_branch.as_ref() == Some(&key) {
+            return;
+        }
+        self.review_comments = load_reviews(&root, &branch);
+        self.review_loaded_branch = Some(key);
+        self.review_draft = None;
+    }
+
+    fn persist_reviews(&self) {
+        if let Some(root) = &self.repo_root {
+            let branch = self.current_review_branch();
+            save_reviews(root, &branch, &self.review_comments);
+        }
+    }
+
+    fn current_working_tree_lines(&self) -> Vec<String> {
+        if let Some(ed) = &self.code_editor {
+            return ed.lines.clone();
+        }
+        if let Some(loaded) = &self.diff_loaded {
+            return loaded.pair.new_text.lines().map(str::to_string).collect();
+        }
+        Vec::new()
+    }
+
+    fn open_review_draft_for_line(
+        &mut self,
+        line_no: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file_key) = self.selected_file_path.clone() else {
+            return;
+        };
+        // If user has an active multi-line selection in the right editor that includes this line,
+        // automatically anchor the review comment to the full selected line range!
+        let anchor = if let Some(ed) = &self.code_editor
+            && ed.has_selection()
+        {
+            let (s, e) = ed.ordered_selection();
+            let sel_start = s.line + 1;
+            let sel_end = if e.col == 0 && e.line > s.line {
+                e.line
+            } else {
+                e.line + 1
+            };
+            if line_no >= sel_start && line_no <= sel_end {
+                ReviewAnchor::normalized_line_range(sel_start, sel_end)
+            } else {
+                ReviewAnchor::normalized_line_range(line_no, line_no)
+            }
+        } else {
+            ReviewAnchor::normalized_line_range(line_no, line_no)
+        };
+        let lines = self.current_working_tree_lines();
+        let snippet = extract_code_snippet(&lines, &anchor, 12);
+        self.review_draft = Some(ReviewDraft {
+            file_path: file_key,
+            anchor,
+            code_snippet: snippet,
+            editing_id: None,
+        });
+        self.review_popover_open = false;
+        self.review_input.update(cx, |i, cx| i.set_text("", cx));
+        let fh = self.review_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn open_review_draft_from_selection_or_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file_key) = self.selected_file_path.clone() else {
+            return;
+        };
+        let anchor = if let Some(ed) = &self.code_editor
+            && ed.has_selection()
+        {
+            let (s, e) = ed.ordered_selection();
+            let sel_start = s.line + 1;
+            let sel_end = if e.col == 0 && e.line > s.line {
+                e.line
+            } else {
+                e.line + 1
+            };
+            ReviewAnchor::normalized_line_range(sel_start, sel_end)
+        } else if self.right_editor_focus.is_focused(window)
+            && let Some(ed) = &self.code_editor
+        {
+            let ln = ed.cursor.line + 1;
+            ReviewAnchor::normalized_line_range(ln, ln)
+        } else {
+            ReviewAnchor::File
+        };
+        let lines = self.current_working_tree_lines();
+        let snippet = extract_code_snippet(&lines, &anchor, 12);
+        self.review_draft = Some(ReviewDraft {
+            file_path: file_key,
+            anchor,
+            code_snippet: snippet,
+            editing_id: None,
+        });
+        self.review_popover_open = false;
+        self.review_input.update(cx, |i, cx| i.set_text("", cx));
+        let fh = self.review_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn edit_review_comment(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(existing) = self.review_comments.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.review_draft = Some(ReviewDraft {
+            file_path: existing.file_path,
+            anchor: existing.anchor,
+            code_snippet: existing.code_snippet,
+            editing_id: Some(existing.id),
+        });
+        self.review_input
+            .update(cx, |i, cx| i.set_text(existing.body, cx));
+        let fh = self.review_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn save_review_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.review_draft.take() else {
+            return;
+        };
+        let body = self.review_input.read(cx).text().trim().to_string();
+        if body.is_empty() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(edit_id) = draft.editing_id {
+            if let Some(c) = self.review_comments.iter_mut().find(|c| c.id == edit_id) {
+                c.body = body;
+                c.status = ReviewStatus::Pending;
+            }
+        } else {
+            self.review_comments.push(ReviewComment::new(
+                draft.file_path,
+                draft.anchor,
+                draft.code_snippet,
+                body,
+            ));
+        }
+        self.review_input.update(cx, |i, cx| i.clear(cx));
+        self.persist_reviews();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cancel_review_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_draft = None;
+        self.review_input.update(cx, |i, cx| i.clear(cx));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn toggle_review_expanded(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(c) = self.review_comments.iter_mut().find(|c| c.id == id) {
+            c.expanded = !c.expanded;
+            cx.notify();
+        }
+    }
+
+    fn toggle_review_resolved(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Clicking ✓ on an auto-detected Updated note confirms the AI fix and dismisses it cleanly.
+        if self
+            .review_comments
+            .iter()
+            .any(|c| c.id == id && c.status == ReviewStatus::Updated)
+        {
+            self.delete_review_comment(id, cx);
+            return;
+        }
+        if let Some(c) = self.review_comments.iter_mut().find(|c| c.id == id) {
+            c.status = if c.status == ReviewStatus::Resolved {
+                ReviewStatus::Pending
+            } else {
+                ReviewStatus::Resolved
+            };
+            self.persist_reviews();
+            cx.notify();
+        }
+    }
+
+    fn delete_review_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.review_comments.retain(|c| c.id != id);
+        if self
+            .review_draft
+            .as_ref()
+            .and_then(|d| d.editing_id.as_deref())
+            == Some(id)
+        {
+            self.review_draft = None;
+        }
+        if self.review_comments.is_empty() {
+            self.review_popover_open = false;
+        }
+        self.persist_reviews();
+        cx.notify();
+    }
+
+    fn clear_reviews(&mut self, only_non_pending: bool, cx: &mut Context<Self>) {
+        if only_non_pending {
+            self.review_comments
+                .retain(|c| c.status == ReviewStatus::Pending);
+        } else {
+            self.review_comments.clear();
+            self.review_draft = None;
+        }
+        if self.review_comments.is_empty() {
+            self.review_popover_open = false;
+        }
+        self.persist_reviews();
+        cx.notify();
+    }
+
+    fn copy_reviews_for_ai(&mut self, include_copied: bool, cx: &mut Context<Self>) {
+        let has_pending = self
+            .review_comments
+            .iter()
+            .any(|c| c.status == ReviewStatus::Pending);
+
+        let targets: Vec<&ReviewComment> = if !include_copied && has_pending {
+            self.review_comments
+                .iter()
+                .filter(|c| c.status == ReviewStatus::Pending)
+                .collect()
+        } else {
+            self.review_comments
+                .iter()
+                .filter(|c| c.status != ReviewStatus::Resolved)
+                .collect()
+        };
+
+        if targets.is_empty() {
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: "No active AI review notes to copy.".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        let count = targets.len();
+        let prompt = format_review_prompt(&targets);
+        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+
+        for c in &mut self.review_comments {
+            if c.status == ReviewStatus::Pending {
+                c.status = ReviewStatus::Copied;
+            }
+        }
+        self.review_popover_open = false;
+        self.persist_reviews();
+
+        let noun = if count == 1 { "note" } else { "notes" };
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Copied {count} AI review {noun} to clipboard"),
+        });
+        cx.notify();
+    }
+
+    fn jump_to_review_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(comment) = self.review_comments.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.active_view = ActiveView::Commit;
+        self.sidebar_tab = CommitSidebarTab::Changes;
+        self.review_popover_open = false;
+
+        let target_line = comment.anchor.start_line();
+        if self.selected_file_path.as_deref() != Some(comment.file_path.as_str()) {
+            self.save_inline_edits(cx);
+            self.selected_file_path = Some(comment.file_path.clone());
+            self.expanded_folds.clear();
+            self.load_selected_commit_diff_async(cx);
+        } else if let Some(ln) = target_line
+            && let Some(loaded) = &self.diff_loaded
+        {
+            let file_comments: Vec<ReviewComment> = self
+                .review_comments
+                .iter()
+                .filter(|c| c.file_path == comment.file_path)
+                .cloned()
+                .collect();
+            let lh = metrics::code_line_height(self.code_font_size);
+            if let Some(disp_row) = side_by_side_display_row_for_line(
+                &loaded.diff,
+                &file_comments,
+                self.review_draft.as_ref(),
+                lh,
+                ln,
+            ) {
+                self.diff_right_scroll
+                    .scroll_to_item(disp_row, ScrollStrategy::Center);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_review_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.review_popover_open {
+            return None;
+        }
+        let theme = self.theme;
+        let pending_count = self
+            .review_comments
+            .iter()
+            .filter(|c| c.status == ReviewStatus::Pending)
+            .count();
+        let active_count = self
+            .review_comments
+            .iter()
+            .filter(|c| c.status != ReviewStatus::Resolved)
+            .count();
+        let sent_or_resolved = self
+            .review_comments
+            .iter()
+            .filter(|c| c.status != ReviewStatus::Pending)
+            .count();
+        let total = self.review_comments.len();
+
+        // Group comments by file_path preserving sorted deterministic order
+        let mut by_file: std::collections::BTreeMap<&str, Vec<&ReviewComment>> =
+            std::collections::BTreeMap::new();
+        for c in &self.review_comments {
+            by_file.entry(c.file_path.as_str()).or_default().push(c);
+        }
+
+        let mut list = div()
+            .id("review-popover-list")
+            .w_full()
+            .max_h(px(360.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.review_popover_scroll)
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if by_file.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("No AI review notes yet."),
+            );
+        } else {
+            for (file_idx, (file_path, mut items)) in by_file.into_iter().enumerate() {
+                items.sort_by_key(|c| match c.anchor {
+                    ReviewAnchor::File => (0usize, 0usize),
+                    ReviewAnchor::LineRange {
+                        start_line,
+                        end_line,
+                    } => (start_line, end_line),
+                });
+
+                let mut group_col = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(file_type_icon(file_path, &theme))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child(file_path.to_string()),
+                            ),
+                    );
+
+                for (item_idx, c) in items.into_iter().enumerate() {
+                    let is_resolved = c.status == ReviewStatus::Resolved;
+                    let is_updated = c.status == ReviewStatus::Updated;
+                    let (badge_bg, badge_fg) = match c.status {
+                        ReviewStatus::Pending => {
+                            (theme.border_focus.opacity(0.16), theme.border_focus)
+                        }
+                        ReviewStatus::Copied => (theme.surface_elevated, theme.text_secondary),
+                        ReviewStatus::Updated | ReviewStatus::Resolved => {
+                            (theme.git_added.opacity(0.16), theme.git_added)
+                        }
+                    };
+                    let id_jump = c.id.clone();
+                    let id_res = c.id.clone();
+                    let id_del = c.id.clone();
+                    let snippet_preview = c.body.lines().next().unwrap_or("").to_string();
+
+                    group_col = group_col.child(
+                        div()
+                            .id(SharedString::from(format!("rev-pop-{file_idx}-{item_idx}")))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.editor_bg)
+                            .border_1()
+                            .border_color(if is_updated {
+                                theme.git_added.opacity(0.35)
+                            } else {
+                                theme.border
+                            })
+                            .hover(|s| s.bg(theme.list_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_review_comment(&id_jump, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .font(crate::ui_helpers::code_font(
+                                                        FontWeight::MEDIUM,
+                                                        gpui::FontStyle::Normal,
+                                                    ))
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(c.anchor.short_label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(badge_bg)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(badge_fg)
+                                                    .child(c.status.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "rev-pop-res-{file_idx}-{item_idx}"
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme.button_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.toggle_review_resolved(&id_res, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .data(icons::CHECK)
+                                                            .size(px(11.5))
+                                                            .text_color(if is_resolved || is_updated {
+                                                                theme.git_added
+                                                            } else {
+                                                                theme.text_muted
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "rev-pop-del-{file_idx}-{item_idx}"
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(theme.button_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.delete_review_comment(&id_del, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        svg()
+                                                            .data(icons::TRASH)
+                                                            .size(px(11.5))
+                                                            .text_color(theme.text_muted),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.0))
+                                    .text_color(if is_resolved {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .child(snippet_preview),
+                            ),
+                    );
+                }
+                list = list.child(group_col);
+            }
+        }
+
+        let card = div()
+            .id("review-popover-card")
+            .absolute()
+            .top(px(metrics::TOP_BAR_HEIGHT + 4.0))
+            .right(px(64.0))
+            .w(px(380.0))
+            .rounded(px(10.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            // Header
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                svg()
+                                    .data(icons::SPARKLES)
+                                    .size(px(13.5))
+                                    .text_color(theme.border_focus),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_bright)
+                                    .child(format!("AI Review Notes ({total})")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(sent_or_resolved > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("rev-clear-sent")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(theme.button_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.clear_reviews(true, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Clear Copied"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("rev-clear-all")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(theme.button_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.error_fg)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.clear_reviews(false, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Clear All"),
+                            ),
+                    ),
+            )
+            .child(list)
+            // Footer Actions
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("rev-copy-all")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(theme.button_bg)
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.copy_reviews_for_ai(true, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!("Copy All ({active_count})")),
+                    )
+                    .child(
+                        div()
+                            .id("rev-copy-pending")
+                            .flex_1()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(if pending_count > 0 {
+                                theme.button_primary
+                            } else {
+                                theme.button_bg
+                            })
+                            .hover(|s| {
+                                s.bg(if pending_count > 0 {
+                                    theme.button_primary_hover
+                                } else {
+                                    theme.button_hover
+                                })
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if pending_count > 0 {
+                                gpui::white()
+                            } else {
+                                theme.text_secondary
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.copy_reviews_for_ai(false, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::COPY)
+                                    .size(px(12.0))
+                                    .text_color(if pending_count > 0 {
+                                        gpui::white()
+                                    } else {
+                                        theme.text_secondary
+                                    }),
+                            )
+                            .child(if pending_count > 0 {
+                                format!("Copy Pending ({pending_count})")
+                            } else {
+                                "All Copied".to_string()
+                            }),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("review-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.review_popover_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_floating_toast(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.status_banner.clone()?;
 
@@ -10435,18 +12419,27 @@ fn gitty_config_path() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join(".config/gitty/config"))
 }
 
-fn load_gitty_config() -> (ThemePreference, Vec<PathBuf>) {
+fn load_gitty_config() -> (ThemePreference, Vec<PathBuf>, SavedWindowGeometry) {
     let mut pref = ThemePreference::System;
     let mut recents = Vec::new();
+    let mut geom = SavedWindowGeometry::default();
     let Some(path) = gitty_config_path() else {
-        return (pref, recents);
+        return (pref, recents, geom);
     };
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return (pref, recents);
+        return (pref, recents, geom);
     };
     for line in raw.lines() {
         if let Some(val) = line.strip_prefix("theme=") {
             pref = ThemePreference::parse(val);
+        } else if let Some(val) = line.strip_prefix("window_size=") {
+            if let Some((w_s, h_s)) = val.trim().split_once(',')
+                && let (Ok(w), Ok(h)) = (w_s.trim().parse::<f32>(), h_s.trim().parse::<f32>())
+            {
+                geom = SavedWindowGeometry::clamped(w, h, geom.maximized);
+            }
+        } else if let Some(val) = line.strip_prefix("window_maximized=") {
+            geom.maximized = matches!(val.trim(), "1" | "true" | "yes");
         } else if let Some(val) = line.strip_prefix("recent=") {
             let pb = PathBuf::from(val.trim());
             if pb.is_dir() && !recents.contains(&pb) {
@@ -10455,17 +12448,23 @@ fn load_gitty_config() -> (ThemePreference, Vec<PathBuf>) {
         }
     }
     recents.truncate(10);
-    (pref, recents)
+    (pref, recents, geom)
 }
 
-fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf]) {
+fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf], geom: SavedWindowGeometry) {
     let Some(path) = gitty_config_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut buf = format!("theme={}\n", pref.as_str());
+    let mut buf = format!(
+        "theme={}\nwindow_size={},{}\nwindow_maximized={}\n",
+        pref.as_str(),
+        geom.width.round() as u32,
+        geom.height.round() as u32,
+        geom.maximized
+    );
     for p in recents.iter().take(10) {
         buf.push_str("recent=");
         buf.push_str(&p.to_string_lossy());

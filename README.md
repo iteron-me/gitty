@@ -20,6 +20,7 @@ Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, B
 ## Features
 
 - **Side-by-Side Diff & Inline Editing** — Per-hunk staging/rollback, word-level highlights, Tree-sitter syntax, image preview, and direct right-pane editing with auto-save.
+- **AI Review Notes** — Add inline single-line, multi-line (`⌘⇧C`), or file-level review notes while auditing diffs, copy them as a structured Markdown prompt with line-numbered code context for any AI coding agent, and automatically collapse notes as `Updated` once edits land or clear them on commit/rollback.
 - **Git Blame** — Per-line recency heat-map with click-to-jump into Git Log.
 - **Git Log & Stash** — Multi-branch graph, `Text / User / Date / Paths` filters, multi-commit inspection, native Stash, and sub-repository support.
 - **System `git` Backend** — Full compatibility with SSH, GPG signing, hooks, and worktrees.
@@ -27,7 +28,15 @@ Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, B
 
 ## Screenshots
 
+### AI Review Notes & Prompt Export
+
+![AI Review Notes and Prompt Export](docs/screenshots/ai-review.png)
+
+### Light Mode & Git Blame
+
 ![Light Mode and Git Blame](docs/screenshots/blame-light.png)
+
+### Git Log & Branch Graph
 
 ![Git Log and Branch Graph](docs/screenshots/git-log.png)
 

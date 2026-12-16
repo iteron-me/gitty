@@ -20,6 +20,7 @@ Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Bla
 ## 特性
 
 - **左右 Diff 与行内编辑** — 支持按 Hunk 勾选提交/回滚、词级高亮、语法高亮与图片预览，右侧可直接编辑并自动保存。
+- **AI Review 批注** — 审阅 Diff 时可直接对单行、多行（`⌘⇧C`）或整文件添加 `✦` 批注，一键复制为带路径、行号与代码片段的结构化 Markdown 提示词交给任意 AI Coding Agent；代码修改后自动折叠为 `Updated` 确认条，提交或回滚后自动清理。
 - **Git Blame** — 逐行时间热度色带标注，点击直接跳转 Git Log 对应提交。
 - **Git Log 与 Stash** — 多分支提交图、`Text / User / Date / Paths` 筛选、多选提交汇总、原生 Stash 与子仓库支持。
 - **原生 `git` CLI** — 完整兼容 SSH、GPG 签名、Hooks 与 Worktree。
@@ -27,7 +28,15 @@ Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Bla
 
 ## 截图
 
+### AI Review 批注与提示词导出
+
+![AI Review 批注与结构化 Prompt 复制](docs/screenshots/ai-review.png)
+
+### 日间模式与 Git Blame
+
 ![日间模式与 Git Blame](docs/screenshots/blame-light.png)
+
+### Git Log 与分支图
 
 ![Git Log 与分支图](docs/screenshots/git-log.png)
 
