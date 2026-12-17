@@ -51,7 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Build Gitty.app and package DMG
@@ -75,6 +79,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Configure git identity for integration tests
         shell: pwsh
@@ -82,6 +88,8 @@ jobs:
           git config --global user.name "CI Tester"
           git config --global user.email "ci@gitty.local"
           git config --global init.defaultBranch main
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Build and package Windows installer & portable ZIP

@@ -103,6 +103,14 @@ fn is_allowed_download_url(url: &str) -> bool {
         || url.starts_with("https://release-assets.githubusercontent.com/")
 }
 
+#[cfg(target_os = "windows")]
+fn is_windows_portable_install() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| !dir.join("unins000.exe").is_file()))
+        .unwrap_or(false)
+}
+
 fn expected_asset_suffixes() -> &'static [&'static str] {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -114,7 +122,11 @@ fn expected_asset_suffixes() -> &'static [&'static str] {
     }
     #[cfg(target_os = "windows")]
     {
-        &["-windows-x64-setup.exe"]
+        if is_windows_portable_install() {
+            &["-windows-x64-portable.zip"]
+        } else {
+            &["-windows-x64-setup.exe"]
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -553,25 +565,58 @@ fi
     #[cfg(target_os = "windows")]
     {
         let pid = std::process::id();
-        let setup_path = prepared.staged_path.to_string_lossy().replace('\'', "''");
-        let temp_dir = prepared.temp_dir.to_string_lossy().replace('\'', "''");
-        let exe_path = std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("Gitty.exe"))
-            .to_string_lossy()
-            .replace('\'', "''");
+        let staged_clean =
+            jetdiff_git_core::strip_windows_verbatim_prefix(prepared.staged_path.clone());
+        let temp_clean =
+            jetdiff_git_core::strip_windows_verbatim_prefix(prepared.temp_dir.clone());
+        let exe_clean = jetdiff_git_core::strip_windows_verbatim_prefix(
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Gitty.exe")),
+        );
+        let exe_dir_clean = exe_clean
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let setup_path = staged_clean.to_string_lossy().replace('\'', "''");
+        let temp_dir = temp_clean.to_string_lossy().replace('\'', "''");
+        let exe_path = exe_clean.to_string_lossy().replace('\'', "''");
+        let exe_dir = exe_dir_clean.to_string_lossy().replace('\'', "''");
         let reopen_arg = reopen_repo
-            .map(|p| p.to_string_lossy().replace('\'', "''"))
+            .map(|p| {
+                jetdiff_git_core::strip_windows_verbatim_prefix(p.to_path_buf())
+                    .to_string_lossy()
+                    .replace('\'', "''")
+            })
             .unwrap_or_default();
 
-        let ps_script = format!(
-            "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
-             $p = Start-Process -FilePath '{setup_path}' -ArgumentList '/SILENT','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru; \
-             if ($p.ExitCode -eq 0) {{ \
-               if ('{reopen_arg}' -ne '') {{ Start-Process -FilePath '{exe_path}' -ArgumentList '{reopen_arg}' }} \
-               else {{ Start-Process -FilePath '{exe_path}' }} \
-             }}; \
-             Remove-Item -Recurse -Force '{temp_dir}' -ErrorAction SilentlyContinue"
-        );
+        let is_portable_zip = staged_clean
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+
+        let ps_script = if is_portable_zip {
+            format!(
+                "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                 Start-Sleep -Milliseconds 300; \
+                 try {{ \
+                   Expand-Archive -Path '{setup_path}' -DestinationPath '{exe_dir}' -Force; \
+                   if ('{reopen_arg}' -ne '') {{ Start-Process -FilePath '{exe_path}' -ArgumentList '\"{reopen_arg}\"' }} \
+                   else {{ Start-Process -FilePath '{exe_path}' }} \
+                 }} finally {{ \
+                   Remove-Item -Recurse -Force '{temp_dir}' -ErrorAction SilentlyContinue \
+                 }}"
+            )
+        } else {
+            format!(
+                "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                 $p = Start-Process -FilePath '{setup_path}' -ArgumentList '/SILENT','/NORESTART','/CLOSEAPPLICATIONS','\"/DIR={exe_dir}\"' -Wait -PassThru; \
+                 if ($p.ExitCode -eq 0) {{ \
+                   if ('{reopen_arg}' -ne '') {{ Start-Process -FilePath '{exe_path}' -ArgumentList '\"{reopen_arg}\"' }} \
+                   else {{ Start-Process -FilePath '{exe_path}' }} \
+                 }}; \
+                 Remove-Item -Recurse -Force '{temp_dir}' -ErrorAction SilentlyContinue"
+            )
+        };
 
         let mut cmd = Command::new("powershell");
         configure_no_window(&mut cmd);
@@ -747,6 +792,10 @@ mod tests {
                 {
                     "name": "Gitty-v0.0.3-windows-x64-setup.exe",
                     "browser_download_url": "https://github.com/iteron-me/gitty/releases/download/v0.0.3/Gitty-v0.0.3-windows-x64-setup.exe"
+                },
+                {
+                    "name": "Gitty-v0.0.3-windows-x64-portable.zip",
+                    "browser_download_url": "https://github.com/iteron-me/gitty/releases/download/v0.0.3/Gitty-v0.0.3-windows-x64-portable.zip"
                 }
             ]
         }"#;
@@ -761,6 +810,12 @@ mod tests {
             .unwrap()
             .expect("should pick win setup");
         assert_eq!(win.asset_name, "Gitty-v0.0.3-windows-x64-setup.exe");
+
+        let win_portable =
+            select_release_for_platform(sample, "0.0.2", &["-windows-x64-portable.zip"])
+                .unwrap()
+                .expect("should pick win portable zip");
+        assert_eq!(win_portable.asset_name, "Gitty-v0.0.3-windows-x64-portable.zip");
 
         // Already up to date -> None
         assert!(

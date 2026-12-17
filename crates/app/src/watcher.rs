@@ -35,8 +35,12 @@ fn should_ignore_path(repo_root: &Path, path: &Path) -> bool {
         }
     }
 
-    let s = rel.to_string_lossy();
+    // Normalize `\` -> `/` so `.git\...` filtering works identically on Windows and Unix.
+    let s = rel.to_string_lossy().replace('\\', "/");
     if s == ".git" || s.starts_with(".git/") || s.contains("/.git/") {
+        if s.contains("/logs/") {
+            return true;
+        }
         if s.ends_with("/HEAD")
             || s == ".git/HEAD"
             || s.ends_with("/index")
@@ -69,7 +73,7 @@ fn resolve_linked_gitdir(repo_root: &Path) -> Option<PathBuf> {
         } else {
             repo_root.join(raw_path)
         };
-        return std::fs::canonicalize(&resolved).ok().or(Some(resolved));
+        return Some(jetdiff_git_core::canonicalize_clean(&resolved));
     }
     None
 }
@@ -80,7 +84,7 @@ pub fn start_repo_watcher(
     repo_root: PathBuf,
     on_change: impl Fn() + Send + 'static,
 ) -> anyhow::Result<RepoWatcher> {
-    let canonical_root = std::fs::canonicalize(&repo_root).unwrap_or(repo_root);
+    let canonical_root = jetdiff_git_core::canonicalize_clean(&repo_root);
     let linked_gitdir = resolve_linked_gitdir(&canonical_root);
 
     let (tx, rx) = mpsc::channel::<()>();
@@ -147,4 +151,30 @@ pub fn start_repo_watcher(
         _watcher: watcher,
         stop,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_ignore_git_internals_with_both_slash_styles() {
+        let root = Path::new("/repo");
+        // Unix-style paths
+        assert!(should_ignore_path(root, Path::new("/repo/.git/objects/ab/1234")));
+        assert!(should_ignore_path(root, Path::new("/repo/.git/index.lock")));
+        assert!(!should_ignore_path(root, Path::new("/repo/.git/HEAD")));
+        assert!(!should_ignore_path(root, Path::new("/repo/.git/index")));
+        assert!(!should_ignore_path(root, Path::new("/repo/.git/refs/heads/main")));
+        assert!(!should_ignore_path(root, Path::new("/repo/.git/worktrees/wt1")));
+
+        // Simulated Windows backslash relative paths (tested on all platforms)
+        assert!(should_ignore_path(root, Path::new(r".git\objects\ab\1234")));
+        assert!(should_ignore_path(root, Path::new(r".git\index.lock")));
+        assert!(should_ignore_path(root, Path::new(r".git\logs\HEAD")));
+        assert!(!should_ignore_path(root, Path::new(r".git\HEAD")));
+        assert!(!should_ignore_path(root, Path::new(r".git\index")));
+        assert!(!should_ignore_path(root, Path::new(r".git\refs\heads\main")));
+        assert!(!should_ignore_path(root, Path::new(r".git\worktrees\wt1")));
+    }
 }

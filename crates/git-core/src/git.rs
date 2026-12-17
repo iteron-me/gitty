@@ -57,6 +57,47 @@ fn run_git_string(repo_root: &Path, args: &[&str], read_only: bool) -> Result<St
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Strip the Windows Win32 verbatim prefix (`\\?\C:\...` -> `C:\...`, `\\?\UNC\server\share` -> `\\server\share`)
+/// when safe to do so, so external tools (`git`, `explorer`, `cmd`, `PATH`) and UI display work cleanly on Windows.
+/// No-op on non-Windows paths (or paths exceeding traditional MAX_PATH length).
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    strip_windows_verbatim_prefix_str(s)
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
+
+fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        let stripped = format!(r"\\{unc}");
+        if stripped.len() < 248 {
+            return Some(stripped);
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && rest.len() < 248
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+/// Canonicalize `path` (falling back to `path` itself on error) while stripping Windows `\\?\`
+/// verbatim prefixes so paths stay compatible with Git for Windows, Explorer, PATH, and UI display.
+pub fn canonicalize_clean(path: &Path) -> PathBuf {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(canon)
+}
+
 /// Validate that a relative repo path does not escape `repo_root` via `..`, absolute
 /// components, or intermediate symlinked directories.
 fn safe_repo_join(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
@@ -64,22 +105,25 @@ fn safe_repo_join(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
     if rel.is_absolute() {
         bail!("refusing absolute path inside repo: {rel_path}");
     }
+    let canonical_root = canonicalize_clean(repo_root);
+    let mut joined = canonical_root.clone();
+    // Push each path component individually so Git's `/` separators always convert to the
+    // native OS separator (`\` on Windows), even when `canonical_root` keeps a `\\?\` prefix.
     for comp in rel.components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            bail!("refusing unsafe path traversal: {rel_path}");
+        match comp {
+            Component::Normal(seg) => joined.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("refusing unsafe path traversal: {rel_path}");
+            }
         }
     }
-    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let joined = canonical_root.join(rel);
 
     // Walk up to the nearest existing ancestor directory and verify it resolves inside canonical_root.
     let mut ancestor = joined.parent();
     while let Some(dir) = ancestor {
         if dir.exists() {
-            let canon_dir = fs::canonicalize(dir)?;
+            let canon_dir = strip_windows_verbatim_prefix(fs::canonicalize(dir)?);
             if !canon_dir.starts_with(&canonical_root) {
                 bail!("refusing symlinked path outside repository: {rel_path}");
             }
@@ -111,7 +155,7 @@ pub fn discover_repo_root(path: &Path) -> Result<PathBuf> {
     }
     let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let pb = PathBuf::from(root);
-    Ok(fs::canonicalize(&pb).unwrap_or(pb))
+    Ok(canonicalize_clean(&pb))
 }
 
 /// Resolve the canonical shared `.git` common directory for a repository or any of its linked worktrees.
@@ -128,7 +172,7 @@ pub fn git_common_dir(repo_root: &Path) -> Option<PathBuf> {
     } else {
         repo_root.join(p)
     };
-    Some(fs::canonicalize(&resolved).unwrap_or(resolved))
+    Some(canonicalize_clean(&resolved))
 }
 
 /// Query high-level repository metadata (branch, HEAD, ahead/behind).
@@ -207,9 +251,9 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
         if let Some(p) = path.take() {
             let exists = p.exists();
             let canonical = if exists {
-                fs::canonicalize(&p).unwrap_or(p)
+                canonicalize_clean(&p)
             } else {
-                p
+                strip_windows_verbatim_prefix(p)
             };
             let is_main = worktrees.is_empty();
             worktrees.push(WorktreeInfo {
@@ -492,7 +536,8 @@ pub fn remove_worktree(
     force: bool,
     delete_branch: Option<&str>,
 ) -> Result<()> {
-    let wt_str = wt_path.to_string_lossy().into_owned();
+    let clean_wt = strip_windows_verbatim_prefix(wt_path.to_path_buf());
+    let wt_str = clean_wt.to_string_lossy().into_owned();
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
@@ -979,9 +1024,9 @@ fn head_file_mode(repo_root: &Path, path: &str) -> String {
     "100644".to_string()
 }
 
-fn hash_object_bytes(repo_root: &Path, bytes: &[u8]) -> Result<String> {
+fn hash_object_bytes(repo_root: &Path, rel_path: &str, bytes: &[u8]) -> Result<String> {
     let mut child = git_cmd(repo_root, false)
-        .args(["hash-object", "-w", "--stdin"])
+        .args(["hash-object", "-w", "--stdin", "--path", rel_path])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1153,7 +1198,7 @@ pub fn commit_partial(
                     &diff.hunks,
                     selected_hunks,
                 );
-                let oid = hash_object_bytes(repo_root, partial_text.as_bytes())?;
+                let oid = hash_object_bytes(repo_root, &file.path, partial_text.as_bytes())?;
                 let mode_path = file.old_path.as_deref().unwrap_or(&file.path);
                 let mode = head_file_mode(repo_root, mode_path);
                 let cacheinfo = format!("{mode},{oid},{}", file.path);
@@ -1442,7 +1487,8 @@ pub fn git_log(repo_root: &Path, filter: &LogFilter) -> Result<Vec<CommitEntry>>
         args.push("HEAD".into());
     }
 
-    let trimmed_path = filter.path.trim();
+    let normalized_path = filter.path.trim().replace('\\', "/");
+    let trimmed_path = normalized_path.as_str();
     if !trimmed_path.is_empty()
         && !trimmed_path.contains('*')
         && !trimmed_path.contains('?')
@@ -1665,7 +1711,7 @@ pub fn multi_commit_changed_files(
 
 /// Discover the root repository plus all Git submodules and nested `.git` sub-repositories.
 pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
-    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical_root = canonicalize_clean(repo_root);
     let root_name = canonical_root
         .file_name()
         .and_then(|n| n.to_str())
@@ -1764,7 +1810,7 @@ pub fn discover_sub_repos(repo_root: &Path) -> Vec<SubRepoInfo> {
         if !sub_path.join(".git").exists() {
             continue;
         }
-        let canon = fs::canonicalize(&sub_path).unwrap_or(sub_path);
+        let canon = canonicalize_clean(&sub_path);
         if !seen.insert(canon.clone()) {
             continue;
         }
@@ -2812,5 +2858,97 @@ fn three() { println!(\"3-NEW\"); }
         abort_merge(root).unwrap();
         assert!(!is_merge_in_progress(root));
         assert!(status(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_strip_windows_verbatim_prefix_cases() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\C:\Users\dev\repo").as_deref(),
+            Some(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\server\share\repo").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str("/Users/dev/repo"),
+            None
+        );
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(strip_windows_verbatim_prefix_str(&long_path), None);
+    }
+
+    #[test]
+    fn test_nested_subdirectory_diff_edit_revert_and_autocrlf_partial_commit() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git_string(root, &["config", "core.autocrlf", "true"], false).unwrap();
+
+        let rel = "src/nested/module.rs";
+        fs::create_dir_all(root.join("src").join("nested")).unwrap();
+        let base_crlf = "fn a() {}\r\n// 1\r\n// 2\r\n// 3\r\n// 4\r\nfn b() {}\r\n";
+        fs::write(root.join("src").join("nested").join("module.rs"), base_crlf).unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "initial nested"], false).unwrap();
+
+        let edited_crlf = "fn a_new() {}\r\n// 1\r\n// 2\r\n// 3\r\n// 4\r\nfn b_new() {}\r\n";
+        write_working_file_on_disk(root, rel, edited_crlf).unwrap();
+
+        let changed = status(root).unwrap();
+        let file = changed
+            .iter()
+            .find(|f| f.path == rel)
+            .cloned()
+            .expect("nested file changed");
+
+        // Reading working diff on nested path must return full file content (not empty!)
+        let pair = read_working_diff_contents(root, &file).unwrap();
+        assert!(pair.new_text.contains("a_new"));
+        assert!(pair.new_text.contains("b_new"));
+
+        // Partial commit of hunk 0 only: committed blob in HEAD must be clean LF without `\r`
+        let selected: HashSet<usize> = [0].into_iter().collect();
+        commit_partial(
+            root,
+            "partial nested crlf commit",
+            &[PartialFileCommit {
+                file: file.clone(),
+                selected_hunks: Some(selected),
+                ignore_whitespace: false,
+            }],
+            false,
+            false,
+        )
+        .unwrap();
+
+        let head_blob = run_git_bytes(root, &["cat-file", "blob", "HEAD:src/nested/module.rs"], true)
+            .unwrap();
+        assert!(
+            !head_blob.contains(&b'\r'),
+            "committed blob must not contain raw CR bytes under core.autocrlf=true"
+        );
+        let head_str = String::from_utf8(head_blob).unwrap();
+        assert!(head_str.contains("a_new"));
+        assert!(!head_str.contains("b_new"));
+
+        // Revert remaining hunk 0 in CRLF working tree: working file must stay pure CRLF
+        let pair_after = read_working_diff_contents(root, &file).unwrap();
+        let diff_after = compute_diff(
+            &pair_after.old_text,
+            &pair_after.new_text,
+            DiffOptions::default(),
+            &HashSet::new(),
+        );
+        assert_eq!(diff_after.hunks.len(), 1);
+        let reverted = revert_hunk_on_disk(
+            root,
+            &file,
+            &pair_after.old_text,
+            &pair_after.new_text,
+            &diff_after.hunks[0],
+        )
+        .unwrap();
+        assert!(reverted.contains("\r\n"));
+        assert!(!reverted.replace("\r\n", "").contains('\n'));
     }
 }

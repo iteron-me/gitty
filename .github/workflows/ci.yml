@@ -57,11 +57,18 @@ jobs:
           $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Silent installer exited with $($p.ExitCode)" }
           $gui = Join-Path $installDir "Gitty.exe"
-          $cli = Join-Path $installDir "gitty.exe"
+          $cli = Join-Path $installDir "bin\gitty.exe"
           if (-not (Test-Path $gui)) { throw "Missing installed $gui" }
           if (-not (Test-Path $cli)) { throw "Missing installed $cli" }
+          if ((Get-FileHash -Algorithm SHA256 $gui).Hash -eq (Get-FileHash -Algorithm SHA256 $cli).Hash) {
+            throw "Installed Gitty.exe and bin\gitty.exe must not be identical!"
+          }
+          $guiBytes = [System.IO.File]::ReadAllBytes($gui)
+          $peOffset = [System.BitConverter]::ToInt32($guiBytes, 0x3C)
+          $subsystem = [System.BitConverter]::ToUInt16($guiBytes, $peOffset + 24 + 68)
+          if ($subsystem -ne 2) { throw "Installed Gitty.exe subsystem is $subsystem, expected 2 (Windows GUI)" }
           & $cli --version
-          if ($LASTEXITCODE -ne 0) { throw "Installed gitty.exe --version failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Installed bin\gitty.exe --version failed" }
           Write-Host "Silent Windows install verified cleanly!"
       - name: Upload Windows CI artifacts
         uses: actions/upload-artifact@v4

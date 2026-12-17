@@ -174,11 +174,12 @@ pub fn filter_repo_paths<'a>(
             .collect();
     }
 
-    let tokens: Vec<String> = trimmed
+    let normalized_query = trimmed.replace('\\', "/");
+    let tokens: Vec<String> = normalized_query
         .split_whitespace()
         .map(|t| t.to_ascii_lowercase())
         .collect();
-    let full_lower = trimmed.to_ascii_lowercase();
+    let full_lower = normalized_query.to_ascii_lowercase();
 
     let mut scored: Vec<(u8, u8, usize, &'a str, bool)> = Vec::new();
     let search_dirs = if all_dirs.is_empty() { top_dirs } else { all_dirs };
@@ -1711,5 +1712,9 @@ mod tests {
         // Multi-token path + filename query matches cleanly
         let multi = filter_repo_paths("app diff", &top_dirs, &all_dirs, &files, 10);
         assert_eq!(multi, vec![("crates/app/src/diff_pane.rs", false)]);
+
+        // Windows backslash paths pasted from Explorer/IDE match Git forward-slash paths
+        let win_path = filter_repo_paths(r"crates\app\src\app_view.rs", &top_dirs, &all_dirs, &files, 10);
+        assert_eq!(win_path, vec![("crates/app/src/app_view.rs", false)]);
     }
 }

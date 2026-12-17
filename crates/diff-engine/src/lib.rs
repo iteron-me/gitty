@@ -846,6 +846,21 @@ fn push_raw_line_safe(out: &mut String, raw: &str) {
     out.push_str(raw);
 }
 
+/// Append a line matching the destination file's dominant line ending (`\r\n` vs `\n`),
+/// preventing mixed LF/CRLF when diffing LF Git blobs against CRLF Windows working-tree files.
+fn push_line_matching_eol(out: &mut String, line: &RawLine<'_>, prefer_crlf: bool) {
+    let eol = if prefer_crlf { "\r\n" } else { "\n" };
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    if line.raw.ends_with('\n') {
+        out.push_str(line.display);
+        out.push_str(eol);
+    } else {
+        out.push_str(line.raw);
+    }
+}
+
 /// Build the exact file content produced by applying ONLY the `selected_hunk_ids`
 /// from `new_text` onto `old_text` (used for surgical Partial Commit).
 ///
@@ -859,6 +874,10 @@ pub fn build_partial_content(
 ) -> String {
     let old_lines = split_raw_lines(old_text);
     let new_lines = split_raw_lines(new_text);
+    // When `old_text` is LF-only (standard Git blob) and `new_text` is CRLF (Windows `autocrlf=true`),
+    // normalize selected hunk lines to LF so partial commits never mix CRLF into LF blobs.
+    let normalize_new_to_lf =
+        !old_text.is_empty() && !old_text.contains("\r\n") && new_text.contains("\r\n");
 
     let mut out = String::with_capacity(old_text.len().max(new_text.len()) + 8);
     let mut old_cursor = 0usize;
@@ -873,7 +892,11 @@ pub fn build_partial_content(
             for line in &new_lines[hunk.new_lines.start.min(new_lines.len())
                 ..hunk.new_lines.end.min(new_lines.len())]
             {
-                push_raw_line_safe(&mut out, line.raw);
+                if normalize_new_to_lf {
+                    push_line_matching_eol(&mut out, line, false);
+                } else {
+                    push_raw_line_safe(&mut out, line.raw);
+                }
             }
         } else {
             for line in &old_lines[hunk.old_lines.start.min(old_lines.len())
@@ -898,6 +921,8 @@ pub fn build_partial_content(
 pub fn revert_hunk_in_text(old_text: &str, new_text: &str, hunk: &DiffHunk) -> String {
     let old_lines = split_raw_lines(old_text);
     let new_lines = split_raw_lines(new_text);
+    // Preserve CRLF line endings when reverting a hunk inside a CRLF working-tree file on Windows.
+    let target_crlf = new_text.contains("\r\n");
 
     let mut out = String::with_capacity(new_text.len() + 8);
     let new_start = hunk.new_lines.start.min(new_lines.len());
@@ -909,7 +934,11 @@ pub fn revert_hunk_in_text(old_text: &str, new_text: &str, hunk: &DiffHunk) -> S
         push_raw_line_safe(&mut out, line.raw);
     }
     for line in &old_lines[old_start..old_end] {
-        push_raw_line_safe(&mut out, line.raw);
+        if target_crlf {
+            push_line_matching_eol(&mut out, line, true);
+        } else {
+            push_raw_line_safe(&mut out, line.raw);
+        }
     }
     for line in &new_lines[new_end..] {
         push_raw_line_safe(&mut out, line.raw);
@@ -978,6 +1007,26 @@ line 12 MOD
         assert!(reverted.contains("line 6\n"));
         assert!(!reverted.contains("line 6 MOD"));
         assert!(reverted.contains("line 12 MOD"));
+    }
+
+    #[test]
+    fn test_crlf_preservation_in_revert_and_lf_normalization_in_partial_commit() {
+        // Simulate Windows `core.autocrlf=true`: Git blob is LF, working tree file is CRLF.
+        let old_lf = "a\nb\nc\nd\ne\nf\ng\n";
+        let new_crlf = "a MOD\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng MOD\r\n";
+
+        let diff = compute_diff(old_lf, new_crlf, DiffOptions::default(), &HashSet::new());
+        assert_eq!(diff.hunks.len(), 2);
+
+        // Partial commit of hunk 0 onto LF blob must remain pure LF (no stray `\r`)
+        let selected: HashSet<usize> = [0].into_iter().collect();
+        let partial = build_partial_content(old_lf, new_crlf, &diff.hunks, &selected);
+        assert_eq!(partial, "a MOD\nb\nc\nd\ne\nf\ng\n");
+        assert!(!partial.contains('\r'));
+
+        // Reverting hunk 0 inside CRLF working tree must keep pure CRLF throughout
+        let reverted = revert_hunk_in_text(old_lf, new_crlf, &diff.hunks[0]);
+        assert_eq!(reverted, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng MOD\r\n");
     }
 
     #[test]

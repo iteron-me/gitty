@@ -254,15 +254,23 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             dirs.push(local.join("Programs").join("claude"));
+            dirs.push(local.join("pnpm"));
+            dirs.push(local.join("Volta").join("bin"));
+        }
+        if let Some(nvm_symlink) = std::env::var_os("NVM_SYMLINK").map(PathBuf::from) {
+            dirs.push(nvm_symlink);
         }
         if let Some(home) = user_home_dir() {
             dirs.push(home.join(".local").join("bin"));
             dirs.push(home.join(".cargo").join("bin"));
+            dirs.push(home.join("scoop").join("shims"));
+            dirs.push(home.join(".bun").join("bin"));
         }
     }
 
     let candidates: Vec<String> = if cfg!(target_os = "windows") {
-        vec![format!("{name}.cmd"), format!("{name}.exe"), name.to_string()]
+        // Prefer native `.exe` (e.g. Claude Code native binary) over npm `.cmd` wrappers.
+        vec![format!("{name}.exe"), format!("{name}.cmd"), name.to_string()]
     } else {
         vec![name.to_string()]
     };
@@ -689,10 +697,23 @@ fn wait_child_with_timeout(
             Some(st) => break st,
             None => {
                 if start.elapsed() >= timeout {
+                    // On Windows, npm CLI shims run via `cmd.exe -> node.exe`; kill the whole
+                    // process tree so descendant processes don't keep stdout/stderr pipes open
+                    // and deadlock the reader threads.
+                    #[cfg(target_os = "windows")]
+                    {
+                        let mut tk = Command::new("taskkill");
+                        configure_no_window(&mut tk);
+                        let _ = tk
+                            .args(["/F", "/T", "/PID", &child.id().to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.map(|h| h.join());
-                    let _ = stderr_handle.map(|h| h.join());
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     bail!("{label} timed out after {}s", timeout.as_secs());
                 }
                 std::thread::sleep(Duration::from_millis(40));

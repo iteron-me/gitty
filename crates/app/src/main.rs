@@ -19,8 +19,10 @@ use std::path::PathBuf;
 
 use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowHandle, WindowId, WindowOptions,
-    point, prelude::*, px, size,
+    prelude::*, px, size,
 };
+#[cfg(target_os = "macos")]
+use gpui::point;
 use jetdiff_git_core::{discover_repo_root, git_common_dir};
 use jetdiff_theme::register_embedded_fonts;
 

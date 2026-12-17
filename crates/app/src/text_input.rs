@@ -469,10 +469,14 @@ impl TextInput {
                     } else {
                         None
                     };
-                    self.cursor = if self.multiline {
-                        self.current_line_bounds(self.cursor).start
+                    self.cursor = if cfg!(target_os = "macos") {
+                        if self.multiline {
+                            self.current_line_bounds(self.cursor).start
+                        } else {
+                            0
+                        }
                     } else {
-                        0
+                        prev_word_boundary(&self.content, self.cursor)
                     };
                     self.preferred_x = None;
                     self.ensure_caret_visible();
@@ -486,11 +490,43 @@ impl TextInput {
                     } else {
                         None
                     };
-                    self.cursor = if self.multiline {
-                        self.current_line_bounds(self.cursor).end
+                    self.cursor = if cfg!(target_os = "macos") {
+                        if self.multiline {
+                            self.current_line_bounds(self.cursor).end
+                        } else {
+                            self.content.len()
+                        }
                     } else {
-                        self.content.len()
+                        next_word_boundary(&self.content, self.cursor)
                     };
+                    self.preferred_x = None;
+                    self.ensure_caret_visible();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" => {
+                    self.selection_anchor = if mods.shift {
+                        self.selection_anchor.or(Some(self.cursor))
+                    } else {
+                        None
+                    };
+                    self.cursor = 0;
+                    self.preferred_x = None;
+                    if self.multiline {
+                        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    self.selection_anchor = if mods.shift {
+                        self.selection_anchor.or(Some(self.cursor))
+                    } else {
+                        None
+                    };
+                    self.cursor = self.content.len();
                     self.preferred_x = None;
                     self.ensure_caret_visible();
                     cx.notify();
@@ -526,24 +562,28 @@ impl TextInput {
                     return;
                 }
                 "backspace" => {
-                    if !self.selected_range().is_empty() {
-                        self.delete_backward(cx);
-                    } else {
-                        let target_start = if self.multiline {
-                            self.current_line_bounds(self.cursor).start
+                    if cfg!(target_os = "macos") {
+                        if !self.selected_range().is_empty() {
+                            self.delete_backward(cx);
                         } else {
-                            0
-                        };
-                        if self.cursor > target_start {
-                            self.push_undo();
-                            self.content.replace_range(target_start..self.cursor, "");
-                            self.cursor = target_start;
-                            self.selection_anchor = None;
-                            self.preferred_x = None;
-                            self.pending_scroll_to_caret.set(true);
-                            cx.emit(TextInputEvent::Changed);
-                            cx.notify();
+                            let target_start = if self.multiline {
+                                self.current_line_bounds(self.cursor).start
+                            } else {
+                                0
+                            };
+                            if self.cursor > target_start {
+                                self.push_undo();
+                                self.content.replace_range(target_start..self.cursor, "");
+                                self.cursor = target_start;
+                                self.selection_anchor = None;
+                                self.preferred_x = None;
+                                self.pending_scroll_to_caret.set(true);
+                                cx.emit(TextInputEvent::Changed);
+                                cx.notify();
+                            }
                         }
+                    } else {
+                        self.delete_word_backward(cx);
                     }
                     cx.stop_propagation();
                     return;

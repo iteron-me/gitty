@@ -41,7 +41,7 @@ Name: "addtopath"; Description: "Add 'gitty' CLI to user PATH"; GroupDescription
 
 [Files]
 Source: "{#StageDir}\Gitty.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\gitty.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\bin\gitty.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Gitty"; Filename: "{app}\Gitty.exe"
@@ -108,12 +108,20 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    AddToUserPath(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    // Clean up legacy root PATH entry from earlier installs so `gitty` resolves cleanly to `{app}\bin\gitty.exe`
+    RemoveFromUserPath(ExpandConstant('{app}'));
+    if WizardIsTaskSelected('addtopath') then
+      AddToUserPath(ExpandConstant('{app}\bin'));
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveFromUserPath(ExpandConstant('{app}\bin'));
     RemoveFromUserPath(ExpandConstant('{app}'));
+  end;
 end;

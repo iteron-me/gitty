@@ -17,17 +17,16 @@ use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
     FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
     WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy, abort_merge, add_file_to_git,
-    build_file_tree, checkout_branch, checkout_remote_branch, collect_dir_keys,
+    build_file_tree, canonicalize_clean, checkout_branch, checkout_remote_branch, collect_dir_keys,
     collect_node_paths, commit_partial, compute_group_check_state, create_and_checkout_branch,
     default_worktree_merge_message, delete_file_from_repo, discover_repo_root, discover_sub_repos,
     fetch, file_patch_text, git_blame, git_common_dir, git_log, is_merge_in_progress,
-    last_commit_message,
-    list_authors, list_branches, list_stashes, list_top_level_dirs, list_tracked_files,
-    list_worktrees, merge_worktree_into_base, multi_commit_changed_files, prune_worktrees, pull,
-    push, read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents,
-    read_working_diff_contents_against, remove_worktree, repo_info, revert_hunk_on_disk,
-    rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop, stash_push, status,
-    status_vs_base, write_working_file_on_disk,
+    last_commit_message, list_authors, list_branches, list_stashes, list_top_level_dirs,
+    list_tracked_files, list_worktrees, merge_worktree_into_base, multi_commit_changed_files,
+    prune_worktrees, pull, push, read_commit_diff_contents, read_stash_file_contents,
+    read_working_diff_contents, read_working_diff_contents_against, remove_worktree, repo_info,
+    revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
+    stash_push, status, status_vs_base, strip_windows_verbatim_prefix, write_working_file_on_disk,
 };
 use jetdiff_syntax::{highlight_file, is_fast_inline_highlight};
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
@@ -1053,6 +1052,11 @@ impl JetDiffApp {
         let vp = window.viewport_size();
         let w: f32 = vp.width.into();
         let h: f32 = vp.height.into();
+        // On Windows, minimizing a window fires a transient `(0, 0)` viewport resize event;
+        // ignore degenerate sizes so we never overwrite saved window geometry or maximized state.
+        if !maximized && (w < 100.0 || h < 100.0) {
+            return;
+        }
         let next = if maximized {
             SavedWindowGeometry {
                 maximized: true,
@@ -1292,6 +1296,24 @@ impl JetDiffApp {
             });
         })
         .detach();
+    }
+
+    fn resume_watcher_if_missing(&mut self) {
+        if self._watcher.is_some() {
+            return;
+        }
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel::<()>();
+        if let Ok(watcher) = start_repo_watcher(root, move || {
+            let _ = tx.send(());
+        }) {
+            if let Ok(mut guard) = self.watcher_rx.lock() {
+                *guard = Some(rx);
+            }
+            self._watcher = Some(watcher);
+        }
     }
 
     fn repo_root_for_rel(&self, repo_rel: &str) -> Option<PathBuf> {
@@ -3125,9 +3147,13 @@ impl JetDiffApp {
                                     app.recompute_commit_search(cx);
                                 }
 
+                                let undo_key = crate::ui_helpers::platform_shortcut("⌘Z", "Ctrl+Z");
                                 app.status_banner = Some(StatusBanner {
                                     is_error: false,
-                                    message: format!("Reverted hunk #{} (⌘Z to undo)", hunk_id + 1),
+                                    message: format!(
+                                        "Reverted hunk #{} ({undo_key} to undo)",
+                                        hunk_id + 1
+                                    ),
                                 });
                                 app.suppress_watcher_until =
                                     Some(std::time::Instant::now() + Duration::from_millis(500));
@@ -3172,6 +3198,11 @@ impl JetDiffApp {
                     .flatten();
                 let viewing_removed = self.repo_root.as_ref() == Some(&wt_path);
                 let main_for_switch = main_root.clone();
+                if viewing_removed {
+                    // Release directory watch handles before `git worktree remove` (required on Windows
+                    // where `ReadDirectoryChangesW` locks the directory against deletion).
+                    self._watcher = None;
+                }
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
@@ -3201,6 +3232,9 @@ impl JetDiffApp {
                                 }
                             }
                             Err(err) => {
+                                if viewing_removed {
+                                    app.resume_watcher_if_missing();
+                                }
                                 app.status_banner = Some(StatusBanner {
                                     is_error: true,
                                     message: err.to_string(),
@@ -3692,7 +3726,9 @@ impl JetDiffApp {
                     } else {
                         &l.pair.old_text
                     };
-                    src.split('\n').nth(line_idx)
+                    src.split('\n')
+                        .nth(line_idx)
+                        .map(|l| l.strip_suffix('\r').unwrap_or(l))
                 })
                 .unwrap_or("");
             if click_count >= 3 {
@@ -3780,7 +3816,9 @@ impl JetDiffApp {
                 } else {
                     &l.pair.old_text
                 };
-                src.split('\n').nth(line_idx)
+                src.split('\n')
+                    .nth(line_idx)
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l))
             })
             .unwrap_or("");
         if click_count >= 3 {
@@ -4056,6 +4094,15 @@ impl JetDiffApp {
                     cx.stop_propagation();
                     return;
                 }
+                "y" => {
+                    if let Some(ed) = &mut self.code_editor
+                        && ed.redo()
+                    {
+                        self.apply_code_editor_live_update(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 "z" => {
                     if let Some(ed) = &mut self.code_editor
                         && ed.undo()
@@ -4067,7 +4114,12 @@ impl JetDiffApp {
                 }
                 "left" => {
                     if let Some(ed) = &mut self.code_editor {
-                        ed.move_line_start_smart(mods.shift);
+                        if cfg!(target_os = "macos") {
+                            ed.move_line_start_smart(mods.shift);
+                        } else {
+                            ed.move_word_left(mods.shift);
+                        }
+                        self.ensure_right_caret_visible();
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -4075,7 +4127,30 @@ impl JetDiffApp {
                 }
                 "right" => {
                     if let Some(ed) = &mut self.code_editor {
-                        ed.move_line_end(mods.shift);
+                        if cfg!(target_os = "macos") {
+                            ed.move_line_end(mods.shift);
+                        } else {
+                            ed.move_word_right(mods.shift);
+                        }
+                        self.ensure_right_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.move_doc_start(mods.shift);
+                        self.ensure_right_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    if let Some(ed) = &mut self.code_editor {
+                        ed.move_doc_end(mods.shift);
+                        self.ensure_right_caret_visible();
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -4100,10 +4175,15 @@ impl JetDiffApp {
                     return;
                 }
                 "backspace" => {
-                    if let Some(ed) = &mut self.code_editor
-                        && ed.delete_to_line_start()
-                    {
-                        self.apply_code_editor_live_update(cx);
+                    if let Some(ed) = &mut self.code_editor {
+                        let changed = if cfg!(target_os = "macos") {
+                            ed.delete_to_line_start()
+                        } else {
+                            ed.delete_word_backward()
+                        };
+                        if changed {
+                            self.apply_code_editor_live_update(cx);
+                        }
                     }
                     cx.stop_propagation();
                     return;
@@ -4620,7 +4700,11 @@ impl JetDiffApp {
     }
 
     fn apply_log_path_filter(&mut self, path: String, cx: &mut Context<Self>) {
-        let trimmed = path.trim().trim_end_matches('/').to_string();
+        let trimmed = path
+            .trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
         let is_dir = !trimmed.is_empty()
             && (self
                 .active_log_repo_root()
@@ -6386,7 +6470,10 @@ impl JetDiffApp {
                     .tooltip(move |_, cx| {
                         let tip = repo_btn_tooltip.clone();
                         cx.new(move |_| {
-                            crate::ui_helpers::GittyTooltip::new(tip, Some("⌘O"))
+                            crate::ui_helpers::GittyTooltip::new(
+                                tip,
+                                Some(crate::ui_helpers::platform_shortcut("⌘O", "Ctrl+O")),
+                            )
                         })
                         .into()
                     })
@@ -6873,7 +6960,7 @@ impl JetDiffApp {
                             .bg(gpui::rgba(0xffffff28))
                             .text_size(px(11.0))
                             .text_color(gpui::white())
-                            .child("⌘O"),
+                            .child(crate::ui_helpers::platform_shortcut("⌘O", "Ctrl+O")),
                     ),
             );
 
@@ -7639,7 +7726,7 @@ impl JetDiffApp {
                             icons::REFRESH,
                             false,
                             "Refresh Changes",
-                            Some("⌘R"),
+                            Some(crate::ui_helpers::platform_shortcut("⌘R", "Ctrl+R")),
                             &theme,
                         )
                         .on_mouse_down(
@@ -7657,7 +7744,7 @@ impl JetDiffApp {
                             } else {
                                 "Rollback Selected File"
                             },
-                            Some("⌘⌥Z"),
+                            Some(crate::ui_helpers::platform_shortcut("⌘⌥Z", "Ctrl+Alt+Z")),
                             &theme,
                         )
                         .on_mouse_down(
@@ -8505,7 +8592,7 @@ impl JetDiffApp {
                                 cx.new(|_| {
                                     crate::ui_helpers::GittyTooltip::new(
                                         "Commit selected changes",
-                                        Some("⌘↵"),
+                                        Some(crate::ui_helpers::platform_shortcut("⌘↵", "Ctrl+Enter")),
                                     )
                                 })
                                 .into()
@@ -10718,16 +10805,17 @@ impl JetDiffApp {
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
-                        .child("⌘O"),
+                        .child(crate::ui_helpers::platform_shortcut("⌘O", "Ctrl+O")),
                 )
                 .into_any_element(),
         );
 
+        let panel_left = if cfg!(target_os = "macos") { 76.0 } else { 12.0 };
         let panel = div()
             .id("repo-switcher-panel")
             .absolute()
             .top(px(metrics::TOP_BAR_HEIGHT + 2.0))
-            .left(px(76.0))
+            .left(px(panel_left))
             .w(px(410.0))
             .max_h(px(520.0))
             .overflow_y_scroll()
@@ -11391,7 +11479,7 @@ impl JetDiffApp {
                         "ctx-rollback-multi",
                         icons::ROLLBACK,
                         format!("Rollback {n_rb} Files…"),
-                        Some("⌘⌥Z"),
+                        Some(crate::ui_helpers::platform_shortcut("⌘⌥Z", "Ctrl+Alt+Z")),
                         Some(theme.error_fg),
                     )
                     .on_mouse_down(
@@ -11498,7 +11586,7 @@ impl JetDiffApp {
                         "ctx-rollback",
                         icons::ROLLBACK,
                         "Rollback…".to_string(),
-                        Some("⌘⌥Z"),
+                        Some(crate::ui_helpers::platform_shortcut("⌘⌥Z", "Ctrl+Alt+Z")),
                         Some(theme.error_fg),
                     )
                     .on_mouse_down(
@@ -13371,7 +13459,7 @@ impl JetDiffApp {
                     icons::REFRESH,
                     false,
                     "Refresh Worktree Diff",
-                    Some("⌘R"),
+                    Some(crate::ui_helpers::platform_shortcut("⌘R", "Ctrl+R")),
                     &theme,
                 )
                 .on_mouse_down(
@@ -13997,6 +14085,11 @@ impl JetDiffApp {
         self.wt_last_merge_strategy = strategy;
         modal.merging = true;
         modal.error = None;
+        let paused_watcher = cleanup_after_merge && self.repo_root.as_ref() == Some(&source_path);
+        if paused_watcher {
+            // Release Windows directory watch handle before `git worktree remove` runs post-merge.
+            self._watcher = None;
+        }
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -14053,6 +14146,9 @@ impl JetDiffApp {
                             .collect::<Vec<_>>()
                             .join(", ");
                         if rebased_aborted {
+                            if paused_watcher {
+                                app.resume_watcher_if_missing();
+                            }
                             app.status_banner = Some(StatusBanner {
                                 is_error: true,
                                 message: format!(
@@ -14072,6 +14168,9 @@ impl JetDiffApp {
                         }
                     }
                     Err(err) => {
+                        if paused_watcher {
+                            app.resume_watcher_if_missing();
+                        }
                         if let Some(m) = &mut app.wt_merge_modal {
                             m.merging = false;
                             m.error = Some(err.to_string());
@@ -15634,16 +15733,22 @@ fn launch_macos_preview(path: &std::path::Path, mode: &str) -> anyhow::Result<()
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        // Strip `\\?\` verbatim prefix and convert any `/` from Git relative paths into `\`
+        // because `explorer.exe` and `cmd /C start` do not normalize verbatim paths.
+        let clean_path = strip_windows_verbatim_prefix(path.to_path_buf());
+        let win_str = clean_path.to_string_lossy().replace('/', "\\");
         match mode {
             "reveal" => {
                 let mut cmd = Command::new("explorer");
-                cmd.arg(format!("/select,{}", path.display()));
+                let safe = win_str.replace('"', "");
+                cmd.raw_arg(format!("/select,\"{safe}\""));
                 cmd.spawn()?;
             }
             _ => {
                 let mut cmd = Command::new("cmd");
                 configure_no_window(&mut cmd);
-                cmd.args(["/C", "start", ""]).arg(path).spawn()?;
+                cmd.args(["/C", "start", ""]).arg(&win_str).spawn()?;
             }
         }
     }
@@ -15825,10 +15930,23 @@ fn cli_search_dirs() -> Vec<PathBuf> {
 
 fn is_cli_present_in_dirs(dirs: &[PathBuf]) -> bool {
     let name = cli_binary_name();
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     dirs.iter().any(|dir| {
         let candidate = dir.join(name);
         // `is_file()` follows symlinks, so dangling symlinks return false and trigger reinstall.
-        candidate.is_file()
+        if !candidate.is_file() {
+            return false;
+        }
+        // On case-insensitive filesystems (Windows NTFS), `{app}\Gitty.exe` must not match `gitty.exe`.
+        if let Some(ref me) = current_exe {
+            let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            if &resolved == me {
+                return false;
+            }
+        }
+        true
     })
 }
 
@@ -15880,14 +15998,39 @@ fn ensure_zshrc_has_local_bin(home: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn add_dir_to_windows_user_path(dir: &std::path::Path) -> anyhow::Result<bool> {
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+#[cfg(target_os = "windows")]
+fn add_dir_to_windows_user_path(
+    dir: &std::path::Path,
+    legacy_dir_to_remove: Option<&std::path::Path>,
+) -> anyhow::Result<bool> {
     let dir_str = dir.to_string_lossy().replace('\'', "''");
+    let legacy_str = legacy_dir_to_remove
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
     let script = format!(
         "$dir = '{dir_str}'; \
+         $legacy = '{legacy_str}'; \
          $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-         $parts = if ($cur) {{ $cur -split ';' | Where-Object {{ $_ -ne '' }} }} else {{ @() }}; \
-         if ($parts -notcontains $dir) {{ \
-           $next = ($parts + $dir) -join ';'; \
+         $parts = @(if ($cur) {{ $cur -split ';' | Where-Object {{ $_ -ne '' }} }}); \
+         $filtered = @(if ($legacy -ne '' -and ($legacy -ine $dir)) {{ $parts | Where-Object {{ $_ -ine $legacy }} }} else {{ $parts }}); \
+         $changed = ($filtered.Count -ne $parts.Count); \
+         if ($filtered -notcontains $dir) {{ \
+           $filtered = @($filtered + $dir); \
+           $changed = $true \
+         }}; \
+         if ($changed) {{ \
+           $next = $filtered -join ';'; \
            [Environment]::SetEnvironmentVariable('Path', $next, 'User'); \
            Write-Output 'UPDATED' \
          }} else {{ Write-Output 'EXISTS' }}"
@@ -15908,19 +16051,27 @@ fn add_dir_to_windows_user_path(dir: &std::path::Path) -> anyhow::Result<bool> {
 
 fn install_gitty_cli() -> anyhow::Result<CliInstallOutcome> {
     let exe = std::env::current_exe()?;
+    let exe_canon = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
     let exe_dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot determine executable directory"))?;
 
     let cli_name = cli_binary_name();
-    // Check bundle location `Contents/Resources/bin/gitty` first, then sibling `gitty` / `gitty.exe`
+    // Check macOS bundle (`Contents/Resources/bin/gitty`), Windows (`bin/gitty.exe`), then sibling `gitty`
     let candidates = [
         exe_dir.join("../Resources/bin").join(cli_name),
+        exe_dir.join("bin").join(cli_name),
         exe_dir.join(cli_name),
     ];
     let gitty_src = candidates
         .into_iter()
-        .find(|p| p.is_file())
+        .find(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            resolved != exe_canon
+        })
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "{cli_name} CLI binary not found near {}. Reinstall Gitty or build the workspace.",
@@ -15931,13 +16082,16 @@ fn install_gitty_cli() -> anyhow::Result<CliInstallOutcome> {
 
     #[cfg(target_os = "windows")]
     {
-        let bin_dir = gitty_src
+        let clean_src = strip_windows_verbatim(gitty_src);
+        let bin_dir = clean_src
             .parent()
             .map(PathBuf::from)
-            .unwrap_or_else(|| exe_dir.to_path_buf());
-        let updated = add_dir_to_windows_user_path(&bin_dir)?;
+            .unwrap_or_else(|| strip_windows_verbatim(exe_dir.to_path_buf()));
+        let clean_exe_dir = strip_windows_verbatim(exe_dir.to_path_buf());
+        let legacy_dir = (clean_exe_dir != bin_dir).then_some(clean_exe_dir.as_path());
+        let updated = add_dir_to_windows_user_path(&bin_dir, legacy_dir)?;
         Ok(CliInstallOutcome {
-            dest: gitty_src,
+            dest: clean_src,
             updated_shell_profile: updated,
         })
     }
@@ -16045,7 +16199,8 @@ fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf], geom: SavedWind
 }
 
 fn shorten_home_path(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy();
+    let clean = strip_windows_verbatim_prefix(p.to_path_buf());
+    let s = clean.to_string_lossy();
     if let Some(home) = user_home_dir() {
         let h = home.to_string_lossy();
         if let Some(rest) = s.strip_prefix(h.as_ref()) {
@@ -16061,13 +16216,13 @@ fn wt_is_missing_path(p: &std::path::Path) -> bool {
 
 pub fn normalize_optional_initial_path(raw: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(p) = raw {
-        return Some(std::fs::canonicalize(&p).unwrap_or(p));
+        return Some(canonicalize_clean(&p));
     }
     // When launched directly from Finder/Spotlight (no CLI path arg), cwd is `/` or `$HOME`.
     // Only auto-open cwd if it is actually inside a Git repository; otherwise show Welcome picker!
     let cwd = std::env::current_dir().ok()?;
     let root = discover_repo_root(&cwd).ok()?;
-    Some(std::fs::canonicalize(&root).unwrap_or(root))
+    Some(canonicalize_clean(&root))
 }
 
 fn collect_tree_file_keys(repo_rel: &str, nodes: &[FileTreeNode], out: &mut Vec<String>) {

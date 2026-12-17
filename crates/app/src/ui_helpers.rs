@@ -9,18 +9,41 @@ use jetdiff_git_core::{CheckState, FileStatus, RefKind};
 use jetdiff_syntax::{HighlightSpan, TokenKind};
 use jetdiff_theme::{CODE_FONT_FAMILY, JetBrainsDarkTheme, UI_FONT_FAMILY};
 
-/// Build the JetBrains Mono code font with PingFang SC CJK fallback.
+/// Build the JetBrains Mono code font with platform-appropriate CJK & symbol fallbacks.
 pub fn code_font(weight: FontWeight, style: FontStyle) -> Font {
+    #[cfg(target_os = "macos")]
+    let fallbacks = vec![
+        "PingFang SC".to_string(),
+        "Hiragino Sans GB".to_string(),
+        "Menlo".to_string(),
+    ];
+    #[cfg(target_os = "windows")]
+    let fallbacks = vec![
+        "Microsoft YaHei UI".to_string(),
+        "Microsoft YaHei".to_string(),
+        "Consolas".to_string(),
+        "Segoe UI Symbol".to_string(),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let fallbacks = vec![
+        "Noto Sans CJK SC".to_string(),
+        "DejaVu Sans Mono".to_string(),
+    ];
     Font {
         family: SharedString::from(CODE_FONT_FAMILY),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![
-            "PingFang SC".to_string(),
-            "Hiragino Sans GB".to_string(),
-            "Menlo".to_string(),
-        ])),
+        fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
         weight,
         style,
+    }
+}
+
+/// Platform-aware shortcut display helper (macOS symbols on macOS, readable `Ctrl+` on Windows/Linux).
+pub const fn platform_shortcut(macos: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        other
     }
 }
 

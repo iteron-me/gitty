@@ -56,7 +56,10 @@ impl ReadOnlySelection {
         let lines: Vec<&str> = if full_text.is_empty() {
             vec![""]
         } else {
-            full_text.split('\n').collect()
+            full_text
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .collect()
         };
         let (start, end) = self.ordered();
         extract_text_from_slices(&lines, start, end)
@@ -68,6 +71,7 @@ impl ReadOnlySelection {
 pub struct CodeEditorBuffer {
     pub lines: Vec<String>,
     pub trailing_newline: bool,
+    pub uses_crlf: bool,
     pub original_text: String,
     pub anchor: TextPos,
     pub cursor: TextPos,
@@ -81,6 +85,7 @@ pub struct CodeEditorBuffer {
 impl CodeEditorBuffer {
     pub fn from_text(text: &str) -> Self {
         let trailing_newline = text.ends_with('\n');
+        let uses_crlf = text.contains("\r\n");
         let normalized = text.replace("\r\n", "\n");
         let mut lines: Vec<String> = if normalized.is_empty() {
             vec![String::new()]
@@ -95,10 +100,11 @@ impl CodeEditorBuffer {
         if lines.is_empty() {
             lines.push(String::new());
         }
-        let original = Self::assemble_parts(&lines, trailing_newline);
+        let original = Self::assemble_parts(&lines, trailing_newline, uses_crlf);
         Self {
             lines,
             trailing_newline,
+            uses_crlf,
             original_text: original,
             anchor: TextPos::default(),
             cursor: TextPos::default(),
@@ -110,16 +116,17 @@ impl CodeEditorBuffer {
         }
     }
 
-    fn assemble_parts(lines: &[String], trailing_newline: bool) -> String {
-        let mut out = lines.join("\n");
+    fn assemble_parts(lines: &[String], trailing_newline: bool, uses_crlf: bool) -> String {
+        let eol = if uses_crlf { "\r\n" } else { "\n" };
+        let mut out = lines.join(eol);
         if trailing_newline && (!out.is_empty() || lines.len() > 1) {
-            out.push('\n');
+            out.push_str(eol);
         }
         out
     }
 
     pub fn assemble_text(&self) -> String {
-        Self::assemble_parts(&self.lines, self.trailing_newline)
+        Self::assemble_parts(&self.lines, self.trailing_newline, self.uses_crlf)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1068,5 +1075,26 @@ mod tests {
         assert_eq!(ed.cursor.col, 4);
         ed.move_line_start_smart(false);
         assert_eq!(ed.cursor.col, 0);
+    }
+
+    #[test]
+    fn test_crlf_line_endings_preserved_on_edit_and_save() {
+        let mut ed = CodeEditorBuffer::from_text("line1\r\nline2\r\n");
+        assert!(ed.uses_crlf);
+        assert!(!ed.is_dirty());
+        assert_eq!(ed.assemble_text(), "line1\r\nline2\r\n");
+
+        ed.set_cursor(TextPos::new(0, 5), false);
+        ed.insert_text("_ok");
+        assert!(ed.is_dirty());
+        assert_eq!(ed.assemble_text(), "line1_ok\r\nline2\r\n");
+
+        let sel = ReadOnlySelection {
+            is_right: false,
+            anchor: TextPos::new(0, 0),
+            head: TextPos::new(1, 5),
+            dragging: false,
+        };
+        assert_eq!(sel.extract_text("line1\r\nline2\r\n"), "line1\nline2");
     }
 }

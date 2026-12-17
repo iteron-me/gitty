@@ -36,13 +36,29 @@ fn socket_path() -> PathBuf {
     }
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 fn resolve_target_path(arg: Option<String>) -> Result<PathBuf> {
     let raw = match arg {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().context("failed to read current directory")?,
     };
-    let abs = std::fs::canonicalize(&raw)
-        .with_context(|| format!("path does not exist: {}", raw.display()))?;
+    let abs = strip_windows_verbatim(
+        std::fs::canonicalize(&raw)
+            .with_context(|| format!("path does not exist: {}", raw.display()))?,
+    );
     Ok(if abs.is_file() {
         abs.parent().map(Path::to_path_buf).unwrap_or(abs)
     } else {
@@ -132,38 +148,63 @@ fn try_send_ipc(path: &Path) -> bool {
 }
 
 fn find_gitty_binary() -> Option<PathBuf> {
+    let self_exe = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let is_valid_gui_candidate = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        if let Some(ref me) = self_exe {
+            let cand = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if &cand == me {
+                return false;
+            }
+        }
+        true
+    };
+
     if let Ok(env_bin) = std::env::var("GITTY_BIN") {
         let pb = PathBuf::from(env_bin);
-        if pb.is_file() {
-            return Some(pb);
+        if is_valid_gui_candidate(&pb) {
+            return Some(strip_windows_verbatim(pb));
         }
     }
 
-    // 1. Inside Gitty.app bundle (Contents/Resources/bin/gitty -> Contents/MacOS/Gitty)
-    //    or sibling GUI binary (gitty-gui / Gitty.exe / gitty-gui.exe)
-    if let Ok(exe) = std::env::current_exe() {
-        let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
-        if let Some(dir) = resolved.parent() {
-            #[cfg(target_os = "macos")]
-            {
-                let bundle_bin = dir.join("../../MacOS/Gitty");
-                if bundle_bin.is_file() {
-                    return Some(bundle_bin);
+    // 1. Inside Gitty.app bundle (Contents/Resources/bin/gitty -> Contents/MacOS/Gitty),
+    //    Windows install layout ({app}\bin\gitty.exe -> {app}\Gitty.exe),
+    //    or dev build sibling (gitty-gui / gitty-gui.exe)
+    if let Some(ref resolved) = self_exe
+        && let Some(dir) = resolved.parent()
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let bundle_bin = dir.join("../../MacOS/Gitty");
+            if is_valid_gui_candidate(&bundle_bin) {
+                return Some(bundle_bin);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Avoid `dir.join("..\\Gitty.exe")` because `canonicalize()` returns a `\\?\`
+            // verbatim path on Windows, where Win32 APIs do not resolve `..` components.
+            let mut win_candidates = Vec::new();
+            if let Some(parent) = dir.parent() {
+                win_candidates.push(parent.join("Gitty.exe"));
+            }
+            win_candidates.push(dir.join("gitty-gui.exe"));
+            win_candidates.push(dir.join("Gitty.exe"));
+            for candidate in win_candidates {
+                if is_valid_gui_candidate(&candidate) {
+                    return Some(strip_windows_verbatim(candidate));
                 }
             }
-            #[cfg(target_os = "windows")]
-            for name in ["Gitty.exe", "gitty-gui.exe"] {
-                let sibling = dir.join(name);
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let sibling_gui = dir.join("gitty-gui");
-                if sibling_gui.is_file() {
-                    return Some(sibling_gui);
-                }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let sibling_gui = dir.join("gitty-gui");
+            if is_valid_gui_candidate(&sibling_gui) {
+                return Some(sibling_gui);
             }
         }
     }
@@ -177,7 +218,7 @@ fn find_gitty_binary() -> Option<PathBuf> {
                 .map(|h| h.join("Applications/Gitty.app/Contents/MacOS/Gitty"))
                 .unwrap_or_default(),
         ];
-        candidates.into_iter().find(|c| c.is_file())
+        candidates.into_iter().find(|c| is_valid_gui_candidate(c))
     }
     #[cfg(target_os = "windows")]
     {
@@ -189,7 +230,7 @@ fn find_gitty_binary() -> Option<PathBuf> {
         if let Some(prog_files) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
             candidates.push(prog_files.join("Gitty\\Gitty.exe"));
         }
-        candidates.into_iter().find(|c| c.is_file())
+        candidates.into_iter().find(|c| is_valid_gui_candidate(c))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -204,10 +245,10 @@ fn dirs_home() -> Option<PathBuf> {
 
 fn print_help() {
     println!(
-        "gitty — Native macOS Git Diff & Commit Client\n\n\
+        "gitty — Native macOS & Windows Git Diff & Commit Client\n\n\
          USAGE:\n  gitty [PATH]\n\n\
          Opens PATH (or current Git repository) in Gitty.\n\
-         If Gitty is already running, focuses the existing window and switches/adds a tab via IPC."
+         Opens a new window for a different repository, or focuses the existing window for the same repository."
     );
 }
 
@@ -254,6 +295,6 @@ fn main() -> Result<()> {
     }
 
     bail!(
-        "Could not locate Gitty application binary. Build with `cargo build --release` or install Gitty.app to /Applications."
+        "Could not locate Gitty application binary. Reinstall Gitty, build with `cargo build --release`, or set GITTY_BIN."
     )
 }

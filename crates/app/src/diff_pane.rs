@@ -953,7 +953,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                             icons::ARROW_UP,
                             false,
                             "Previous Change",
-                            Some("⇧F7"),
+                            Some(crate::ui_helpers::platform_shortcut("⇧F7", "Shift+F7")),
                             &theme,
                         )
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| on_prev(window, cx)),
@@ -1283,11 +1283,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
     {
         let on_add_comment = rev.on_start_file_comment.clone();
         let has_active_draft = rev.draft.is_some();
-        let sc = if cfg!(target_os = "macos") {
-            Some("⌘⇧C")
-        } else {
-            Some("Ctrl+⇧C")
-        };
+        let sc = Some(crate::ui_helpers::platform_shortcut("⌘⇧C", "Ctrl+Shift+C"));
         right_controls = right_controls.child(
             icon_button(
                 format!("{pfx}-add-review"),
@@ -1311,7 +1307,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 icons::SEARCH,
                 props.search_open,
                 "Find in Diff",
-                Some("⌘F"),
+                Some(crate::ui_helpers::platform_shortcut("⌘F", "Ctrl+F")),
                 &theme,
             )
             .on_mouse_down(MouseButton::Left, move |_, window, cx| on_search(window, cx)),
@@ -1330,7 +1326,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 } else {
                     "Maximize Diff"
                 },
-                Some("⌘D"),
+                Some(crate::ui_helpers::platform_shortcut("⌘D", "Ctrl+D")),
                 &theme,
             )
             .on_mouse_down(MouseButton::Left, move |_, window, cx| on_max(window, cx)),
@@ -1525,7 +1521,10 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 div()
                     .text_size(px(11.5))
                     .text_color(theme.text_muted)
-                    .child("Use F7 / ⇧F7 to jump between diff hunks"),
+                    .child(crate::ui_helpers::platform_shortcut(
+                        "Use F7 / ⇧F7 to jump between diff hunks",
+                        "Use F7 / Shift+F7 to jump between diff hunks",
+                    )),
             )
             .into_any_element()
     };
@@ -2168,7 +2167,10 @@ fn render_jetbrains_dual_pane(
                             cx.new(|_| {
                                 crate::ui_helpers::GittyTooltip::new(
                                     "Revert hunk",
-                                    Some("⌘Z undo"),
+                                    Some(crate::ui_helpers::platform_shortcut(
+                                        "⌘Z undo",
+                                        "Ctrl+Z undo",
+                                    )),
                                 )
                             })
                             .into()
@@ -4177,7 +4179,9 @@ fn render_binary_preview_pane(
         );
     }
 
-    if let Some(ql_cb) = on_quick_look {
+    if cfg!(target_os = "macos")
+        && let Some(ql_cb) = on_quick_look
+    {
         actions = actions.child(
             div()
                 .id("binary-quick-look")
@@ -4208,6 +4212,11 @@ fn render_binary_preview_pane(
     }
 
     if let Some(rev_cb) = on_reveal_in_finder {
+        let reveal_label = if cfg!(target_os = "windows") {
+            "Reveal in Explorer"
+        } else {
+            "Reveal in Finder"
+        };
         actions = actions.child(
             div()
                 .id("binary-reveal-finder")
@@ -4227,7 +4236,7 @@ fn render_binary_preview_pane(
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     rev_cb(window, cx);
                 })
-                .child("Reveal in Finder"),
+                .child(reveal_label),
         );
     }
 

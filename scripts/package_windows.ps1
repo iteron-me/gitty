@@ -40,15 +40,37 @@ $CliBin = Join-Path $RootDir "target\release\gitty.exe"
 if (-not (Test-Path $GuiBin)) { throw "Missing $GuiBin" }
 if (-not (Test-Path $CliBin)) { throw "Missing $CliBin" }
 
-Copy-Item $GuiBin (Join-Path $StageDir "Gitty.exe")
-Copy-Item $CliBin (Join-Path $StageDir "gitty.exe")
+$GuiDest = Join-Path $StageDir "Gitty.exe"
+$BinDir = Join-Path $StageDir "bin"
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$CliDest = Join-Path $BinDir "gitty.exe"
+
+# Keep GUI (`Gitty.exe`) and CLI (`bin\gitty.exe`) in separate directories because Windows NTFS
+# is case-insensitive (`Gitty.exe` and `gitty.exe` in the same folder would overwrite each other!).
+Copy-Item $GuiBin $GuiDest
+Copy-Item $CliBin $CliDest
+
+# Verify GUI and CLI are distinct binaries and that Gitty.exe uses the Windows GUI subsystem (2)
+$GuiHash = (Get-FileHash -Algorithm SHA256 $GuiDest).Hash
+$CliHash = (Get-FileHash -Algorithm SHA256 $CliDest).Hash
+if ($GuiHash -eq $CliHash) {
+    throw "Packaging error: Gitty.exe and bin\gitty.exe have identical hashes!"
+}
+$GuiBytes = [System.IO.File]::ReadAllBytes($GuiDest)
+$PeOffset = [System.BitConverter]::ToInt32($GuiBytes, 0x3C)
+$OptHeaderOffset = $PeOffset + 24
+$Subsystem = [System.BitConverter]::ToUInt16($GuiBytes, $OptHeaderOffset + 68)
+if ($Subsystem -ne 2) {
+    throw "Packaging error: Gitty.exe PE Subsystem is $Subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
+}
+Write-Host "==> Verified Gitty.exe (GUI subsystem=2, $((Get-Item $GuiDest).Length) bytes) & bin\gitty.exe ($((Get-Item $CliDest).Length) bytes)"
 
 # Smoke-test CLI binary before packaging
-Write-Host "==> Smoke-testing gitty.exe CLI..."
-& (Join-Path $StageDir "gitty.exe") --version
-if ($LASTEXITCODE -ne 0) { throw "gitty.exe --version failed" }
-& (Join-Path $StageDir "gitty.exe") --help | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "gitty.exe --help failed" }
+Write-Host "==> Smoke-testing bin\gitty.exe CLI..."
+& $CliDest --version
+if ($LASTEXITCODE -ne 0) { throw "bin\gitty.exe --version failed" }
+& $CliDest --help | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "bin\gitty.exe --help failed" }
 
 # 1. Portable ZIP
 $ZipName = "Gitty-v$Version-windows-x64-portable.zip"

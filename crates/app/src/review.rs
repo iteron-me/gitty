@@ -383,7 +383,7 @@ fn fnv1a_hex(input: &str) -> String {
 }
 
 fn review_store_path_in(base_dir: &Path, repo_root: &Path, branch: &str) -> PathBuf {
-    let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical = jetdiff_git_core::canonicalize_clean(repo_root);
     let key = format!("{}::{}", canonical.to_string_lossy(), branch);
     let digest = fnv1a_hex(&key);
     base_dir.join(format!("{digest}.json"))
