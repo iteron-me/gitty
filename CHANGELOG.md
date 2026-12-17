@@ -2,6 +2,30 @@
 
 All notable changes to **Gitty** are documented in this file (English & 简体中文).
 
+## [v0.0.9]
+
+### English
+- **Windows Launch & Packaging Fix (Issue #1)**:
+  - Separated the Windows GUI executable (`Gitty.exe`) and CLI binary (`bin\gitty.exe`) so they no longer overwrite each other on Windows' case-insensitive NTFS filesystem.
+  - Added automated PE GUI subsystem (`Subsystem == 2`) and distinct SHA-256 hash verification in `scripts/package_windows.ps1` and CI silent-install smoke tests.
+  - Updated the Inno Setup installer and in-app CLI installer to register `{app}\bin` on user `PATH` and automatically clean up legacy `{app}` `PATH` entries, plus hardened CLI lookup against self-recursion.
+- **Comprehensive Windows Compatibility & Polish**:
+  - Fixed Windows CI compilation error (`unused import: point` under `-D warnings`) and added `cargo clippy` gating to release workflows.
+  - Preserved CRLF line endings during inline editing, saving, and single-hunk revert while normalizing LF for Git partial commits.
+  - Stripped Windows verbatim `\\?\` path prefixes across Git discovery, file watching, CLI/IPC, and self-update, and normalized backslash separators in `.git` watcher filtering.
+  - Added Windows portable ZIP self-update support alongside Inno Setup updates, improved Windows shortcut labels (`Ctrl` / `Shift`), and enhanced Windows AI CLI discovery (`.exe` priority, pnpm/Volta/nvm/Scoop/Bun) with process-tree timeout cleanup.
+
+### 简体中文
+- **修复 Windows 启动仅显示黑框无窗口问题（Issue #1）**：
+  - 将 Windows GUI 主程序（`Gitty.exe`）与命令行工具（`bin\gitty.exe`）分目录存放，彻底解决 NTFS 文件系统不区分大小写导致 CLI 覆盖 GUI 的问题。
+  - 在打包脚本 `scripts/package_windows.ps1` 与 CI 静默安装冒烟测试中增加 PE GUI 子系统（`Subsystem == 2`）与独立 SHA-256 哈希强校验。
+  - 更新 Inno Setup 安装包与软件内 CLI 安装逻辑，自动清理旧版遗留的 `{app}` 用户 `PATH` 并注册 `{app}\bin`，同时彻底防止 CLI 自调用循环。
+- **全面增强 Windows 兼容性与体验**：
+  - 修复 Windows CI 下 `unused import: point` 编译报错，并为发布工作流补齐 `cargo clippy` 检查。
+  - 行内编辑、保存及单 Hunk 回滚完整保留 CRLF 换行符，同时在部分提交时正确适配 Git `autocrlf` / LF 规范。
+  - 统一清理 Windows `\\?\` 路径前缀并兼容反斜杠路径分隔符（覆盖 Git 发现、文件监听、CLI/IPC 及自更新）。
+  - 新增 Windows 绿色便携版（Portable ZIP）内置自更新支持，优化 Windows 平台快捷键提示（`Ctrl` / `Shift`），并完善 Windows AI CLI 自动发现与超时进程树清理。
+
 ## [v0.0.8]
 
 ### English
