@@ -20,7 +20,8 @@ use jetdiff_git_core::{
     build_file_tree, checkout_branch, checkout_remote_branch, collect_dir_keys,
     collect_node_paths, commit_partial, compute_group_check_state, create_and_checkout_branch,
     default_worktree_merge_message, delete_file_from_repo, discover_repo_root, discover_sub_repos,
-    fetch, file_patch_text, git_blame, git_log, is_merge_in_progress, last_commit_message,
+    fetch, file_patch_text, git_blame, git_common_dir, git_log, is_merge_in_progress,
+    last_commit_message,
     list_authors, list_branches, list_stashes, list_top_level_dirs, list_tracked_files,
     list_worktrees, merge_worktree_into_base, multi_commit_changed_files, prune_worktrees, pull,
     push, read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents,
@@ -77,6 +78,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        NewWindow,
         OpenRepository,
         RefreshRepo,
         SaveInlineEdits,
@@ -220,6 +222,28 @@ pub struct LaunchOptions {
     pub persist_window_geometry: bool,
 }
 
+impl LaunchOptions {
+    pub fn blank() -> Self {
+        Self {
+            initial_path: None,
+            initial_view: ActiveView::Commit,
+            compare_top_two: false,
+            select_file: None,
+            initial_blame: false,
+            initial_stash: false,
+            initial_theme: None,
+            persist_window_geometry: true,
+        }
+    }
+
+    pub fn for_path(path: PathBuf) -> Self {
+        Self {
+            initial_path: Some(path),
+            ..Self::blank()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ConfirmAction {
     RollbackFile {
@@ -311,6 +335,8 @@ pub struct JetDiffApp {
 
     // Repositories, Recent Projects, Sub-Repositories & Worktrees
     repo_root: Option<PathBuf>,
+    repo_common_dir: Option<PathBuf>,
+    last_window_title: String,
     recent_repos: Vec<PathBuf>,
     welcome_error: Option<String>,
     opened_tabs: Vec<PathBuf>,
@@ -350,9 +376,8 @@ pub struct JetDiffApp {
     sub_repo_trees: HashMap<String, (Vec<FileTreeNode>, Vec<FileTreeNode>)>,
     collapsed_repos: HashSet<String>,
 
-    // Background watcher & IPC
+    // Background watcher
     _watcher: Option<RepoWatcher>,
-    _ipc_guard: Option<crate::ipc::IpcServerGuard>,
     watcher_rx: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
 
     // Commit View State
@@ -534,8 +559,6 @@ impl Focusable for JetDiffApp {
 impl JetDiffApp {
     pub fn new(
         opts: LaunchOptions,
-        ipc_rx: Option<mpsc::Receiver<PathBuf>>,
-        ipc_guard: Option<crate::ipc::IpcServerGuard>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -770,6 +793,8 @@ impl JetDiffApp {
             bounds_save_gen: 0,
             active_view: opts.initial_view,
             repo_root: None,
+            repo_common_dir: None,
+            last_window_title: "Gitty".to_string(),
             recent_repos: saved_recent_repos,
             welcome_error: None,
             opened_tabs: Vec::new(),
@@ -804,7 +829,6 @@ impl JetDiffApp {
             sub_repo_trees: HashMap::new(),
             collapsed_repos: HashSet::new(),
             _watcher: None,
-            _ipc_guard: ipc_guard,
             watcher_rx: Arc::new(std::sync::Mutex::new(None)),
             sidebar_tab: if opts.initial_stash {
                 CommitSidebarTab::Stash
@@ -963,21 +987,13 @@ impl JetDiffApp {
         // Detect installed local AI CLIs & env keys in background (zero startup block)
         app.refresh_ai_detection_async(cx);
 
-        // Start lightweight background poll loop for IPC & file watcher notifications (zero UI block)
+        // Start lightweight background poll loop for file watcher notifications (zero UI block)
         let watcher_rx_shared = app.watcher_rx.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
-
-                // Drain IPC paths
-                let mut incoming_paths = Vec::new();
-                if let Some(ref rx) = ipc_rx {
-                    while let Ok(p) = rx.try_recv() {
-                        incoming_paths.push(p);
-                    }
-                }
 
                 // Drain file watcher triggers
                 let mut watcher_triggered = false;
@@ -993,17 +1009,12 @@ impl JetDiffApp {
                     break;
                 }
 
-                if !incoming_paths.is_empty() || watcher_triggered {
+                if watcher_triggered {
                     let ok = this.update(cx, |app, cx| {
-                        for path in incoming_paths {
-                            app.open_repository_path(path, cx);
-                            cx.activate(true);
-                        }
                         let watcher_suppressed = app
                             .suppress_watcher_until
                             .is_some_and(|until| std::time::Instant::now() < until);
-                        if watcher_triggered
-                            && !watcher_suppressed
+                        if !watcher_suppressed
                             && !app.committing
                             && !app.is_code_editor_dirty()
                         {
@@ -1069,29 +1080,83 @@ impl JetDiffApp {
         .detach();
     }
 
-    fn cycle_theme_preference(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.theme_pref = self.theme_pref.next();
-        let is_dark = self.theme_pref.resolve_is_dark(window.appearance());
-        JetBrainsDarkTheme::set_active_dark(is_dark);
-        self.theme = JetBrainsDarkTheme::for_dark(is_dark);
-        save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
+    pub fn repo_root(&self) -> Option<&std::path::Path> {
+        self.repo_root.as_deref()
+    }
+
+    pub fn repo_common_dir(&self) -> Option<&std::path::Path> {
+        self.repo_common_dir.as_deref()
+    }
+
+    pub fn show_open_repo_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        if self.repo_root.is_none() {
+            self.welcome_error = Some(msg);
+        } else {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: msg,
+            });
+        }
         cx.notify();
     }
 
-    fn prompt_open_repository(&mut self, cx: &mut Context<Self>) {
+    fn sync_recent_repos_to_other_windows(&self, cx: &mut Context<Self>) {
+        let my_entity = cx.entity_id();
+        let recents = self.recent_repos.clone();
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(wh) = handle.downcast::<JetDiffApp>() {
+                    let _ = wh.update(cx, |other, _, cx| {
+                        if cx.entity_id() != my_entity && other.recent_repos != recents {
+                            other.recent_repos = recents.clone();
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn cycle_theme_preference(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.theme_pref = self.theme_pref.next();
+        let pref = self.theme_pref;
+        let is_dark = pref.resolve_is_dark(window.appearance());
+        JetBrainsDarkTheme::set_active_dark(is_dark);
+        self.theme = JetBrainsDarkTheme::for_dark(is_dark);
+        save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
+        let my_win_id = window.window_handle().window_id();
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if handle.window_id() == my_win_id {
+                    continue;
+                }
+                if let Some(wh) = handle.downcast::<JetDiffApp>() {
+                    let _ = wh.update(cx, |other, _, cx| {
+                        other.theme_pref = pref;
+                        other.theme = JetBrainsDarkTheme::for_dark(is_dark);
+                        cx.notify();
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn prompt_open_repository(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.worktree_menu_open = false;
+        let requester_win = Some(window.window_handle().window_id());
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Open Git Repository".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(chosen) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |app, cx| {
-                    app.open_repository_path(chosen, cx);
+                cx.update(|cx| {
+                    crate::open_or_focus_project(chosen, requester_win, cx);
                 });
             }
         })
@@ -1101,6 +1166,7 @@ impl JetDiffApp {
     fn remove_recent_repo(&mut self, target: &PathBuf, cx: &mut Context<Self>) {
         self.recent_repos.retain(|p| p != target);
         save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
+        self.sync_recent_repos_to_other_windows(cx);
         cx.notify();
     }
 
@@ -1115,15 +1181,16 @@ impl JetDiffApp {
                 .background_executor()
                 .spawn(async move {
                     let root = discover_repo_root(&path)?;
+                    let common_dir = git_common_dir(&root).unwrap_or_else(|| root.clone());
                     if current_root.as_ref() == Some(&root) {
-                        return anyhow::Ok((root, None, None));
+                        return anyhow::Ok((root, common_dir, None, None));
                     }
                     let (tx, rx) = mpsc::channel::<()>();
                     let watcher = start_repo_watcher(root.clone(), move || {
                         let _ = tx.send(());
                     })
                     .ok();
-                    anyhow::Ok((root, watcher, Some(rx)))
+                    anyhow::Ok((root, common_dir, watcher, Some(rx)))
                 })
                 .await;
 
@@ -1131,21 +1198,13 @@ impl JetDiffApp {
                 if app.open_gen != epoch {
                     return;
                 }
-                let (root, new_watcher, new_rx) = match outcome {
+                let (root, common_dir, new_watcher, new_rx) = match outcome {
                     Ok(v) => v,
                     Err(_) => {
                         let msg = format!(
                             "“{path_display}” is not a Git repository. Please choose a folder containing a .git repository.",
                         );
-                        if app.repo_root.is_none() {
-                            app.welcome_error = Some(msg);
-                        } else {
-                            app.status_banner = Some(StatusBanner {
-                                is_error: true,
-                                message: msg,
-                            });
-                        }
-                        cx.notify();
+                        app.show_open_repo_error(msg, cx);
                         return;
                     }
                 };
@@ -1156,8 +1215,10 @@ impl JetDiffApp {
                 app.recent_repos.insert(0, root.clone());
                 app.recent_repos.truncate(10);
                 save_gitty_config(app.theme_pref, &app.recent_repos, app.window_geometry);
+                app.sync_recent_repos_to_other_windows(cx);
 
                 if app.repo_root.as_ref() == Some(&root) {
+                    app.repo_common_dir = Some(common_dir);
                     app.refresh_repo_async(true, cx);
                     return;
                 }
@@ -1167,6 +1228,7 @@ impl JetDiffApp {
                 }
 
                 app.repo_root = Some(root);
+                app.repo_common_dir = Some(common_dir);
                 app.worktree_menu_open = false;
                 app.changes_scope = ChangesScope::Working;
                 app.changes_scope_user_pinned = false;
@@ -6792,8 +6854,8 @@ impl JetDiffApp {
                     .text_color(gpui::white())
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.prompt_open_repository(cx);
+                        cx.listener(|this, _, window, cx| {
+                            this.prompt_open_repository(window, cx);
                         }),
                     )
                     .child(
@@ -6868,8 +6930,9 @@ impl JetDiffApp {
                         .gap(px(8.0))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_repository_path(open_p.clone(), cx);
+                            cx.listener(move |_, _, window, cx| {
+                                let req = Some(window.window_handle().window_id());
+                                crate::open_or_focus_project(open_p.clone(), req, cx);
                             }),
                         )
                         .child(
@@ -10582,9 +10645,11 @@ impl JetDiffApp {
                         .gap(px(1.0))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 this.worktree_menu_open = false;
-                                this.open_repository_path(path.clone(), cx);
+                                let req = Some(window.window_handle().window_id());
+                                crate::open_or_focus_project(path.clone(), req, cx);
+                                cx.notify();
                                 cx.stop_propagation();
                             }),
                         )
@@ -10625,8 +10690,8 @@ impl JetDiffApp {
                 .justify_between()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.prompt_open_repository(cx);
+                    cx.listener(|this, _, window, cx| {
+                        this.prompt_open_repository(window, cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -11942,6 +12007,20 @@ impl EntityInputHandler for JetDiffApp {
 
 impl Render for JetDiffApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let next_title = match self
+            .repo_root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+        {
+            Some(name) if !name.is_empty() => format!("Gitty — {name}"),
+            _ => "Gitty".to_string(),
+        };
+        if self.last_window_title != next_title {
+            window.set_window_title(&next_title);
+            self.last_window_title = next_title;
+        }
+
         let theme = self.theme;
         let top_bar = self.render_top_bar(cx);
         let body = if self.repo_root.is_none() {
@@ -12161,8 +12240,11 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
                 this.handle_redo_action(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenRepository, _, cx| {
-                this.prompt_open_repository(cx);
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
+                crate::open_gitty_window(LaunchOptions::blank(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRepository, window, cx| {
+                this.prompt_open_repository(window, cx);
             }))
             .on_action(cx.listener(|this, _: &RefreshRepo, _, cx| {
                 this.refresh_repo_async(true, cx);

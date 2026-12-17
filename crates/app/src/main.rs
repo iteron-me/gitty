@@ -17,22 +17,25 @@ mod watcher;
 
 use std::path::PathBuf;
 
-#[cfg(target_os = "macos")]
-use gpui::point;
 use gpui::{
-    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowHandle, WindowId, WindowOptions,
+    point, prelude::*, px, size,
 };
+use jetdiff_git_core::{discover_repo_root, git_common_dir};
 use jetdiff_theme::register_embedded_fonts;
 
 use crate::app_view::{
     ActiveView, AddReviewComment, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage,
-    JetDiffApp, LaunchOptions, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction,
+    JetDiffApp, LaunchOptions, NewWindow, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction,
     RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry, SwitchToCommit,
     SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction, ZoomIn, ZoomOut,
     ZoomReset, load_saved_window_geometry, normalize_optional_initial_path,
 };
 #[cfg(target_os = "macos")]
 use crate::app_view::{HideApp, MinimizeWindow};
+
+struct IpcGuardGlobal(Option<crate::ipc::IpcServerGuard>);
+impl gpui::Global for IpcGuardGlobal {}
 
 fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
     let mut path: Option<PathBuf> = None;
@@ -136,6 +139,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-+", ZoomIn, None),
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-o", OpenRepository, None),
         KeyBinding::new("cmd-r", RefreshRepo, None),
         KeyBinding::new("cmd-s", SaveInlineEdits, None),
@@ -166,6 +170,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-n", NewWindow, None),
         KeyBinding::new("ctrl-o", OpenRepository, None),
         KeyBinding::new("ctrl-r", RefreshRepo, None),
         KeyBinding::new("ctrl-s", SaveInlineEdits, None),
@@ -177,12 +182,162 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
     ]);
 }
 
+fn build_window_options(
+    geom: SavedWindowGeometry,
+    cascade_index: usize,
+    cx: &App,
+) -> WindowOptions {
+    let mut bounds = Bounds::centered(None, size(px(geom.width), px(geom.height)), cx);
+    if !geom.maximized && cascade_index > 0 {
+        let step = ((cascade_index % 6) as f32) * 26.0;
+        bounds.origin.x += px(step);
+        bounds.origin.y += px(step);
+    }
+    let window_bounds = if geom.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+    let titlebar = {
+        #[cfg(target_os = "macos")]
+        {
+            Some(TitlebarOptions {
+                title: Some("Gitty".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(13.0))),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Some(TitlebarOptions {
+                title: Some("Gitty".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            })
+        }
+    };
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        titlebar,
+        focus: true,
+        show: true,
+        ..Default::default()
+    }
+}
+
+/// Open a brand-new independent Gitty window (sharing the single process & GPU context).
+pub fn open_gitty_window(opts: LaunchOptions, cx: &mut App) {
+    let geom = load_saved_window_geometry();
+    let cascade_idx = cx.windows().len();
+    let win_opts = build_window_options(geom, cascade_idx, cx);
+    let opening = cx.open_window(win_opts, move |window, cx| {
+        cx.new(|cx| JetDiffApp::new(opts, window, cx))
+    });
+    cx.spawn(async move |_| {
+        if let Err(err) = opening.await {
+            eprintln!("Gitty: failed to open window: {err}");
+        }
+    })
+    .detach();
+    cx.activate(true);
+}
+
+/// Route a project path according to Gitty's multi-window rules:
+/// - Same repository (or any linked worktree of an already-open repository) -> focus & switch in that window.
+/// - Empty Welcome window -> open in that Welcome window.
+/// - Different project -> open a new independent window.
+pub fn open_or_focus_project(
+    path: PathBuf,
+    requester_window: Option<WindowId>,
+    cx: &mut App,
+) {
+    let path_display = path.display().to_string();
+    cx.spawn(async move |cx| {
+        let resolved = cx
+            .background_executor()
+            .spawn(async move {
+                let root = discover_repo_root(&path)?;
+                let common_dir = git_common_dir(&root).unwrap_or_else(|| root.clone());
+                anyhow::Ok((root, common_dir))
+            })
+            .await;
+
+        cx.update(|cx| {
+            let live_windows: Vec<WindowHandle<JetDiffApp>> = cx
+                .windows()
+                .into_iter()
+                .filter_map(|w| w.downcast::<JetDiffApp>())
+                .collect();
+
+            let (root, common_dir) = match resolved {
+                Ok(v) => v,
+                Err(_) => {
+                    let msg = format!(
+                        "“{path_display}” is not a Git repository. Please choose a folder containing a .git repository.",
+                    );
+                    let target = requester_window
+                        .and_then(|id| live_windows.iter().find(|w| w.window_id() == id).copied())
+                        .or_else(|| live_windows.first().copied());
+                    if let Some(win) = target {
+                        let _ = win.update(cx, |app, window, cx| {
+                            app.show_open_repo_error(msg, cx);
+                            window.activate_window();
+                        });
+                    }
+                    return;
+                }
+            };
+
+            // 1. Same repository family (exact root or linked worktree of the same repo) -> switch & focus that window
+            for win in &live_windows {
+                let is_same_project = win
+                    .read_with(cx, |app, _| {
+                        app.repo_common_dir() == Some(common_dir.as_path())
+                            || app.repo_root() == Some(root.as_path())
+                    })
+                    .unwrap_or(false);
+                if is_same_project {
+                    let _ = win.update(cx, |app, window, cx| {
+                        app.open_repository_path(root.clone(), cx);
+                        window.activate_window();
+                    });
+                    cx.activate(true);
+                    return;
+                }
+            }
+
+            // 2. Empty Welcome window (prefer requester window if it's empty) -> reuse it
+            let empty_win = requester_window
+                .and_then(|id| live_windows.iter().find(|w| w.window_id() == id).copied())
+                .filter(|w| w.read_with(cx, |app, _| app.repo_root().is_none()).unwrap_or(false))
+                .or_else(|| {
+                    live_windows
+                        .iter()
+                        .copied()
+                        .find(|w| w.read_with(cx, |app, _| app.repo_root().is_none()).unwrap_or(false))
+                });
+            if let Some(win) = empty_win {
+                let _ = win.update(cx, |app, window, cx| {
+                    app.open_repository_path(root.clone(), cx);
+                    window.activate_window();
+                });
+                cx.activate(true);
+                return;
+            }
+
+            // 3. Different project -> open a brand-new independent window
+            open_gitty_window(LaunchOptions::for_path(root), cx);
+        });
+    })
+    .detach();
+}
+
 fn main() {
     let (launch_opts, isolated, snapshot_out) = parse_cli_args();
     #[cfg(not(feature = "snapshot"))]
     let _ = &snapshot_out;
 
-    // Single-instance IPC fast path: forward path to running Gitty and exit immediately.
+    // Single-instance IPC fast path: forward path to running Gitty (which opens a new window or focuses existing) and exit.
     if !isolated
         && let Some(ref open_path) = launch_opts.initial_path
         && ipc::try_send_open_path(open_path)
@@ -196,11 +351,6 @@ fn main() {
         ipc::start_ipc_server()
     };
 
-    let (ipc_rx, _ipc_guard) = match ipc_bundle {
-        Some((rx, guard)) => (Some(rx), Some(guard)),
-        None => (None, None),
-    };
-
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -209,6 +359,38 @@ fn main() {
             }
 
             bind_jetbrains_shortcuts(cx);
+
+            // Keep IPC server alive at App level across all windows (closing the first window never kills IPC!)
+            if let Some((ipc_rx, ipc_guard)) = ipc_bundle {
+                cx.set_global(IpcGuardGlobal(Some(ipc_guard)));
+                cx.on_app_quit(|cx| {
+                    if cx.has_global::<IpcGuardGlobal>() {
+                        cx.global_mut::<IpcGuardGlobal>().0 = None;
+                    }
+                    async {}
+                })
+                .detach();
+
+                cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(120))
+                            .await;
+                        let mut incoming = Vec::new();
+                        while let Ok(p) = ipc_rx.try_recv() {
+                            incoming.push(p);
+                        }
+                        if !incoming.is_empty() {
+                            cx.update(|cx| {
+                                for p in incoming {
+                                    open_or_focus_project(p, None, cx);
+                                }
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
 
             let geom = if snapshot_out.is_some() {
                 SavedWindowGeometry {
@@ -219,41 +401,11 @@ fn main() {
             } else {
                 load_saved_window_geometry()
             };
-            let bounds = Bounds::centered(None, size(px(geom.width), px(geom.height)), cx);
-            let window_bounds = if geom.maximized {
-                WindowBounds::Maximized(bounds)
-            } else {
-                WindowBounds::Windowed(bounds)
-            };
             let opts = launch_opts.clone();
-            let titlebar = {
-                #[cfg(target_os = "macos")]
-                {
-                    Some(TitlebarOptions {
-                        title: Some("Gitty".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(12.0), px(13.0))),
-                    })
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    Some(TitlebarOptions {
-                        title: Some("Gitty".into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    })
-                }
-            };
-            let opening = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(window_bounds),
-                    titlebar,
-                    focus: true,
-                    show: true,
-                    ..Default::default()
-                },
-                move |window, cx| cx.new(|cx| JetDiffApp::new(opts, ipc_rx, _ipc_guard, window, cx)),
-            );
+            let win_opts = build_window_options(geom, 0, cx);
+            let opening = cx.open_window(win_opts, move |window, cx| {
+                cx.new(|cx| JetDiffApp::new(opts, window, cx))
+            });
 
             cx.spawn(async move |cx| {
                 let handle = match opening.await {

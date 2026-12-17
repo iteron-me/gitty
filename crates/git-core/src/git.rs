@@ -114,6 +114,23 @@ pub fn discover_repo_root(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&pb).unwrap_or(pb))
 }
 
+/// Resolve the canonical shared `.git` common directory for a repository or any of its linked worktrees.
+/// Two worktrees belonging to the same Git repository always share the same common directory.
+pub fn git_common_dir(repo_root: &Path) -> Option<PathBuf> {
+    let raw = run_git_string(repo_root, &["rev-parse", "--git-common-dir"], true).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    let resolved = if p.is_absolute() {
+        p
+    } else {
+        repo_root.join(p)
+    };
+    Some(fs::canonicalize(&resolved).unwrap_or(resolved))
+}
+
 /// Query high-level repository metadata (branch, HEAD, ahead/behind).
 pub fn repo_info(repo_root: &Path) -> Result<RepoInfo> {
     let has_commits = git_cmd(repo_root, true)
