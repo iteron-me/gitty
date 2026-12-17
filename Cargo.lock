@@ -2629,7 +2629,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jetdiff-app"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "gpui",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "jetdiff-cli"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "serde",
@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "jetdiff-diff-engine"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "imara-diff",
  "serde",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "jetdiff-git-core"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "jetdiff-syntax"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "syntect",
  "tree-sitter",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "jetdiff-theme"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "gpui",
