@@ -32,7 +32,7 @@ Whenever the user asks to release a version (for example: **"发布 v0.1.0 版�
    - Confirm `TAG` does not already exist locally (`git tag -l "$TAG"`) or on remote (`git ls-remote --tags origin "refs/tags/$TAG"`).
    - Fetch/sync with `origin/main` (`git fetch origin --tags`) to avoid non-fast-forward push failures.
 3. **Execute release**:
-   - **3a. Update `CHANGELOG.md`**: Add a concise bilingual (`### English` + `### 简体中文`) `## [<TAG>]` section at the top of `CHANGELOG.md` summarizing the new features, improvements, and fixes since the previous tag, and commit it (`docs(changelog): add <TAG> release notes`) before cutting the release. (`.github/workflows/release.yml` automatically extracts `## [<TAG>]` into the GitHub Release description, and falls back to listing Git commits since the previous tag if omitted.)
+   - **3a. Update `CHANGELOG.md`**: Add a detailed, user-facing bilingual (`### English` + `### 简体中文`) `## [<TAG>]` section at the top of `CHANGELOG.md` following the **Changelog Specification** below, and commit it (`docs(changelog): add <TAG> release notes`) before cutting the release. Both `.github/workflows/release.yml` (GitHub Release description) and the in-app post-upgrade release notes modal (`crates/app/src/release_notes.rs`) parse `## [<TAG>]` directly from `CHANGELOG.md`, and `cargo test --workspace` verifies that the current version has a valid bilingual entry.
    - **3b. Run `./scripts/release.sh <VERSION>`** (automates version bump, quality gate, commit/tag, and push):
      - **Version bump**: Updates `[workspace.package] version = "<VERSION>"` in root `Cargo.toml` (all workspace crates inherit `version.workspace = true`, and `scripts/bundle_macos.sh` reads `CFBundleShortVersionString` dynamically from `Cargo.toml` / `VERSION`).
      - **Quality gate**: Runs `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (also refreshes `Cargo.lock`). Aborts on any warning or test failure.
@@ -44,3 +44,42 @@ Whenever the user asks to release a version (for example: **"发布 v0.1.0 版�
      - Actions: `https://github.com/iteron-me/gitty/actions`
      - Release: `https://github.com/iteron-me/gitty/releases/tag/<TAG>`
    - *(Optional)* If the user also wants the local machine updated, run `./scripts/bundle_macos.sh && ./scripts/install.sh`.
+
+## Changelog Specification (`CHANGELOG.md`)
+
+Because `CHANGELOG.md` is the single source of truth for both **GitHub Releases** and the **in-app post-upgrade release notes modal** (`crates/app/src/release_notes.rs`), every new version entry **MUST** strictly follow this structure:
+
+```markdown
+## [vX.Y.Z]
+
+### English
+#### New Features
+- **Feature Title**: One-sentence summary of what the user can do and where to find it.
+  - Key workflow detail, shortcut (`⌘⇧C`), or UI entry point (`Pin` button in sidebar toolbar).
+#### Improvements
+- **Improvement Title**: User-visible enhancement and why it helps.
+#### Bug Fixes
+- **Fix Title**: What broke for the user and how it behaves now.
+
+### 简体中文
+#### 新增功能
+- **功能标题**：一句话说明新增能力与使用入口。
+  - 关键交互细节、快捷键（`⌘⇧C`）或按钮位置（侧栏工具栏 `Pin` 图钉图标）。
+#### 体验优化
+- **优化标题**：用户可感知的体验或性能提升。
+#### 问题修复
+- **修复标题**：修复了什么现象以及现在的正确表现。
+```
+
+Rules for writing high-quality entries:
+1. **Heading format (parser-enforced)**:
+   - Version heading must be `## [vX.Y.Z]` (an optional date suffix like `## [vX.Y.Z] - YYYY-MM-DD` is also allowed).
+   - Must contain both `### English` and `### 简体中文` subsections with matching coverage.
+   - Use standard `####` category headings (`New Features` / `Improvements` / `Bug Fixes` and `新增功能` / `体验优化` / `问题修复`); omit any category that has no items in that release.
+2. **List & inline formatting**:
+   - Top-level bullets start with `- **Short Title**: ...` (Chinese: `- **简短标题**：...`).
+   - Use 2-space indented sub-bullets (`  - ...`) for concrete sub-points, entry points, or shortcuts; avoid deeper nesting (max 2 levels).
+   - Wrap UI labels, commands, shortcuts, filenames, and CLI flags in inline backticks (`` `...` ``) and key titles in `**...**` — the in-app modal renders both with rich typography. Avoid raw Markdown tables, images, or code fences inside version notes.
+3. **User-facing clarity**:
+   - Explain **where the feature lives** and **what problem it solves** from the user's perspective, rather than dumping raw commit messages or internal function names.
+   - Keep entries detailed enough that a user reading only the post-upgrade popup immediately knows how to try every new feature.

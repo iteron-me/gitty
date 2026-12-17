@@ -9,6 +9,7 @@ mod code_editor;
 mod diff_pane;
 mod ipc;
 mod log_pane;
+mod release_notes;
 mod review;
 mod text_input;
 mod ui_helpers;
@@ -48,6 +49,7 @@ fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
     let mut initial_stash = false;
     let mut force_welcome = false;
     let mut initial_theme: Option<ThemePreference> = None;
+    let mut show_release_notes = false;
     let mut isolated = false;
     let mut snapshot_out: Option<PathBuf> = None;
 
@@ -87,6 +89,9 @@ fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
                     };
                 }
             }
+            "--release-notes" => {
+                show_release_notes = true;
+            }
             "--isolated" => {
                 isolated = true;
             }
@@ -117,6 +122,7 @@ fn parse_cli_args() -> (LaunchOptions, bool, Option<PathBuf>) {
             initial_stash,
             initial_theme,
             persist_window_geometry: snapshot_out.is_none(),
+            show_release_notes,
         },
         isolated,
         snapshot_out,

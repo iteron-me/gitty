@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -49,6 +50,10 @@ use crate::diff_pane::{
 use crate::log_pane::{
     DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, extract_tracked_dirs,
     filter_repo_paths, render_log_view,
+};
+use crate::release_notes::{
+    ReleaseNotesEntry, ReleaseNotesLang, build_rich_release_text, current_version_release_notes,
+    should_show_upgrade_notes,
 };
 use crate::review::{
     ReviewAnchor, ReviewComment, ReviewDraft, ReviewStatus, detect_updated_comments_for_file,
@@ -208,8 +213,10 @@ impl SavedWindowGeometry {
 }
 
 pub fn load_saved_window_geometry() -> SavedWindowGeometry {
-    load_gitty_config().2
+    load_gitty_config().window_geometry
 }
+
+static UPGRADE_NOTES_HANDLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
@@ -221,6 +228,7 @@ pub struct LaunchOptions {
     pub initial_stash: bool,
     pub initial_theme: Option<ThemePreference>,
     pub persist_window_geometry: bool,
+    pub show_release_notes: bool,
 }
 
 impl LaunchOptions {
@@ -234,6 +242,7 @@ impl LaunchOptions {
             initial_stash: false,
             initial_theme: None,
             persist_window_geometry: true,
+            show_release_notes: false,
         }
     }
 
@@ -243,6 +252,21 @@ impl LaunchOptions {
             ..Self::blank()
         }
     }
+}
+
+struct ReleaseNotesModalState {
+    entry: ReleaseNotesEntry,
+    upgraded_from: Option<String>,
+    lang: ReleaseNotesLang,
+    scroll_handle: ScrollHandle,
+}
+
+struct GittyConfig {
+    exists: bool,
+    theme_pref: ThemePreference,
+    recent_repos: Vec<PathBuf>,
+    window_geometry: SavedWindowGeometry,
+    last_seen_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +396,8 @@ pub struct JetDiffApp {
     theme_pref: ThemePreference,
     window_geometry: SavedWindowGeometry,
     persist_window_geometry: bool,
+    last_seen_version: Option<String>,
+    release_notes_modal: Option<ReleaseNotesModalState>,
     bounds_save_gen: u64,
     active_view: ActiveView,
 
@@ -636,8 +662,60 @@ impl JetDiffApp {
         let ai_api_model_input =
             cx.new(|cx| TextInput::new("gpt-4o-mini / deepseek-chat / qwen2.5-coder", false, cx));
 
-        let (saved_theme_pref, saved_recent_repos, saved_window_geometry) = load_gitty_config();
+        let saved_cfg = load_gitty_config();
+        let saved_theme_pref = saved_cfg.theme_pref;
+        let saved_recent_repos = saved_cfg.recent_repos;
+        let saved_window_geometry = saved_cfg.window_geometry;
+        let mut last_seen_version = saved_cfg.last_seen_version.clone();
+        let mut release_notes_modal: Option<ReleaseNotesModalState> = None;
+        let mut should_persist_version = false;
+
+        if opts.show_release_notes {
+            if let Some(entry) = current_version_release_notes() {
+                let upgraded_from = saved_cfg
+                    .last_seen_version
+                    .clone()
+                    .filter(|v| v != crate::updater::CURRENT_VERSION);
+                release_notes_modal = Some(ReleaseNotesModalState {
+                    entry,
+                    upgraded_from,
+                    lang: ReleaseNotesLang::detect_default(),
+                    scroll_handle: ScrollHandle::new(),
+                });
+            }
+        } else if opts.persist_window_geometry
+            && !UPGRADE_NOTES_HANDLED.swap(true, Ordering::SeqCst)
+        {
+            if should_show_upgrade_notes(
+                saved_cfg.exists,
+                saved_cfg.last_seen_version.as_deref(),
+                crate::updater::CURRENT_VERSION,
+            ) {
+                if let Some(entry) = current_version_release_notes() {
+                    release_notes_modal = Some(ReleaseNotesModalState {
+                        entry,
+                        upgraded_from: saved_cfg.last_seen_version.clone(),
+                        lang: ReleaseNotesLang::detect_default(),
+                        scroll_handle: ScrollHandle::new(),
+                    });
+                }
+                last_seen_version = Some(crate::updater::CURRENT_VERSION.to_string());
+                should_persist_version = true;
+            } else if !saved_cfg.exists || saved_cfg.last_seen_version.is_none() {
+                last_seen_version = Some(crate::updater::CURRENT_VERSION.to_string());
+                should_persist_version = true;
+            }
+        }
+
         let theme_pref = opts.initial_theme.unwrap_or(saved_theme_pref);
+        if should_persist_version {
+            save_gitty_config(
+                saved_theme_pref,
+                &saved_recent_repos,
+                saved_window_geometry,
+                last_seen_version.as_deref(),
+            );
+        }
         let initial_is_dark = theme_pref.resolve_is_dark(window.appearance());
         JetBrainsDarkTheme::set_active_dark(initial_is_dark);
         let initial_theme = JetBrainsDarkTheme::for_dark(initial_is_dark);
@@ -834,6 +912,8 @@ impl JetDiffApp {
             theme_pref,
             window_geometry: saved_window_geometry,
             persist_window_geometry: opts.persist_window_geometry,
+            last_seen_version,
+            release_notes_modal,
             bounds_save_gen: 0,
             active_view: opts.initial_view,
             repo_root: None,
@@ -1124,7 +1204,12 @@ impl JetDiffApp {
                 .await;
             let _ = this.update(cx, |app, _| {
                 if app.bounds_save_gen == epoch {
-                    save_gitty_config(app.theme_pref, &app.recent_repos, app.window_geometry);
+                    save_gitty_config(
+                        app.theme_pref,
+                        &app.recent_repos,
+                        app.window_geometry,
+                        app.last_seen_version.as_deref(),
+                    );
                 }
             });
         })
@@ -1174,7 +1259,12 @@ impl JetDiffApp {
         let is_dark = pref.resolve_is_dark(window.appearance());
         JetBrainsDarkTheme::set_active_dark(is_dark);
         self.theme = JetBrainsDarkTheme::for_dark(is_dark);
-        save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
+        save_gitty_config(
+            self.theme_pref,
+            &self.recent_repos,
+            self.window_geometry,
+            self.last_seen_version.as_deref(),
+        );
         let my_win_id = window.window_handle().window_id();
         cx.defer(move |cx| {
             for handle in cx.windows() {
@@ -1216,7 +1306,12 @@ impl JetDiffApp {
 
     fn remove_recent_repo(&mut self, target: &PathBuf, cx: &mut Context<Self>) {
         self.recent_repos.retain(|p| p != target);
-        save_gitty_config(self.theme_pref, &self.recent_repos, self.window_geometry);
+        save_gitty_config(
+            self.theme_pref,
+            &self.recent_repos,
+            self.window_geometry,
+            self.last_seen_version.as_deref(),
+        );
         self.sync_recent_repos_to_other_windows(cx);
         cx.notify();
     }
@@ -1265,7 +1360,12 @@ impl JetDiffApp {
                 app.recent_repos.retain(|p| p != &root);
                 app.recent_repos.insert(0, root.clone());
                 app.recent_repos.truncate(10);
-                save_gitty_config(app.theme_pref, &app.recent_repos, app.window_geometry);
+                save_gitty_config(
+                        app.theme_pref,
+                        &app.recent_repos,
+                        app.window_geometry,
+                        app.last_seen_version.as_deref(),
+                    );
                 app.sync_recent_repos_to_other_windows(cx);
 
                 if app.repo_root.as_ref() == Some(&root) {
@@ -12343,6 +12443,479 @@ impl JetDiffApp {
         )
     }
 
+    fn render_release_notes_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.release_notes_modal.as_ref()?;
+        let theme = self.theme;
+        let lang = modal.lang;
+        let is_zh = lang == ReleaseNotesLang::Zh;
+        let tag = modal.entry.tag.clone();
+        let release_url = modal.entry.release_url();
+        let has_both = modal.entry.has_both_languages();
+
+        let title = if is_zh {
+            format!("Gitty {tag} 更新内容")
+        } else {
+            format!("Gitty {tag} Release Notes")
+        };
+        let subtitle = match &modal.upgraded_from {
+            Some(prev) => {
+                let prev_tag = if prev.starts_with('v') {
+                    prev.clone()
+                } else {
+                    format!("v{prev}")
+                };
+                if is_zh {
+                    format!("已从 {prev_tag} 升级至 {tag}")
+                } else {
+                    format!("Upgraded from {prev_tag} to {tag}")
+                }
+            }
+            None => {
+                if is_zh {
+                    format!("已更新至最新版本 {tag}")
+                } else {
+                    format!("Updated to {tag}")
+                }
+            }
+        };
+
+        let mut header_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+        if has_both {
+            let lang_pill = div()
+                .p(px(2.0))
+                .rounded(px(6.0))
+                .bg(theme.editor_bg)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id("rn-lang-zh")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(4.5))
+                        .bg(if is_zh {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| {
+                            s.bg(if is_zh {
+                                theme.list_selected
+                            } else {
+                                theme.button_hover
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .font_weight(if is_zh {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_zh {
+                            theme.text_bright
+                        } else {
+                            theme.text_secondary
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(m) = this.release_notes_modal.as_mut() {
+                                    m.lang = ReleaseNotesLang::Zh;
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("中文"),
+                )
+                .child(
+                    div()
+                        .id("rn-lang-en")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(4.5))
+                        .bg(if !is_zh {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| {
+                            s.bg(if !is_zh {
+                                theme.list_selected
+                            } else {
+                                theme.button_hover
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .font_weight(if !is_zh {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if !is_zh {
+                            theme.text_bright
+                        } else {
+                            theme.text_secondary
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(m) = this.release_notes_modal.as_mut() {
+                                    m.lang = ReleaseNotesLang::En;
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("EN"),
+                );
+            header_right = header_right.child(lang_pill);
+        }
+
+        header_right = header_right.child(
+            div()
+                .id("rn-modal-close-x")
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(theme.button_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.release_notes_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    svg()
+                        .data(icons::CLOSE)
+                        .size(px(13.0))
+                        .text_color(theme.text_secondary),
+                ),
+        );
+
+        let mut body = div()
+            .id("rn-modal-scroll")
+            .w_full()
+            .max_h(px(430.0))
+            .overflow_y_scroll()
+            .track_scroll(&modal.scroll_handle)
+            .px(px(20.0))
+            .py(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0));
+
+        for cat in modal.entry.categories(lang) {
+            let mut section = div().w_full().flex().flex_col().gap(px(8.0));
+
+            if let Some(cat_title) = &cat.title {
+                let lower = cat_title.to_ascii_lowercase();
+                let badge_color = if lower.contains("feature")
+                    || lower.contains("added")
+                    || cat_title.contains("新增")
+                    || cat_title.contains("新功能")
+                {
+                    theme.git_added
+                } else if lower.contains("fix")
+                    || lower.contains("bug")
+                    || cat_title.contains("修复")
+                {
+                    theme.git_untracked
+                } else {
+                    theme.git_modified
+                };
+
+                section = section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .w(px(3.0))
+                                .h(px(12.0))
+                                .rounded(px(1.5))
+                                .bg(badge_color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_color)
+                                .child(cat_title.clone()),
+                        ),
+                );
+            }
+
+            let mut items_col = div().w_full().flex().flex_col().gap(px(10.0));
+            for item in &cat.items {
+                let mut item_block = div().w_full().flex().flex_col().gap(px(5.0));
+
+                item_block = item_block.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .mt(px(7.0))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(theme.button_primary)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .line_height(px(19.5))
+                                .text_color(theme.text_primary)
+                                .child(build_rich_release_text(
+                                    &item.text,
+                                    theme.text_primary,
+                                    &theme,
+                                )),
+                        ),
+                );
+
+                if !item.sub_items.is_empty() {
+                    let mut subs = div()
+                        .w_full()
+                        .pl(px(15.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.5));
+                    for sub in &item.sub_items {
+                        subs = subs.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .mt(px(7.5))
+                                        .w(px(3.5))
+                                        .h(px(3.5))
+                                        .rounded_full()
+                                        .bg(theme.text_muted.opacity(0.65))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.2))
+                                        .line_height(px(18.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(build_rich_release_text(
+                                            sub,
+                                            theme.text_secondary,
+                                            &theme,
+                                        )),
+                                ),
+                        );
+                    }
+                    item_block = item_block.child(subs);
+                }
+
+                items_col = items_col.child(item_block);
+            }
+
+            section = section.child(items_col);
+            body = body.child(section);
+        }
+
+        let footer_link_label = if is_zh {
+            "查看完整更新日志"
+        } else {
+            "Full Changelog"
+        };
+        let footer_ok_label = if is_zh { "知道了" } else { "Got it" };
+
+        let panel = div()
+            .w(px(560.0))
+            .max_w(px(620.0))
+            .rounded(px(12.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .w_full()
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(11.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.button_primary.opacity(0.16))
+                                    .border_1()
+                                    .border_color(theme.button_primary.opacity(0.35))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg()
+                                            .data(icons::SPARKLES)
+                                            .size(px(16.0))
+                                            .text_color(theme.button_primary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_bright)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_muted)
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(header_right),
+            )
+            // Scrollable Release Notes Body
+            .child(body)
+            // Footer
+            .child(
+                div()
+                    .w_full()
+                    .px(px(20.0))
+                    .py(px(13.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.toolbar_bg.opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("rn-modal-full-changelog")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.open_url(&release_url);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(footer_link_label)
+                            .child(
+                                svg()
+                                    .data(icons::EXTERNAL_OPEN)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("rn-modal-ok")
+                            .h(px(30.0))
+                            .px(px(16.0))
+                            .rounded(px(7.0))
+                            .bg(theme.button_primary)
+                            .hover(|s| s.bg(theme.button_primary_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.release_notes_modal = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(footer_ok_label),
+                    ),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::rgba(0x00000088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.release_notes_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
     fn render_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let action = self.confirm_modal.as_ref()?.clone();
         let theme = self.theme;
@@ -12813,6 +13386,9 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
                 if this.confirm_modal.is_some() {
                     this.confirm_modal = None;
+                } else if this.release_notes_modal.is_some() {
+                    this.release_notes_modal = None;
+                    window.focus(&this.focus_handle, cx);
                 } else if this.wt_merge_modal.is_some() {
                     this.wt_merge_modal = None;
                     window.focus(&this.focus_handle, cx);
@@ -12946,6 +13522,9 @@ impl Render for JetDiffApp {
         }
         if let Some(wt_modal) = self.render_worktree_merge_modal(cx) {
             root = root.child(wt_modal);
+        }
+        if let Some(rn_modal) = self.render_release_notes_modal(cx) {
+            root = root.child(rn_modal);
         }
         if let Some(toast) = self.render_floating_toast(cx) {
             root = root.child(toast);
@@ -17367,39 +17946,54 @@ fn gitty_config_path() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join(".config/gitty/config"))
 }
 
-fn load_gitty_config() -> (ThemePreference, Vec<PathBuf>, SavedWindowGeometry) {
-    let mut pref = ThemePreference::System;
-    let mut recents = Vec::new();
-    let mut geom = SavedWindowGeometry::default();
+fn load_gitty_config() -> GittyConfig {
+    let mut cfg = GittyConfig {
+        exists: false,
+        theme_pref: ThemePreference::System,
+        recent_repos: Vec::new(),
+        window_geometry: SavedWindowGeometry::default(),
+        last_seen_version: None,
+    };
     let Some(path) = gitty_config_path() else {
-        return (pref, recents, geom);
+        return cfg;
     };
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return (pref, recents, geom);
+        return cfg;
     };
+    cfg.exists = true;
     for line in raw.lines() {
         if let Some(val) = line.strip_prefix("theme=") {
-            pref = ThemePreference::parse(val);
+            cfg.theme_pref = ThemePreference::parse(val);
         } else if let Some(val) = line.strip_prefix("window_size=") {
             if let Some((w_s, h_s)) = val.trim().split_once(',')
                 && let (Ok(w), Ok(h)) = (w_s.trim().parse::<f32>(), h_s.trim().parse::<f32>())
             {
-                geom = SavedWindowGeometry::clamped(w, h, geom.maximized);
+                cfg.window_geometry = SavedWindowGeometry::clamped(w, h, cfg.window_geometry.maximized);
             }
         } else if let Some(val) = line.strip_prefix("window_maximized=") {
-            geom.maximized = matches!(val.trim(), "1" | "true" | "yes");
+            cfg.window_geometry.maximized = matches!(val.trim(), "1" | "true" | "yes");
+        } else if let Some(val) = line.strip_prefix("last_seen_version=") {
+            let v = val.trim();
+            if !v.is_empty() {
+                cfg.last_seen_version = Some(v.to_string());
+            }
         } else if let Some(val) = line.strip_prefix("recent=") {
             let pb = PathBuf::from(val.trim());
-            if pb.is_dir() && !recents.contains(&pb) {
-                recents.push(pb);
+            if pb.is_dir() && !cfg.recent_repos.contains(&pb) {
+                cfg.recent_repos.push(pb);
             }
         }
     }
-    recents.truncate(10);
-    (pref, recents, geom)
+    cfg.recent_repos.truncate(10);
+    cfg
 }
 
-fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf], geom: SavedWindowGeometry) {
+fn save_gitty_config(
+    pref: ThemePreference,
+    recents: &[PathBuf],
+    geom: SavedWindowGeometry,
+    last_seen_version: Option<&str>,
+) {
     let Some(path) = gitty_config_path() else {
         return;
     };
@@ -17413,6 +18007,11 @@ fn save_gitty_config(pref: ThemePreference, recents: &[PathBuf], geom: SavedWind
         geom.height.round() as u32,
         geom.maximized
     );
+    if let Some(ver) = last_seen_version.map(str::trim).filter(|s| !s.is_empty()) {
+        buf.push_str("last_seen_version=");
+        buf.push_str(ver);
+        buf.push('\n');
+    }
     for p in recents.iter().take(10) {
         buf.push_str("recent=");
         buf.push_str(&p.to_string_lossy());
