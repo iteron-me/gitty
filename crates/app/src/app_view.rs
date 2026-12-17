@@ -1162,6 +1162,68 @@ impl JetDiffApp {
         keys
     }
 
+    /// Return all changed file keys in the exact top-to-bottom visual order displayed
+    /// in the left Commit sidebar (Tree mode: Changes tree -> Unversioned tree with dirs
+    /// before files; Flat mode: tracked -> unversioned; Multi-repo: per-repo order).
+    fn ordered_commit_file_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.sub_repos.len() <= 1 {
+            if self.tree_view_mode {
+                collect_tree_file_keys("", &self.changes_tree, &mut keys);
+                collect_tree_file_keys("", &self.unversioned_tree, &mut keys);
+            } else {
+                for f in self.changed_files.iter().filter(|f| !f.status.is_unversioned()) {
+                    keys.push(f.path.clone());
+                }
+                for f in self.changed_files.iter().filter(|f| f.status.is_unversioned()) {
+                    keys.push(f.path.clone());
+                }
+            }
+        } else {
+            for sr in &self.sub_repos {
+                let files = self
+                    .sub_repo_files
+                    .get(&sr.rel_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if files.is_empty() {
+                    continue;
+                }
+                if self.tree_view_mode {
+                    if let Some((tracked_tree, unv_tree)) = self.sub_repo_trees.get(&sr.rel_path) {
+                        collect_tree_file_keys(&sr.rel_path, tracked_tree, &mut keys);
+                        collect_tree_file_keys(&sr.rel_path, unv_tree, &mut keys);
+                    }
+                } else {
+                    for f in files {
+                        keys.push(make_file_key(&sr.rel_path, &f.path));
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    /// Return changed files in the exact top-to-bottom visual order of the Log file tree.
+    fn ordered_log_commit_files(&self) -> Vec<ChangedFile> {
+        let mut files = Vec::new();
+        collect_tree_changed_files(&self.log_commit_tree, &mut files);
+        if files.is_empty() {
+            return self.log_commit_files.clone();
+        }
+        files
+    }
+
+    fn select_commit_file_key(&mut self, next_key: String, cx: &mut Context<Self>) {
+        self.save_inline_edits(cx);
+        self.selected_file_path = Some(next_key.clone());
+        self.selected_file_keys.clear();
+        self.selected_file_keys.insert(next_key);
+        self.expanded_folds.clear();
+        self.load_selected_commit_diff_async(cx);
+        cx.notify();
+    }
+
     fn selected_file_and_repo(&self) -> Option<(PathBuf, String, ChangedFile)> {
         let key = self.selected_file_path.as_deref()?;
         let (repo_rel, rel_path) = split_file_key(key);
@@ -1356,7 +1418,7 @@ impl JetDiffApp {
         let key = make_file_key(repo_rel, file_path);
 
         // Pick a sensible neighbor before mutating so selection doesn't jump to the top of the tree.
-        let ordered_keys = self.all_changed_file_keys();
+        let ordered_keys = self.ordered_commit_file_keys();
         let next_neighbor = ordered_keys
             .iter()
             .position(|k| k == &key)
@@ -2114,6 +2176,10 @@ impl JetDiffApp {
             return;
         }
 
+        if self.diff_loading {
+            return;
+        }
+
         let hunk_count = self
             .diff_loaded
             .as_ref()
@@ -2169,8 +2235,8 @@ impl JetDiffApp {
             }
         }
 
-        // Boundary reached: seamlessly advance to the next / previous changed file across repos!
-        let all_keys = self.all_changed_file_keys();
+        // Boundary reached: seamlessly advance to the next / previous changed file in sidebar visual order!
+        let all_keys = self.ordered_commit_file_keys();
         if all_keys.len() <= 1 {
             return;
         }
@@ -2186,11 +2252,8 @@ impl JetDiffApp {
         } else {
             cur_idx - 1
         };
-        self.save_inline_edits(cx);
-        self.selected_file_path = Some(all_keys[next_idx].clone());
-        self.expanded_folds.clear();
-        self.load_selected_commit_diff_async(cx);
-        cx.notify();
+        let next_key = all_keys[next_idx].clone();
+        self.select_commit_file_key(next_key, cx);
     }
 
     fn selected_hunks_for_current_file(&self) -> Option<HashSet<usize>> {
@@ -8328,7 +8391,7 @@ impl JetDiffApp {
     }
 
     fn navigate_commit_file(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let keys = self.all_changed_file_keys();
+        let keys = self.ordered_commit_file_keys();
         if keys.is_empty() {
             return;
         }
@@ -8345,11 +8408,7 @@ impl JetDiffApp {
             return;
         };
         let next_key = keys[next_idx].clone();
-        self.save_inline_edits(cx);
-        self.selected_file_path = Some(next_key);
-        self.expanded_folds.clear();
-        self.load_selected_commit_diff_async(cx);
-        cx.notify();
+        self.select_commit_file_key(next_key, cx);
     }
 
     fn navigate_stash_file(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -8405,16 +8464,17 @@ impl JetDiffApp {
     }
 
     fn navigate_log_file(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if self.log_commit_files.is_empty() {
+        let files = self.ordered_log_commit_files();
+        if files.is_empty() {
             return;
         }
         let cur = self
             .log_selected_file
             .as_ref()
-            .and_then(|sf| self.log_commit_files.iter().position(|f| f.path == sf.path))
+            .and_then(|sf| files.iter().position(|f| f.path == sf.path))
             .unwrap_or(0);
         let next_idx = if forward {
-            if cur + 1 < self.log_commit_files.len() {
+            if cur + 1 < files.len() {
                 cur + 1
             } else {
                 return;
@@ -8424,7 +8484,7 @@ impl JetDiffApp {
         } else {
             return;
         };
-        let next_file = self.log_commit_files[next_idx].clone();
+        let next_file = files[next_idx].clone();
         self.select_log_file(next_file, cx);
     }
 
@@ -9021,7 +9081,7 @@ impl JetDiffApp {
                     }
                 }),
             file_position: {
-                let keys = self.all_changed_file_keys();
+                let keys = self.ordered_commit_file_keys();
                 self.selected_file_path
                     .as_deref()
                     .and_then(|k| keys.iter().position(|x| x == k))
@@ -9318,11 +9378,13 @@ impl JetDiffApp {
                 search_hits: &self.log_search_hits,
                 active_search_idx: self.log_search_idx,
                 header_subtitle: subtitle,
-                file_position: self
-                    .log_commit_files
-                    .iter()
-                    .position(|f| f.path == sel_file.path)
-                    .map(|idx| (idx + 1, self.log_commit_files.len())),
+                file_position: {
+                    let ordered = self.ordered_log_commit_files();
+                    ordered
+                        .iter()
+                        .position(|f| f.path == sel_file.path)
+                        .map(|idx| (idx + 1, ordered.len()))
+                },
                 review: None,
                 theme: self.theme,
                 callbacks: diff_callbacks,
@@ -12660,6 +12722,32 @@ pub fn normalize_optional_initial_path(raw: Option<PathBuf>) -> Option<PathBuf> 
     Some(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
+fn collect_tree_file_keys(repo_rel: &str, nodes: &[FileTreeNode], out: &mut Vec<String>) {
+    for node in nodes {
+        match node {
+            FileTreeNode::Directory { children, .. } => {
+                collect_tree_file_keys(repo_rel, children, out);
+            }
+            FileTreeNode::File { file, .. } => {
+                out.push(make_file_key(repo_rel, &file.path));
+            }
+        }
+    }
+}
+
+fn collect_tree_changed_files(nodes: &[FileTreeNode], out: &mut Vec<ChangedFile>) {
+    for node in nodes {
+        match node {
+            FileTreeNode::Directory { children, .. } => {
+                collect_tree_changed_files(children, out);
+            }
+            FileTreeNode::File { file, .. } => {
+                out.push(file.clone());
+            }
+        }
+    }
+}
+
 fn pick_history_target_file(files: &[ChangedFile], path_filter: &str) -> Option<ChangedFile> {
     let trimmed = path_filter.trim();
     if trimmed.is_empty() {
@@ -12687,6 +12775,35 @@ fn pick_history_target_file(files: &[ChangedFile], path_filter: &str) -> Option<
 #[cfg(test)]
 mod cli_install_tests {
     use super::*;
+
+    #[test]
+    fn tree_visual_order_places_dirs_before_root_files() {
+        let mk = |path: &str| ChangedFile {
+            path: path.to_string(),
+            old_path: None,
+            status: FileStatus::Modified,
+        };
+        // Raw alphabetical order would be: app/build.gradle, app/src/A.kt, app/src/B.kt, README.md
+        // Visual tree order places subdir `app/src` BEFORE sibling file `app/build.gradle`, and `app` BEFORE `README.md`.
+        let files = vec![
+            mk("README.md"),
+            mk("app/build.gradle"),
+            mk("app/src/A.kt"),
+            mk("app/src/B.kt"),
+        ];
+        let tree = build_file_tree(&files, true);
+        let mut keys = Vec::new();
+        collect_tree_file_keys("", &tree, &mut keys);
+        assert_eq!(
+            keys,
+            vec![
+                "app/src/A.kt",
+                "app/src/B.kt",
+                "app/build.gradle",
+                "README.md",
+            ]
+        );
+    }
 
     #[test]
     fn pick_history_target_matches_exact_rename_and_basename() {
