@@ -11,6 +11,7 @@ mod external_editor;
 mod ipc;
 mod log_pane;
 mod merge_pane;
+mod push_modal;
 mod release_notes;
 mod review;
 mod text_input;
@@ -31,7 +32,8 @@ use jetdiff_theme::register_embedded_fonts;
 
 use crate::app_view::{
     ActiveView, AddReviewComment, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage,
-    JetDiffApp, JumpToSource, LaunchOptions, NewWindow, NextDiff, OpenRepository, PrevDiff,
+    JetDiffApp, JumpToSource, LaunchOptions, NewWindow, NextDiff, OpenPushModal, OpenRepository,
+    PrevDiff,
     QuitApp, RedoAction, RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry,
     SwitchToCommit, SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction,
     ZoomIn, ZoomOut, ZoomReset, load_saved_window_geometry, normalize_optional_initial_path,
@@ -140,6 +142,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-d", ToggleMaximizeDiff, None),
         KeyBinding::new("cmd-alt-z", RollbackSelected, None),
         KeyBinding::new("cmd-k", FocusCommitMessage, None),
+        KeyBinding::new("cmd-shift-k", OpenPushModal, None),
         KeyBinding::new("cmd-enter", ExecuteCommit, None),
         KeyBinding::new("cmd-f", ToggleFind, None),
         KeyBinding::new("cmd-shift-c", AddReviewComment, None),
@@ -172,6 +175,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-d", ToggleMaximizeDiff, None),
         KeyBinding::new("ctrl-alt-z", RollbackSelected, None),
         KeyBinding::new("ctrl-k", FocusCommitMessage, None),
+        KeyBinding::new("ctrl-shift-k", OpenPushModal, None),
         KeyBinding::new("ctrl-enter", ExecuteCommit, None),
         KeyBinding::new("ctrl-f", ToggleFind, None),
         KeyBinding::new("ctrl-shift-c", AddReviewComment, None),

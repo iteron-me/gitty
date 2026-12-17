@@ -1723,6 +1723,302 @@ pub fn push(repo_root: &Path) -> Result<String> {
     })
 }
 
+/// Summary of a single commit that will be sent in a push operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushCommitSummary {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author: String,
+    pub relative_time: String,
+}
+
+/// Complete push target inspection result used by the Push Commits confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTargetInfo {
+    pub local_branch: String,
+    pub is_detached: bool,
+    pub upstream_remote: Option<String>,
+    pub upstream_branch: Option<String>,
+    pub remotes: Vec<String>,
+    pub selected_remote: Option<String>,
+    pub target_branch: String,
+    pub target_exists_on_remote: bool,
+    pub commits: Vec<PushCommitSummary>,
+}
+
+/// Strictly validate a branch or remote name passed to `git push` / refspec construction.
+pub fn validate_push_ref_name(kind: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        || name.contains("..")
+        || name.contains('~')
+        || name.contains('^')
+        || name.contains(':')
+        || name.contains("@{")
+        || name.contains('?')
+        || name.contains('*')
+        || name.contains('[')
+        || name.contains('\\')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
+        || name.ends_with(".lock")
+        || name == "@"
+    {
+        bail!("invalid {kind} name: '{name}'");
+    }
+    Ok(())
+}
+
+fn split_upstream_ref(upstream_full: &str, remotes: &[String]) -> Option<(String, String)> {
+    let mut sorted_remotes: Vec<&str> = remotes.iter().map(String::as_str).collect();
+    sorted_remotes.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for remote in sorted_remotes {
+        if let Some(rest) = upstream_full.strip_prefix(remote)
+            && let Some(branch) = rest.strip_prefix('/')
+            && !branch.is_empty()
+        {
+            return Some((remote.to_string(), branch.to_string()));
+        }
+    }
+    let (remote, branch) = upstream_full.split_once('/')?;
+    if remote.is_empty() || branch.is_empty() {
+        return None;
+    }
+    Some((remote.to_string(), branch.to_string()))
+}
+
+fn parse_push_commit_summaries(raw: &str) -> Vec<PushCommitSummary> {
+    let now = Utc::now().timestamp();
+    let mut commits = Vec::new();
+    for rec in raw.split('\x1e') {
+        let rec = rec.trim_start_matches(['\n', '\r']);
+        if rec.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rec.split('\x1f').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let hash = cols[0].trim().to_string();
+        if hash.is_empty() {
+            continue;
+        }
+        let short_hash = cols[1].trim().to_string();
+        let author = cols[2].trim().to_string();
+        let ts: i64 = cols[3].trim().parse().unwrap_or(0);
+        let subject = cols[4].trim_end_matches(['\r', '\n']).to_string();
+        let relative_time = if ts > 0 {
+            format_relative_time(now, ts)
+        } else {
+            String::new()
+        };
+        commits.push(PushCommitSummary {
+            hash,
+            short_hash,
+            subject,
+            author,
+            relative_time,
+        });
+    }
+    commits
+}
+
+/// Inspect the repository's current branch, upstream tracking state, remotes,
+/// target branch existence on remote, and the commits that would be pushed.
+pub fn inspect_push_plan(
+    repo_root: &Path,
+    remote_override: Option<&str>,
+    target_branch_override: Option<&str>,
+) -> Result<PushTargetInfo> {
+    let (local_branch, is_detached) =
+        match run_git_string(repo_root, &["symbolic-ref", "--short", "HEAD"], true) {
+            Ok(name) if !name.trim().is_empty() => (name.trim().to_string(), false),
+            _ => {
+                let head_label =
+                    run_git_string(repo_root, &["rev-parse", "--short", "HEAD"], true)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("detached@{s}"))
+                        .unwrap_or_else(|| "HEAD".to_string());
+                (head_label, true)
+            }
+        };
+
+    let remotes: Vec<String> = run_git_string(repo_root, &["remote"], true)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let (upstream_remote, upstream_branch) = if !is_detached {
+        match run_git_string(
+            repo_root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            true,
+        ) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && trimmed != "@{u}" {
+                    match split_upstream_ref(trimmed, &remotes) {
+                        Some((r, b)) => (Some(r), Some(b)),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                }
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let selected_remote = remote_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            upstream_remote
+                .clone()
+                .filter(|r| remotes.iter().any(|configured| configured == r))
+        })
+        .or_else(|| {
+            preferred_remote_name(repo_root, (!is_detached).then_some(local_branch.as_str())).ok()
+        });
+
+    let target_branch = target_branch_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if selected_remote.is_some() && selected_remote == upstream_remote {
+                upstream_branch.clone()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            if !is_detached {
+                local_branch.clone()
+            } else {
+                String::new()
+            }
+        });
+
+    let target_exists_on_remote = if let Some(remote) = selected_remote.as_deref()
+        && !target_branch.is_empty()
+        && validate_push_ref_name("remote", remote).is_ok()
+        && validate_push_ref_name("target branch", &target_branch).is_ok()
+    {
+        let remote_ref = format!("refs/remotes/{remote}/{target_branch}");
+        git_cmd(repo_root, true)
+            .args(["show-ref", "--verify", "--quiet", &remote_ref])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let commits = if is_detached {
+        Vec::new()
+    } else {
+        const FORMAT_ARG: &str = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s%x1e";
+        let log_res = if target_exists_on_remote
+            && let Some(remote) = selected_remote.as_deref()
+        {
+            let range = format!("refs/remotes/{remote}/{target_branch}..HEAD");
+            run_git_string(repo_root, &["log", "-n200", FORMAT_ARG, &range], true)
+        } else {
+            let has_remote_refs = run_git_string(
+                repo_root,
+                &["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"],
+                true,
+            )
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+            if has_remote_refs {
+                run_git_string(
+                    repo_root,
+                    &["log", "-n200", FORMAT_ARG, "HEAD", "--not", "--remotes"],
+                    true,
+                )
+            } else {
+                run_git_string(repo_root, &["log", "-n50", FORMAT_ARG, "HEAD"], true)
+            }
+        };
+
+        match log_res {
+            Ok(raw) => parse_push_commit_summaries(&raw),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("does not have any commits yet")
+                    || msg.contains("bad revision 'HEAD'")
+                    || msg.contains("unknown revision")
+                {
+                    Vec::new()
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    Ok(PushTargetInfo {
+        local_branch,
+        is_detached,
+        upstream_remote,
+        upstream_branch,
+        remotes,
+        selected_remote,
+        target_branch,
+        target_exists_on_remote,
+        commits,
+    })
+}
+
+/// Push `local_branch` to `remote`'s `target_branch` using an explicit refspec,
+/// optionally setting upstream tracking (`-u`).
+pub fn push_to_target(
+    repo_root: &Path,
+    local_branch: &str,
+    remote: &str,
+    target_branch: &str,
+    set_upstream: bool,
+) -> Result<String> {
+    validate_push_ref_name("local branch", local_branch)?;
+    validate_push_ref_name("remote", remote)?;
+    validate_push_ref_name("target branch", target_branch)?;
+
+    let refspec = format!("refs/heads/{local_branch}:refs/heads/{target_branch}");
+    let mut cmd = git_cmd(repo_root, false);
+    cmd.arg("push");
+    if set_upstream {
+        cmd.arg("-u");
+    }
+    cmd.arg(remote).arg(&refspec);
+
+    let output = cmd.output().context("failed to spawn git push")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("git push failed: {detail}");
+    }
+    let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok(if msg.is_empty() {
+        "Pushed successfully".to_string()
+    } else {
+        msg
+    })
+}
+
 pub fn pull(repo_root: &Path) -> Result<String> {
     let output = git_cmd(repo_root, false)
         .args(["pull", "--ff-only"])
@@ -4175,5 +4471,238 @@ fn three() { println!(\"3-NEW\"); }
                 .replace("\r\n", "\n"),
             "v1\n"
         );
+    }
+
+    #[test]
+    fn test_inspect_and_push_new_branch_sets_upstream() {
+        let bare = TempDir::new().unwrap();
+        run_git_string(bare.path(), &["init", "--bare"], false).unwrap();
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git_string(
+            root,
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+
+        // Initial commit on main (no remote-tracking refs exist yet -> fallback to HEAD log)
+        fs::write(root.join("readme.md"), "hello\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "initial commit"], false).unwrap();
+
+        let initial_plan = inspect_push_plan(root, None, None).unwrap();
+        assert!(!initial_plan.is_detached);
+        assert_eq!(initial_plan.local_branch, "main");
+        assert_eq!(initial_plan.upstream_remote, None);
+        assert_eq!(initial_plan.upstream_branch, None);
+        assert_eq!(initial_plan.selected_remote.as_deref(), Some("origin"));
+        assert_eq!(initial_plan.target_branch, "main");
+        assert!(!initial_plan.target_exists_on_remote);
+        assert_eq!(initial_plan.commits.len(), 1);
+        assert_eq!(initial_plan.commits[0].subject, "initial commit");
+
+        // Push main with -u so refs/remotes/origin/main exists
+        push_to_target(root, "main", "origin", "main", true).unwrap();
+
+        // Create a new feature branch with slashes in name and add 2 commits
+        run_git_string(root, &["checkout", "-b", "feat/push-dialog"], false).unwrap();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "feat: first change"], false).unwrap();
+        fs::write(root.join("b.txt"), "two\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "feat: second change"], false).unwrap();
+
+        let plan_before = inspect_push_plan(root, None, None).unwrap();
+        assert!(!plan_before.is_detached);
+        assert_eq!(plan_before.local_branch, "feat/push-dialog");
+        assert_eq!(plan_before.upstream_remote, None);
+        assert_eq!(plan_before.upstream_branch, None);
+        assert_eq!(plan_before.selected_remote.as_deref(), Some("origin"));
+        assert_eq!(plan_before.target_branch, "feat/push-dialog");
+        assert!(!plan_before.target_exists_on_remote);
+        assert_eq!(plan_before.commits.len(), 2);
+        assert_eq!(plan_before.commits[0].subject, "feat: second change");
+        assert_eq!(plan_before.commits[1].subject, "feat: first change");
+
+        // Push with set_upstream = true
+        push_to_target(root, "feat/push-dialog", "origin", "feat/push-dialog", true).unwrap();
+
+        // Verify git upstream @{u} is now origin/feat/push-dialog
+        let upstream = run_git_string(
+            root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            true,
+        )
+        .unwrap();
+        assert_eq!(upstream.trim(), "origin/feat/push-dialog");
+
+        // Subsequent inspection reports tracked upstream and 0 commits to push
+        let plan_after = inspect_push_plan(root, None, None).unwrap();
+        assert_eq!(plan_after.upstream_remote.as_deref(), Some("origin"));
+        assert_eq!(
+            plan_after.upstream_branch.as_deref(),
+            Some("feat/push-dialog")
+        );
+        assert!(plan_after.target_exists_on_remote);
+        assert!(plan_after.commits.is_empty());
+    }
+
+    #[test]
+    fn test_push_to_custom_renamed_target_branch_sets_upstream() {
+        let bare = TempDir::new().unwrap();
+        run_git_string(bare.path(), &["init", "--bare"], false).unwrap();
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git_string(
+            root,
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+
+        fs::write(root.join("file.txt"), "v1\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "base"], false).unwrap();
+        push_to_target(root, "main", "origin", "main", true).unwrap();
+
+        run_git_string(root, &["checkout", "-b", "local-work"], false).unwrap();
+        fs::write(root.join("file.txt"), "v2\n").unwrap();
+        run_git_string(root, &["commit", "-am", "custom target commit"], false).unwrap();
+
+        // Preview pushing local-work -> origin:custom/target-branch
+        let preview = inspect_push_plan(root, Some("origin"), Some("custom/target-branch")).unwrap();
+        assert_eq!(preview.local_branch, "local-work");
+        assert_eq!(preview.selected_remote.as_deref(), Some("origin"));
+        assert_eq!(preview.target_branch, "custom/target-branch");
+        assert!(!preview.target_exists_on_remote);
+        assert_eq!(preview.commits.len(), 1);
+        assert_eq!(preview.commits[0].subject, "custom target commit");
+
+        // Push to custom target with -u
+        push_to_target(root, "local-work", "origin", "custom/target-branch", true).unwrap();
+
+        // Verify bare remote has refs/heads/custom/target-branch
+        let remote_ref = run_git_string(
+            bare.path(),
+            &["show-ref", "--verify", "refs/heads/custom/target-branch"],
+            true,
+        )
+        .unwrap();
+        assert!(!remote_ref.trim().is_empty());
+
+        // Verify local @{u} points to origin/custom/target-branch
+        let upstream = run_git_string(
+            root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            true,
+        )
+        .unwrap();
+        assert_eq!(upstream.trim(), "origin/custom/target-branch");
+
+        // Subsequent default inspection picks up the renamed upstream branch
+        let after = inspect_push_plan(root, None, None).unwrap();
+        assert_eq!(after.upstream_remote.as_deref(), Some("origin"));
+        assert_eq!(
+            after.upstream_branch.as_deref(),
+            Some("custom/target-branch")
+        );
+        assert_eq!(after.target_branch, "custom/target-branch");
+        assert!(after.target_exists_on_remote);
+        assert!(after.commits.is_empty());
+    }
+
+    #[test]
+    fn test_inspect_push_plan_existing_tracked_branch_ahead_commits() {
+        let bare = TempDir::new().unwrap();
+        run_git_string(bare.path(), &["init", "--bare"], false).unwrap();
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git_string(
+            root,
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+
+        fs::write(root.join("log.txt"), "0\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "commit 0"], false).unwrap();
+        push_to_target(root, "main", "origin", "main", true).unwrap();
+
+        // Add 3 new commits ahead of origin/main
+        for i in 1..=3 {
+            fs::write(root.join("log.txt"), format!("{i}\n")).unwrap();
+            run_git_string(root, &["commit", "-am", &format!("commit {i}")], false).unwrap();
+        }
+
+        let plan = inspect_push_plan(root, None, None).unwrap();
+        assert_eq!(plan.upstream_remote.as_deref(), Some("origin"));
+        assert_eq!(plan.upstream_branch.as_deref(), Some("main"));
+        assert!(plan.target_exists_on_remote);
+        assert_eq!(plan.commits.len(), 3);
+        let subjects: Vec<&str> = plan.commits.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects, vec!["commit 3", "commit 2", "commit 1"]);
+        assert!(plan.commits.iter().all(|c| !c.short_hash.is_empty()));
+        assert!(plan.commits.iter().all(|c| c.author == "JetDiff Test"));
+
+        // Detached HEAD is properly reported
+        let head_sha = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git_string(root, &["checkout", "--detach", &head_sha], false).unwrap();
+        let detached = inspect_push_plan(root, None, None).unwrap();
+        assert!(detached.is_detached);
+        assert!(detached.commits.is_empty());
+    }
+
+    #[test]
+    fn test_push_to_target_rejects_unsafe_names() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        let bad_names = [
+            "",
+            "-u",
+            "--force",
+            "has space",
+            " leading",
+            "trailing ",
+            "tab\there",
+            "foo..bar",
+            "foo~1",
+            "foo^2",
+            "a:b",
+            "branch@{0}",
+            "/leading-slash",
+            "trailing-slash/",
+            "double//slash",
+            "branch.lock",
+            "wild*card",
+            "question?mark",
+            "bracket[0]",
+            "back\\slash",
+            "@",
+        ];
+
+        for bad in bad_names {
+            assert!(
+                push_to_target(root, bad, "origin", "main", false).is_err(),
+                "expected local_branch '{bad}' to be rejected"
+            );
+            assert!(
+                push_to_target(root, "main", bad, "main", false).is_err(),
+                "expected remote '{bad}' to be rejected"
+            );
+            assert!(
+                push_to_target(root, "main", "origin", bad, false).is_err(),
+                "expected target_branch '{bad}' to be rejected"
+            );
+        }
     }
 }

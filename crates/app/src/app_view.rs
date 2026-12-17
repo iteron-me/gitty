@@ -30,13 +30,13 @@ use jetdiff_git_core::{
     last_commit_message, list_authors, list_branches, list_stashes, list_top_level_dirs,
     list_tracked_files, list_worktrees, merge_ref_into_head, merge_worktree_into_base,
     multi_commit_changed_files, prune_worktrees, pull, push, push_branch, push_tag,
-    read_commit_diff_contents, read_merge_stages, read_stash_file_contents,
+    push_to_target, read_commit_diff_contents, read_merge_stages, read_stash_file_contents,
     read_working_diff_contents, read_working_diff_contents_against, rebase_head_onto,
     remove_worktree, rename_branch, repo_info, reset_branch_to_commit, resolve_conflict_delete,
     resolve_conflict_file, resolve_conflict_side, restore_file_from_commit, revert_commit,
     revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
     stash_push, status, status_vs_base, status_vs_snapshot, strip_windows_verbatim_prefix,
-    write_working_file_on_disk,
+    validate_push_ref_name, write_working_file_on_disk, inspect_push_plan,
 };
 use jetdiff_syntax::{highlight_file, is_fast_inline_highlight};
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
@@ -66,6 +66,10 @@ use crate::log_pane::{
 use crate::merge_pane::{
     LoadedMerge3, MergeCaret, MergePaneCallbacks, MergePaneProps, render_merge_pane,
 };
+use crate::push_modal::{
+    PushModalState, PushOutcomeSummary, PushRepoItem, default_set_upstream,
+    format_push_success_banner, matches_existing_upstream, validate_repo_push_readiness,
+};
 use crate::release_notes::{
     ReleaseNotesEntry, ReleaseNotesLang, build_rich_release_text, current_version_release_notes,
     pick_higher_version, should_show_upgrade_notes,
@@ -90,6 +94,7 @@ actions!(
         ToggleMaximizeDiff,
         RollbackSelected,
         FocusCommitMessage,
+        OpenPushModal,
         ExecuteCommit,
         ToggleFind,
         AddReviewComment,
@@ -705,6 +710,8 @@ pub struct JetDiffApp {
     log_commit_modal: Option<LogCommitModal>,
     log_modal_primary_input: Entity<TextInput>,
     log_modal_secondary_input: Entity<TextInput>,
+    push_modal: Option<PushModalState>,
+    push_target_input: Entity<TextInput>,
 
     // External Editor / IDE Jump-to-Source
     preferred_editor: ExternalEditorId,
@@ -780,6 +787,7 @@ impl JetDiffApp {
         let log_modal_primary_input = cx.new(|cx| TextInput::new("Name…", false, cx));
         let log_modal_secondary_input =
             cx.new(|cx| TextInput::new("Annotation message (optional)…", false, cx));
+        let push_target_input = cx.new(|cx| TextInput::new("Target branch…", false, cx));
 
         let saved_cfg = load_gitty_config();
         let saved_theme_pref = saved_cfg.theme_pref;
@@ -887,6 +895,21 @@ impl JetDiffApp {
             |this, _, event: &TextInputEvent, window, cx| {
                 if matches!(event, TextInputEvent::Submit) {
                     this.execute_log_commit_modal(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &push_target_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => this.on_push_target_branch_changed(cx),
+                TextInputEvent::Submit => this.execute_push_modal(cx),
+                TextInputEvent::Escape => {
+                    if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
+                        this.push_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
                 }
             },
         ));
@@ -1254,6 +1277,8 @@ impl JetDiffApp {
             detected_editors: Vec::new(),
             repo_project_kinds: HashMap::new(),
             editor_picker_open: false,
+            push_modal: None,
+            push_target_input,
             open_gen: 0,
             status_gen: 0,
             meta_gen: 0,
@@ -1590,6 +1615,7 @@ impl JetDiffApp {
                 app.log_ref_menu = None;
                 app.log_file_menu = None;
                 app.log_commit_modal = None;
+                app.push_modal = None;
                 app.log_limit = 400;
                 app.log_selected_full_message = None;
                 app.log_path_filter.clear();
@@ -3423,11 +3449,7 @@ impl JetDiffApp {
         self.committing = true;
         self.status_banner = Some(StatusBanner {
             is_error: false,
-            message: if push_after {
-                "Committing & pushing…".to_string()
-            } else {
-                "Committing…".to_string()
-            },
+            message: "Committing…".to_string(),
         });
         cx.notify();
 
@@ -3439,8 +3461,8 @@ impl JetDiffApp {
                         write_working_file_on_disk(&save_root, &path, &content)?;
                     }
                     let mut committed_sub_rels: Vec<String> = Vec::new();
+                    let mut committed_rels: Vec<String> = Vec::new();
                     let mut summaries: Vec<String> = Vec::new();
-                    let mut push_errors: Vec<String> = Vec::new();
 
                     for (rel, r_root, name, mut items) in repo_batches {
                         // If committing root repo after committing sub-repos in the same action,
@@ -3463,19 +3485,19 @@ impl JetDiffApp {
                             }
                         }
 
-                        let outcome = commit_partial(&r_root, &message, &items, amend, push_after)?;
+                        // Always commit locally first; when `push_after` is true, open the
+                        // JetBrains-style Push Commits confirmation dialog immediately after.
+                        let outcome = commit_partial(&r_root, &message, &items, amend, false)?;
+                        committed_rels.push(rel.clone());
                         if !rel.is_empty() {
                             committed_sub_rels.push(rel);
                             summaries.push(format!("{name} ({})", outcome.hash));
                         } else {
                             summaries.push(outcome.hash);
                         }
-                        if let Some(pe) = outcome.push_error {
-                            push_errors.push(format!("{name}: {pe}"));
-                        }
                     }
 
-                    anyhow::Ok((summaries, push_errors))
+                    anyhow::Ok((summaries, committed_rels))
                 })
                 .await;
 
@@ -3485,32 +3507,20 @@ impl JetDiffApp {
                     ed.mark_saved();
                 }
                 match result {
-                    Ok((summaries, push_errors)) => {
+                    Ok((summaries, committed_rels)) => {
                         app.commit_input.update(cx, |inp, cx| inp.clear(cx));
                         app.amend_checked = false;
                         app.partial_hunk_selections.clear();
                         let joined = summaries.join(", ");
-                        app.status_banner = Some(if !push_errors.is_empty() {
-                            StatusBanner {
-                                is_error: true,
-                                message: format!(
-                                    "Committed {joined}, push failed: {}",
-                                    push_errors.join("; ")
-                                ),
-                            }
-                        } else if push_after {
-                            StatusBanner {
-                                is_error: false,
-                                message: format!("Committed {joined} & pushed"),
-                            }
-                        } else {
-                            StatusBanner {
-                                is_error: false,
-                                message: format!("Committed {joined}"),
-                            }
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Committed {joined}"),
                         });
                         app.refresh_repo_async(true, cx);
                         app.load_log_async(cx);
+                        if push_after {
+                            app.open_push_modal(Some(committed_rels), cx);
+                        }
                     }
                     Err(err) => {
                         app.status_banner = Some(StatusBanner {
@@ -5145,7 +5155,7 @@ impl JetDiffApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 17] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 18] {
         [
             &self.commit_input,
             &self.review_input,
@@ -5164,6 +5174,7 @@ impl JetDiffApp {
             &self.ai_api_model_input,
             &self.log_modal_primary_input,
             &self.log_modal_secondary_input,
+            &self.push_target_input,
         ]
     }
 
@@ -8067,13 +8078,13 @@ impl JetDiffApp {
                     false,
                     Some(theme.git_added),
                     push_tooltip,
-                    None,
+                    Some(crate::ui_helpers::platform_shortcut("⌘⇧K", "Ctrl+Shift+K")),
                     &theme,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.run_remote_action("push", cx);
+                        this.open_push_modal(None, cx);
                         cx.stop_propagation();
                     }),
                 ),
@@ -14555,6 +14566,8 @@ impl JetDiffApp {
         self.log_commit_menu = None;
         self.log_ref_menu = None;
         self.log_file_menu = None;
+        self.diff_line_menu = None;
+        self.editor_picker_open = false;
         self.log_modal_primary_input.update(cx, |inp, cx| {
             inp.clear(cx);
             match &kind {
@@ -17118,6 +17131,1453 @@ impl JetDiffApp {
         )
     }
 
+    // ─── JetBrains-style Push Commits Confirmation Dialog ────────────────────
+
+    fn open_push_modal(&mut self, preferred_rels: Option<Vec<String>>, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+
+        // Close transient menus so the modal is cleanly isolated.
+        self.context_menu = None;
+        self.branch_menu_open = false;
+        self.branch_new_mode = false;
+        self.worktree_menu_open = false;
+        self.log_commit_menu = None;
+        self.log_ref_menu = None;
+        self.log_file_menu = None;
+        self.diff_line_menu = None;
+        self.editor_picker_open = false;
+
+        // Build target repository list in bottom-up order (sub-repos first, root repo last).
+        let mut sub_repos: Vec<SubRepoInfo> = if self.sub_repos.len() > 1 {
+            let mut list = self.sub_repos.clone();
+            list.sort_by(|a, b| {
+                a.is_root
+                    .cmp(&b.is_root)
+                    .then_with(|| b.rel_path.len().cmp(&a.rel_path.len()))
+                    .then_with(|| a.rel_path.cmp(&b.rel_path))
+            });
+            list
+        } else if let Some(single) = self.sub_repos.first() {
+            vec![single.clone()]
+        } else {
+            vec![SubRepoInfo {
+                rel_path: String::new(),
+                name: root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo")
+                    .to_string(),
+                root: root.clone(),
+                branch: self
+                    .repo_info
+                    .as_ref()
+                    .map(|i| i.branch.clone())
+                    .unwrap_or_default(),
+                ahead: self.repo_info.as_ref().map(|i| i.ahead).unwrap_or(0),
+                behind: self.repo_info.as_ref().map(|i| i.behind).unwrap_or(0),
+                is_root: true,
+            }]
+        };
+
+        if sub_repos.is_empty() {
+            return;
+        }
+
+        let is_multi = sub_repos.len() > 1;
+        let has_any_ahead = sub_repos.iter().any(|r| r.ahead > 0);
+        let preferred_set: Option<HashSet<&str>> = preferred_rels
+            .as_ref()
+            .map(|rels| rels.iter().map(String::as_str).collect());
+
+        let mut repos: Vec<PushRepoItem> = sub_repos
+            .drain(..)
+            .map(|sr| {
+                let checked = if !is_multi {
+                    true
+                } else if let Some(pref) = &preferred_set {
+                    pref.contains(sr.rel_path.as_str())
+                } else if has_any_ahead {
+                    sr.ahead > 0
+                } else {
+                    sr.is_root
+                };
+                PushRepoItem {
+                    repo_rel: sr.rel_path,
+                    repo_name: sr.name,
+                    repo_root: sr.root,
+                    is_root: sr.is_root,
+                    loading: true,
+                    inspect_gen: 0,
+                    plan: None,
+                    inspect_error: None,
+                    selected_remote: None,
+                    target_branch: String::new(),
+                    set_upstream: false,
+                    set_upstream_user_overridden: false,
+                    checked,
+                }
+            })
+            .collect();
+
+        // Ensure at least one repo is checked in multi-repo mode.
+        if is_multi && !repos.iter().any(|r| r.checked) {
+            if let Some(root_item) = repos.iter_mut().find(|r| r.is_root) {
+                root_item.checked = true;
+            } else if let Some(first) = repos.first_mut() {
+                first.checked = true;
+            }
+        }
+
+        let active_index = repos.iter().position(|r| r.checked).unwrap_or(0);
+        let repo_count = repos.len();
+
+        self.push_target_input
+            .update(cx, |inp, cx| inp.set_text(String::new(), cx));
+        self.push_modal = Some(PushModalState {
+            repos,
+            active_index,
+            pushing: false,
+            error: None,
+            commits_scroll: ScrollHandle::new(),
+        });
+        cx.notify();
+
+        for idx in 0..repo_count {
+            self.inspect_push_repo_async(idx, false, true, cx);
+        }
+    }
+
+    fn inspect_push_repo_async(
+        &mut self,
+        repo_idx: usize,
+        debounce: bool,
+        sync_defaults: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = &mut self.push_modal else {
+            return;
+        };
+        let Some(item) = modal.repos.get_mut(repo_idx) else {
+            return;
+        };
+        item.inspect_gen = item.inspect_gen.wrapping_add(1);
+        item.loading = true;
+        let inspect_gen = item.inspect_gen;
+        let repo_root = item.repo_root.clone();
+        let remote_override = if sync_defaults {
+            None
+        } else {
+            item.selected_remote.clone()
+        };
+        let target_override = if sync_defaults {
+            None
+        } else {
+            let trimmed = item.target_branch.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let still_current = this
+                    .read_with(cx, |app, _| {
+                        app.push_modal
+                            .as_ref()
+                            .and_then(|m| m.repos.get(repo_idx))
+                            .is_some_and(|r| r.inspect_gen == inspect_gen)
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
+
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    inspect_push_plan(
+                        &repo_root,
+                        remote_override.as_deref(),
+                        target_override.as_deref(),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let mut sync_input_text: Option<String> = None;
+                {
+                    let Some(modal) = &mut app.push_modal else {
+                        return;
+                    };
+                    let Some(item) = modal.repos.get_mut(repo_idx) else {
+                        return;
+                    };
+                    if item.inspect_gen != inspect_gen {
+                        return;
+                    }
+                    item.loading = false;
+                    match res {
+                        Ok(plan) => {
+                            item.inspect_error = None;
+                            if sync_defaults {
+                                item.selected_remote = plan.selected_remote.clone();
+                                item.target_branch = plan.target_branch.clone();
+                                item.set_upstream = default_set_upstream(
+                                    &plan,
+                                    item.selected_remote.as_deref(),
+                                    &item.target_branch,
+                                );
+                                item.set_upstream_user_overridden = false;
+                                if modal.active_index == repo_idx {
+                                    sync_input_text = Some(item.target_branch.clone());
+                                }
+                            } else if !item.set_upstream_user_overridden {
+                                item.set_upstream = default_set_upstream(
+                                    &plan,
+                                    item.selected_remote.as_deref(),
+                                    &item.target_branch,
+                                );
+                            }
+                            item.plan = Some(plan);
+                        }
+                        Err(err) => {
+                            item.inspect_error = Some(err.to_string());
+                        }
+                    }
+                }
+                if let Some(text) = sync_input_text {
+                    app.push_target_input
+                        .update(cx, |inp, cx| inp.set_text(text, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_push_target_branch_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.push_target_input.read(cx).text().to_string();
+        let active_idx = {
+            let Some(modal) = &mut self.push_modal else {
+                return;
+            };
+            if modal.pushing {
+                return;
+            }
+            let idx = modal.active_index;
+            let Some(item) = modal.repos.get_mut(idx) else {
+                return;
+            };
+            if item.target_branch == text {
+                return;
+            }
+            item.target_branch = text;
+            modal.error = None;
+            if let Some(plan) = &item.plan
+                && !item.set_upstream_user_overridden
+            {
+                item.set_upstream = default_set_upstream(
+                    plan,
+                    item.selected_remote.as_deref(),
+                    &item.target_branch,
+                );
+            }
+            let trimmed = item.target_branch.trim().to_string();
+            if trimmed.is_empty() || validate_push_ref_name("target branch", &trimmed).is_err() {
+                item.inspect_gen = item.inspect_gen.wrapping_add(1);
+                item.loading = false;
+                if let Some(plan) = &mut item.plan {
+                    plan.target_exists_on_remote = false;
+                    plan.commits.clear();
+                }
+                cx.notify();
+                return;
+            }
+            idx
+        };
+        self.inspect_push_repo_async(active_idx, true, false, cx);
+    }
+
+    fn cycle_push_remote(&mut self, cx: &mut Context<Self>) {
+        let active_idx = {
+            let Some(modal) = &mut self.push_modal else {
+                return;
+            };
+            if modal.pushing {
+                return;
+            }
+            let idx = modal.active_index;
+            let Some(item) = modal.repos.get_mut(idx) else {
+                return;
+            };
+            let Some(plan) = &item.plan else {
+                return;
+            };
+            if plan.remotes.len() <= 1 {
+                return;
+            }
+            let cur_pos = item
+                .selected_remote
+                .as_deref()
+                .and_then(|cur| plan.remotes.iter().position(|r| r == cur))
+                .unwrap_or(0);
+            let next_remote = plan.remotes[(cur_pos + 1) % plan.remotes.len()].clone();
+            item.selected_remote = Some(next_remote);
+            modal.error = None;
+            if !item.set_upstream_user_overridden {
+                item.set_upstream = default_set_upstream(
+                    plan,
+                    item.selected_remote.as_deref(),
+                    &item.target_branch,
+                );
+            }
+            idx
+        };
+        self.inspect_push_repo_async(active_idx, false, false, cx);
+    }
+
+    fn select_push_repo_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let next_text = {
+            let Some(modal) = &mut self.push_modal else {
+                return;
+            };
+            if modal.pushing || idx >= modal.repos.len() || modal.active_index == idx {
+                return;
+            }
+            modal.active_index = idx;
+            modal.commits_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            modal.repos[idx].target_branch.clone()
+        };
+        self.push_target_input
+            .update(cx, |inp, cx| inp.set_text(next_text, cx));
+        cx.notify();
+    }
+
+    fn execute_push_modal(&mut self, cx: &mut Context<Self>) {
+        struct PushJob {
+            idx: usize,
+            repo_rel: String,
+            repo_name: String,
+            repo_root: PathBuf,
+            local_branch: String,
+            remote: String,
+            target_branch: String,
+            set_upstream: bool,
+        }
+
+        let jobs: Vec<PushJob> = {
+            let Some(modal) = &mut self.push_modal else {
+                return;
+            };
+            if modal.pushing {
+                return;
+            }
+            let is_multi = modal.repos.len() > 1;
+            let target_indices: Vec<usize> = if is_multi {
+                modal
+                    .repos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| r.checked.then_some(i))
+                    .collect()
+            } else {
+                vec![0]
+            };
+
+            if target_indices.is_empty() {
+                modal.error = Some("Select at least one repository to push.".to_string());
+                cx.notify();
+                return;
+            }
+
+            let mut out = Vec::with_capacity(target_indices.len());
+            for idx in target_indices {
+                let item = &modal.repos[idx];
+                if item.loading {
+                    return;
+                }
+                if let Err(reason) = validate_repo_push_readiness(item) {
+                    modal.error = Some(if is_multi {
+                        format!("{}: {reason}", item.repo_name)
+                    } else {
+                        reason
+                    });
+                    cx.notify();
+                    return;
+                }
+                let Some(plan) = &item.plan else {
+                    return;
+                };
+                let Some(remote) = item.selected_remote.clone() else {
+                    return;
+                };
+                out.push(PushJob {
+                    idx,
+                    repo_rel: item.repo_rel.clone(),
+                    repo_name: item.repo_name.clone(),
+                    repo_root: item.repo_root.clone(),
+                    local_branch: plan.local_branch.clone(),
+                    remote,
+                    target_branch: item.target_branch.trim().to_string(),
+                    set_upstream: item.set_upstream,
+                });
+            }
+            modal.pushing = true;
+            modal.error = None;
+            out
+        };
+        cx.notify();
+
+        let is_multi_job = jobs.len() > 1;
+        cx.spawn(async move |this, cx| {
+            let (succeeded, succeeded_indices, errors) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut succeeded: Vec<PushOutcomeSummary> = Vec::new();
+                    let mut succeeded_indices: Vec<usize> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+
+                    for job in jobs {
+                        match push_to_target(
+                            &job.repo_root,
+                            &job.local_branch,
+                            &job.remote,
+                            &job.target_branch,
+                            job.set_upstream,
+                        ) {
+                            Ok(_) => {
+                                succeeded_indices.push(job.idx);
+                                succeeded.push(PushOutcomeSummary {
+                                    repo_rel: job.repo_rel,
+                                    repo_name: job.repo_name,
+                                    local_branch: job.local_branch,
+                                    remote: job.remote,
+                                    target_branch: job.target_branch,
+                                    set_upstream: job.set_upstream,
+                                });
+                            }
+                            Err(err) => {
+                                if is_multi_job {
+                                    errors.push(format!("{}: {err}", job.repo_name));
+                                } else {
+                                    errors.push(err.to_string());
+                                }
+                            }
+                        }
+                    }
+                    (succeeded, succeeded_indices, errors)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if !succeeded.is_empty() {
+                    let pushed_rels: HashSet<&str> =
+                        succeeded.iter().map(|s| s.repo_rel.as_str()).collect();
+                    for sr in &mut app.sub_repos {
+                        if pushed_rels.contains(sr.rel_path.as_str()) {
+                            sr.ahead = 0;
+                        }
+                    }
+                    if pushed_rels.contains("")
+                        && let Some(info) = &mut app.repo_info
+                    {
+                        info.ahead = 0;
+                    }
+                }
+
+                if errors.is_empty() {
+                    app.push_modal = None;
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format_push_success_banner(&succeeded),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(650));
+                    app.refresh_repo_async(false, cx);
+                    app.load_log_async(cx);
+                } else {
+                    let err_msg = if !succeeded.is_empty() {
+                        let ok_names: Vec<&str> =
+                            succeeded.iter().map(|s| s.repo_name.as_str()).collect();
+                        format!(
+                            "Pushed ({}), failed: {}",
+                            ok_names.join(", "),
+                            errors.join(" | ")
+                        )
+                    } else {
+                        errors.join(" | ")
+                    };
+                    let mut to_reinspect: Vec<usize> = Vec::new();
+                    if let Some(modal) = &mut app.push_modal {
+                        let is_multi_modal = modal.repos.len() > 1;
+                        modal.pushing = false;
+                        modal.error = Some(err_msg);
+                        for idx in &succeeded_indices {
+                            if let Some(r) = modal.repos.get_mut(*idx) {
+                                if is_multi_modal {
+                                    r.checked = false;
+                                }
+                                to_reinspect.push(*idx);
+                            }
+                        }
+                    }
+                    for idx in to_reinspect {
+                        app.inspect_push_repo_async(idx, false, false, cx);
+                    }
+                    if !succeeded.is_empty() {
+                        app.suppress_watcher_until =
+                            Some(std::time::Instant::now() + Duration::from_millis(650));
+                        app.refresh_repo_async(false, cx);
+                        app.load_log_async(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_push_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.push_modal.as_ref()?;
+        let active = modal.repos.get(modal.active_index)?;
+        let theme = self.theme;
+        let is_multi = modal.repos.len() > 1;
+        let pushing = modal.pushing;
+
+        let target_repos: Vec<&PushRepoItem> = if is_multi {
+            modal.repos.iter().filter(|r| r.checked).collect()
+        } else {
+            vec![active]
+        };
+
+        let can_push = !pushing
+            && !target_repos.is_empty()
+            && target_repos
+                .iter()
+                .all(|r| !r.loading && validate_repo_push_readiness(r).is_ok());
+
+        let active_warning = if !active.loading {
+            validate_repo_push_readiness(active).err()
+        } else {
+            None
+        };
+
+        let local_branch_label = active
+            .plan
+            .as_ref()
+            .map(|p| p.local_branch.clone())
+            .unwrap_or_else(|| "…".to_string());
+        let is_detached = active.plan.as_ref().is_some_and(|p| p.is_detached);
+        let remotes: Vec<String> = active
+            .plan
+            .as_ref()
+            .map(|p| p.remotes.clone())
+            .unwrap_or_default();
+        let target_exists = active
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.target_exists_on_remote);
+        let commits_count = active.plan.as_ref().map(|p| p.commits.len()).unwrap_or(0);
+        let trimmed_target = active.target_branch.trim();
+        let target_valid = !trimmed_target.is_empty()
+            && validate_push_ref_name("target branch", trimmed_target).is_ok();
+
+        // Status pill on the branch mapping card
+        let status_pill: Option<AnyElement> = if let Some(plan) = &active.plan {
+            if plan.is_detached {
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(theme.git_conflict.opacity(0.16))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.git_conflict)
+                        .child("Detached HEAD")
+                        .into_any_element(),
+                )
+            } else if plan.remotes.is_empty() || active.selected_remote.is_none() {
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(theme.git_conflict.opacity(0.16))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.git_conflict)
+                        .child("No Remote")
+                        .into_any_element(),
+                )
+            } else if target_valid && !plan.target_exists_on_remote {
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(theme.git_added.opacity(0.16))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.git_added)
+                        .child("New")
+                        .into_any_element(),
+                )
+            } else if matches_existing_upstream(
+                plan,
+                active.selected_remote.as_deref(),
+                &active.target_branch,
+            ) {
+                let remote_name = active.selected_remote.as_deref().unwrap_or("origin");
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(theme.badge_branch_bg)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.badge_branch_fg)
+                        .child(format!("Tracks {remote_name}/{trimmed_target}"))
+                        .into_any_element(),
+                )
+            } else if target_valid && plan.target_exists_on_remote {
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(theme.button_bg)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child("Existing")
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Remote selector element (clickable cycle if >1 remote)
+        let remote_el: AnyElement = if remotes.len() > 1 {
+            let cur_remote = active
+                .selected_remote
+                .clone()
+                .unwrap_or_else(|| remotes[0].clone());
+            let tooltip_text = format!("Click to switch remote ({})", remotes.join(", "));
+            div()
+                .id("push-modal-remote-selector")
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme.button_bg)
+                .border_1()
+                .border_color(theme.border_strong)
+                .hover(|s| s.bg(theme.button_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::ui_helpers::GittyTooltip::new(tooltip_text.clone(), None))
+                        .into()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.cycle_push_remote(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .font(crate::ui_helpers::code_font(
+                            FontWeight::SEMIBOLD,
+                            gpui::FontStyle::Normal,
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.badge_remote_fg)
+                        .child(cur_remote),
+                )
+                .child(
+                    svg()
+                        .data(icons::CHEVRON_DOWN)
+                        .size(px(11.0))
+                        .text_color(theme.text_muted),
+                )
+                .into_any_element()
+        } else if let Some(remote) = &active.selected_remote {
+            div()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme.badge_remote_bg)
+                .flex()
+                .items_center()
+                .font(crate::ui_helpers::code_font(
+                    FontWeight::SEMIBOLD,
+                    gpui::FontStyle::Normal,
+                ))
+                .text_size(px(12.0))
+                .text_color(theme.badge_remote_fg)
+                .child(remote.clone())
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(theme.button_bg)
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child("no remote")
+                .into_any_element()
+        };
+
+        let branch_mapping_card = div()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(7.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child("Target Branch"),
+                    )
+                    .when_some(status_pill, |el, pill| el.child(pill)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(180.0))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(if is_detached {
+                                theme.git_conflict.opacity(0.16)
+                            } else {
+                                theme.badge_branch_bg
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .overflow_hidden()
+                            .child(
+                                svg()
+                                    .data(icons::BRANCH)
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(if is_detached {
+                                        theme.git_conflict
+                                    } else {
+                                        theme.badge_branch_fg
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font(crate::ui_helpers::code_font(
+                                        FontWeight::SEMIBOLD,
+                                        gpui::FontStyle::Normal,
+                                    ))
+                                    .text_size(px(12.0))
+                                    .text_color(if is_detached {
+                                        theme.git_conflict
+                                    } else {
+                                        theme.badge_branch_fg
+                                    })
+                                    .child(local_branch_label),
+                            ),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::ARROW_RIGHT)
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(remote_el)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(":"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.push_target_input.clone()),
+                    ),
+            );
+
+        // Commits header & scrollable list
+        let commits_header_left = if active.loading && active.plan.is_none() {
+            "Inspecting commits to push…".to_string()
+        } else if commits_count == 1 {
+            "1 commit to push".to_string()
+        } else if commits_count > 1 {
+            format!("{commits_count} commits to push")
+        } else if target_exists {
+            "Everything is up to date".to_string()
+        } else {
+            "0 new commits".to_string()
+        };
+
+        let upstream_hint = match active.plan.as_ref() {
+            Some(plan) => match (&plan.upstream_remote, &plan.upstream_branch) {
+                (Some(r), Some(b)) => format!("Upstream: {r}/{b}"),
+                _ => "No upstream configured".to_string(),
+            },
+            None => String::new(),
+        };
+
+        let commits_list_content: AnyElement = if let Some(plan) = &active.plan
+            && !plan.commits.is_empty()
+        {
+            let total = plan.commits.len();
+            let mut list_div = div()
+                .id("push-modal-commits-scroll")
+                .w_full()
+                .max_h(px(228.0))
+                .overflow_y_scroll()
+                .track_scroll(&modal.commits_scroll)
+                .flex()
+                .flex_col();
+
+            for (i, c) in plan.commits.iter().enumerate() {
+                list_div = list_div.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .when(i + 1 < total, |el| {
+                            el.border_b_1().border_color(theme.border.opacity(0.6))
+                        })
+                        .hover(|s| s.bg(theme.list_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.badge_branch_bg)
+                                .font(crate::ui_helpers::code_font(
+                                    FontWeight::SEMIBOLD,
+                                    gpui::FontStyle::Normal,
+                                ))
+                                .text_size(px(11.0))
+                                .text_color(theme.badge_branch_fg)
+                                .child(c.short_hash.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(c.subject.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(110.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(c.author.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(c.relative_time.clone()),
+                        ),
+                );
+            }
+            list_div.into_any_element()
+        } else {
+            let empty_msg = if active.loading {
+                "Inspecting repository…".to_string()
+            } else if active_warning.is_some() {
+                "Resolve the warning above to preview commits.".to_string()
+            } else if !target_exists {
+                let r = active.selected_remote.as_deref().unwrap_or("origin");
+                format!(
+                    "No unique local commits — pushing will create '{r}/{trimmed_target}' at HEAD."
+                )
+            } else {
+                let r = active.selected_remote.as_deref().unwrap_or("origin");
+                format!("Everything is up to date with {r}/{trimmed_target}.")
+            };
+            div()
+                .w_full()
+                .py(px(22.0))
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(empty_msg)
+                .into_any_element()
+        };
+
+        let commits_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(commits_header_left),
+                            )
+                            .when(active.loading && active.plan.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Refreshing…"),
+                                )
+                            }),
+                    )
+                    .when(!upstream_hint.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(upstream_hint),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(7.0))
+                    .bg(theme.panel_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .child(commits_list_content),
+            );
+
+        // Upstream (-u) checkbox row
+        let upstream_row: Option<AnyElement> = if !is_detached
+            && let Some(remote) = active.selected_remote.as_deref()
+        {
+            let target_disp = if trimmed_target.is_empty() {
+                "<branch>"
+            } else {
+                trimmed_target
+            };
+            let check_state = if active.set_upstream {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            };
+            let (label, sub_note) = match active.plan.as_ref() {
+                Some(plan) if plan.upstream_remote.is_none() => (
+                    format!("Set upstream (-u) to {remote}/{target_disp}"),
+                    Some("Auto-enabled for new branch".to_string()),
+                ),
+                Some(plan)
+                    if matches_existing_upstream(plan, Some(remote), &active.target_branch) =>
+                {
+                    (
+                        format!("Set upstream (-u) to {remote}/{target_disp}"),
+                        Some("Already tracking".to_string()),
+                    )
+                }
+                Some(plan) => {
+                    let prev = match (&plan.upstream_remote, &plan.upstream_branch) {
+                        (Some(ur), Some(ub)) => Some(format!("Currently {ur}/{ub}")),
+                        _ => None,
+                    };
+                    (
+                        format!("Update upstream (-u) to {remote}/{target_disp}"),
+                        prev,
+                    )
+                }
+                None => (
+                    format!("Set upstream (-u) to {remote}/{target_disp}"),
+                    None,
+                ),
+            };
+            Some(
+                div()
+                    .id("push-modal-set-upstream-toggle")
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(theme.list_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(m) = &mut this.push_modal
+                                && !m.pushing
+                                && let Some(item) = m.repos.get_mut(m.active_index)
+                            {
+                                item.set_upstream = !item.set_upstream;
+                                item.set_upstream_user_overridden = true;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(checkbox_visual(check_state, &theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(label),
+                            )
+                            .when_some(sub_note, |el, note| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(note),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let mut card = div()
+            .id("push-modal-card")
+            .w(px(560.0))
+            .max_h(px(640.0))
+            .p(px(18.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                svg()
+                                    .data(icons::PUSH)
+                                    .size(px(15.0))
+                                    .text_color(theme.git_added),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_bright)
+                                    .child("Push Commits"),
+                            )
+                            .when(!is_multi, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .bg(theme.panel_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(active.repo_name.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("push-modal-close")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.list_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
+                                        this.push_modal = None;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            );
+
+        // Multi-repo tabs strip (only when multiple repos exist)
+        if is_multi {
+            let mut repo_strip = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for (idx, repo) in modal.repos.iter().enumerate() {
+                let is_active = idx == modal.active_index;
+                let check_state = if repo.checked {
+                    CheckState::Checked
+                } else {
+                    CheckState::Unchecked
+                };
+                let count_badge = if repo.loading {
+                    "…".to_string()
+                } else {
+                    repo.plan
+                        .as_ref()
+                        .map(|p| p.commits.len().to_string())
+                        .unwrap_or_else(|| "0".to_string())
+                };
+                repo_strip = repo_strip.child(
+                    div()
+                        .id(SharedString::from(format!("push-modal-repo-tab-{idx}")))
+                        .px(px(8.0))
+                        .py(px(4.5))
+                        .rounded(px(6.0))
+                        .bg(if is_active {
+                            theme.list_selected
+                        } else {
+                            theme.panel_bg
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            theme.border_focus
+                        } else {
+                            theme.border
+                        })
+                        .hover(|s| {
+                            if is_active {
+                                s.bg(theme.list_selected)
+                            } else {
+                                s.bg(theme.list_hover)
+                            }
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_push_repo_tab(idx, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("push-modal-repo-check-{idx}")))
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = &mut this.push_modal
+                                            && !m.pushing
+                                            && let Some(r) = m.repos.get_mut(idx)
+                                        {
+                                            r.checked = !r.checked;
+                                            m.error = None;
+                                            cx.notify();
+                                        }
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(checkbox_visual(check_state, &theme)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active {
+                                    theme.text_bright
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(repo.repo_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(0.5))
+                                .rounded(px(4.0))
+                                .bg(theme.button_bg)
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .child(count_badge),
+                        ),
+                );
+            }
+            card = card.child(repo_strip);
+        }
+
+        card = card.child(branch_mapping_card);
+
+        if let Some(warn) = active_warning {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(theme.git_conflict.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.git_conflict.opacity(0.45))
+                    .text_size(px(11.5))
+                    .text_color(theme.git_conflict)
+                    .child(warn),
+            );
+        }
+
+        card = card.child(commits_section);
+
+        if let Some(up_row) = upstream_row {
+            card = card.child(up_row);
+        }
+
+        if let Some(err) = &modal.error {
+            card = card.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(theme.git_conflict.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.git_conflict.opacity(0.45))
+                    .text_size(px(11.5))
+                    .text_color(theme.git_conflict)
+                    .child(err.clone()),
+            );
+        }
+
+        let push_label = if pushing {
+            "Pushing…".to_string()
+        } else if is_multi && target_repos.len() > 1 {
+            format!("Push ({} repos)", target_repos.len())
+        } else {
+            "Push".to_string()
+        };
+
+        let confirm_shortcut = crate::ui_helpers::platform_shortcut("⌘↵", "Ctrl+↵");
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .mt(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("Esc to cancel"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("push-modal-cancel")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(theme.button_bg)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .when(!pushing, |el| {
+                                    el.hover(|s| s.bg(theme.button_hover)).cursor_pointer()
+                                })
+                                .when(pushing, |el| el.opacity(0.5))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
+                                            this.push_modal = None;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("push-modal-confirm")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(if can_push {
+                                    theme.button_primary
+                                } else {
+                                    theme.button_bg
+                                })
+                                .when(can_push, |el| {
+                                    el.hover(|s| s.bg(theme.button_primary_hover))
+                                        .cursor_pointer()
+                                })
+                                .when(!can_push, |el| {
+                                    el.border_1()
+                                        .border_color(theme.border)
+                                        .opacity(0.55)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if can_push {
+                                    gpui::white()
+                                } else {
+                                    theme.text_muted
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if can_push {
+                                            this.execute_push_modal(cx);
+                                        }
+                                    }),
+                                )
+                                .child(push_label)
+                                .when(can_push, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(gpui::rgba(0xffffff24))
+                                            .text_size(px(10.0))
+                                            .text_color(gpui::rgba(0xffffffdc))
+                                            .child(confirm_shortcut),
+                                    )
+                                }),
+                        ),
+                ),
+        );
+
+        Some(
+            div()
+                .id("push-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000080))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
+                            this.push_modal = None;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_release_notes_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.release_notes_modal.as_ref()?;
         let theme = self.theme;
@@ -18141,8 +19601,13 @@ impl Render for JetDiffApp {
                 window.focus(&fh, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &OpenPushModal, _, cx| {
+                this.open_push_modal(None, cx);
+            }))
             .on_action(cx.listener(|this, _: &ExecuteCommit, window, cx| {
-                if this.log_commit_modal.is_some() {
+                if this.push_modal.is_some() {
+                    this.execute_push_modal(cx);
+                } else if this.log_commit_modal.is_some() {
                     this.execute_log_commit_modal(window, cx);
                 } else if this.wt_merge_modal.is_some() {
                     this.execute_worktree_merge(window, cx);
@@ -18183,6 +19648,11 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
                 if this.confirm_modal.is_some() {
                     this.confirm_modal = None;
+                } else if this.push_modal.is_some() {
+                    if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
+                        this.push_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                    }
                 } else if this.log_commit_modal.is_some() {
                     if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
                         this.log_commit_modal = None;
@@ -18357,6 +19827,9 @@ impl Render for JetDiffApp {
         }
         if let Some(log_modal) = self.render_log_commit_modal(cx) {
             root = root.child(log_modal);
+        }
+        if let Some(push_modal) = self.render_push_modal(cx) {
+            root = root.child(push_modal);
         }
         if let Some(stash_modal) = self.render_stash_modal(cx) {
             root = root.child(stash_modal);
