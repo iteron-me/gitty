@@ -2,6 +2,48 @@
 
 All notable changes to **Gitty** are documented in this file (English & 简体中文).
 
+## [v0.1.1]
+
+### English
+#### New Features
+- **JetBrains-Style Push Commits Confirmation Dialog**: Clicking `Push` in the top bar or `Commit & Push` in the sidebar now opens a clear confirmation dialog showing pending commits, source branch, remote, and editable target branch before pushing.
+  - Automatically links upstream (`git push -u`) on first push for newly created local branches so you never hit `has no upstream branch` errors.
+  - Multi-repository workspaces automatically filter the push list to repositories with pending commits or unpublished branches.
+- **Jump to External Editor at Exact Line (`F4`)**: Open any file from Diff, Log, Stash, or 3-Way Merge directly at the current cursor, selection, or active hunk line in your favorite IDE.
+  - Auto-detects 17 IDEs across macOS & Windows (Cursor, VS Code, Antigravity, Windsurf, Android Studio, IntelliJ IDEA, RustRover, WebStorm, PyCharm, GoLand, CLion, PhpStorm, RubyMine, Rider, Zed, Sublime Text, Xcode) with project-aware `Auto` matching across 14 ecosystems.
+  - Accessible from the Diff toolbar split button (`↗ | ▾` to switch IDE), `F4` shortcut, right-click on any Diff code line (`Open in <IDE> (Line N)`), and file-tree context menus.
+- **Focused File Tree Speed Search**: Click the left Changes file tree and start typing directly (or press `⌘F` / `Ctrl+F` while the tree is focused) to fuzzy-filter changed files with live match highlighting and zero permanent UI clutter.
+  - Works across Working Changes, `Since HH:MM` Snapshot Review, and `All vs <base>` Branch Review; use `↑` / `↓` to preview matched files and `Esc` to clear.
+- **Full Log Panel Context Actions & Full Commit Body**: Right-click commits, local/remote branches, tags, and changed files in the `Log` view for everyday Git operations without leaving Gitty.
+  - Supports `Cherry-Pick`, `Revert Commit`, `Reset Current Branch to Here…` (`Soft` / `Mixed` / `Hard`), `New Branch Here…`, `New Tag Here…`, `Checkout` / `Merge into Current` / `Rebase Current onto` / `Rename` / `Push` / `Delete` for branches & tags, and `Restore from Commit` on individual files.
+  - Expands full multi-line commit message bodies in the commit detail header and adds a `Load more commits` button for large repositories.
+
+#### Improvements
+- **Commit, Push & AI Progress Feedback**: Added smooth rotating loading spinners, active press states, and `Committing…` / `Amending…` / `Pushing…` labels across `Commit`, `Commit & Push`, the `Push` modal, and `AI…` generation, plus automatic Commit Message input focus when submitting with an empty message.
+
+#### Bug Fixes
+- **False-Positive `Merge in progress` Banner on Stale `REBASE_HEAD`**: Aligned rebase detection with Git's canonical `.git/rebase-merge` / `.git/rebase-apply` check so leftover standalone `REBASE_HEAD` files no longer trigger a false conflict banner.
+
+### 简体中文
+#### 新增功能
+- **JetBrains 风格 Push 确认弹窗与自动关联远程分支**：点击顶栏 `Push` 或侧栏 `Commit & Push` 后，弹出清晰的推送确认框，展示待推送提交列表、本地分支、远程仓库与可编辑目标分支名。
+  - 新建的本地分支首次推送时自动携带 `-u` 绑定上游分支（upstream），彻底告别 `has no upstream branch` 报错。
+  - 多仓/子模块项目自动过滤仅展示存在待推送提交或未发布分支的仓库，避免无效列表干扰。
+- **一键跳转到外部编辑器精确行（`F4`）**：在 Commit Diff、Log Diff、Stash 或三栏合并视图中，直接跳转到外部 IDE 对应文件的当前光标/选区/改动行。
+  - 自动检测 macOS 与 Windows 共 17 款主流 IDE（Cursor、VS Code、Antigravity、Windsurf、Android Studio、IntelliJ IDEA、RustRover、WebStorm、PyCharm、GoLand、CLion、PhpStorm、RubyMine、Rider、Zed、Sublime Text、Xcode），并在 `Auto` 模式下按 Android / Flutter / iOS / JVM / Rust / Go / Python / C++ / .NET / Unity / Unreal / PHP / Ruby / Web 等 14 类项目特征智能匹配专属 IDE。
+  - 支持 4 个快捷入口：Diff 工具栏分组按钮（`↗` 立即跳行、`▾` 切换默认 IDE）、全局快捷键 `F4`、Diff 任意代码行右键菜单（`Open in <IDE> (Line N)`）及文件树右键菜单。
+- **左侧文件树聚焦搜索（JetBrains Speed Search）**：点击聚焦左侧变更文件树后直接打字（或在聚焦文件树时按 `⌘F` / `Ctrl+F`），即可实时模糊过滤改动文件并高亮命中字符，平时界面零多余占位。
+  - 完整适配 Working Changes、`Since HH:MM` 快照回审与 `vs <base>` 分支评审视图；支持 `↑` / `↓` 在命中结果中直接切换 Diff，按 `Esc` 一键清空还原。
+- **Log 面板右键操作闭环与完整提交正文**：在 `Log` 视图右键提交、本地/远程分支、标签及改动文件即可完成常用 Git 操作。
+  - 提交右键支持 `Cherry-Pick`、`Revert Commit`、`Reset Current Branch to Here…`（`Soft` / `Mixed` / `Hard`）、`New Branch Here…`、`New Tag Here…`；分支与标签支持检出、合并、变基、重命名、推送与删除；改动文件支持从指定提交恢复（`Restore from Commit`）。
+  - 提交详情头部完整展示多行 Commit 正文，并在长历史仓库中支持点击 `Load more commits` 分页加载更多记录。
+
+#### 体验优化
+- **Commit / Push / AI 进行态与按压反馈**：为 `Commit`、`Commit & Push`、Push 弹窗按钮及 `AI…` 生成态新增平滑旋转加载动画、按压反馈与 `Committing…` / `Amending…` / `Pushing…` 状态提示；未填提交信息直接点击时自动聚焦回输入框。
+
+#### 问题修复
+- **修复残留 `REBASE_HEAD` 导致误报 `Merge in progress`**：对齐 Git 自身标准，仅在 `.git/rebase-merge` 或 `.git/rebase-apply` 存在时判定为 Rebase 进行中，不再因历史残留的单独 `REBASE_HEAD` 文件误弹冲突横幅。
+
 ## [v0.1.0]
 
 ### English
