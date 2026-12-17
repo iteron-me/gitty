@@ -462,6 +462,11 @@ fn nearest_code_cell(rows: &[SideRow], orig_idx: usize) -> Option<(usize, &str)>
     None
 }
 
+pub type OpenInIdeAtLineCallback =
+    Arc<dyn Fn(Option<usize>, Option<usize>, &mut Window, &mut App)>;
+pub type CodeContextMenuCallback =
+    Arc<dyn Fn(usize, gpui::Point<Pixels>, &mut Window, &mut App)>;
+
 /// Callbacks triggered by user interactions inside the Diff Pane.
 pub struct DiffCallbacks {
     pub on_set_mode: ModeCallback,
@@ -473,6 +478,9 @@ pub struct DiffCallbacks {
     pub on_toggle_ignore_ws: UiCallback,
     pub on_toggle_blame: Option<UiCallback>,
     pub on_show_file_history: Option<UiCallback>,
+    pub on_open_in_ide: Option<OpenInIdeAtLineCallback>,
+    pub on_toggle_editor_picker: Option<UiCallback>,
+    pub on_code_context_menu: Option<CodeContextMenuCallback>,
     pub on_click_blame_commit: Option<BlameClickCallback>,
     pub on_toggle_search: UiCallback,
     pub on_toggle_maximize: UiCallback,
@@ -530,6 +538,8 @@ pub struct DiffRenderProps<'a> {
     pub header_subtitle: Option<String>,
     /// Optional 1-based `(current_file_index, total_files)` for Android Studio `← 4/12 files →` bar.
     pub file_position: Option<(usize, usize)>,
+    pub preferred_editor_label: Option<String>,
+    pub editor_picker_open: bool,
     pub review: Option<DiffReviewProps<'a>>,
     pub theme: JetBrainsDarkTheme,
     pub callbacks: DiffCallbacks,
@@ -1278,6 +1288,107 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
         );
     }
 
+    if let Some(ide_cb) = callbacks.on_open_in_ide.clone()
+        && props.loaded.is_some()
+    {
+        let ide_label = props
+            .preferred_editor_label
+            .clone()
+            .unwrap_or_else(|| "External Editor".to_string());
+        let tip_label = format!("Open in {ide_label}");
+        let picker_cb = callbacks.on_toggle_editor_picker.clone();
+        let picker_open = props.editor_picker_open;
+
+        let main_btn = div()
+            .id(SharedString::from(format!("{pfx}-open-ide")))
+            .h(px(22.0))
+            .w(px(23.0))
+            .rounded_l(px(5.0))
+            .when(picker_cb.is_none(), |d| d.rounded(px(5.0)))
+            .hover(|s| s.bg(theme.button_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(move |_, cx| {
+                let lbl = tip_label.clone();
+                cx.new(move |_| crate::ui_helpers::GittyTooltip::new(lbl, Some("F4")))
+                    .into()
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                ide_cb(None, None, window, cx);
+                cx.stop_propagation();
+            })
+            .child(
+                svg()
+                    .data(icons::EXTERNAL_OPEN)
+                    .size(px(13.5))
+                    .text_color(theme.text_secondary),
+            );
+
+        if let Some(toggle_picker) = picker_cb {
+            right_controls = right_controls.child(
+                div()
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .bg(if picker_open {
+                        theme.list_selected
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if picker_open {
+                        theme.border_focus
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        s.border_color(if picker_open {
+                            theme.border_focus
+                        } else {
+                            theme.border
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .child(main_btn)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{pfx}-open-ide-picker")))
+                            .h(px(22.0))
+                            .w(px(13.0))
+                            .rounded_r(px(5.0))
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::ui_helpers::GittyTooltip::new(
+                                        "Choose External Editor / IDE",
+                                        None,
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                toggle_picker(window, cx);
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                svg()
+                                    .data(icons::CHEVRON_DOWN)
+                                    .size(px(8.5))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            );
+        } else {
+            right_controls = right_controls.child(main_btn);
+        }
+    }
+
     if let Some(ref rev) = props.review
         && props.loaded.is_some()
     {
@@ -1461,6 +1572,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 callbacks.on_revert_hunk,
                 callbacks.on_click_blame_commit,
                 callbacks.on_code_mouse_down,
+                callbacks.on_code_context_menu,
                 callbacks.on_split_drag_start,
                 callbacks.on_right_key_down,
                 callbacks.on_register_right_ime,
@@ -1481,6 +1593,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 theme,
                 callbacks.on_expand_fold,
                 callbacks.on_click_blame_commit,
+                callbacks.on_code_context_menu,
             )
         }
     } else {
@@ -1580,6 +1693,7 @@ fn render_jetbrains_dual_pane(
     on_revert_hunk: Option<IndexCallback>,
     on_click_blame_commit: Option<BlameClickCallback>,
     on_code_mouse_down: Option<CodeMouseDownCallback>,
+    on_code_context_menu: Option<CodeContextMenuCallback>,
     on_split_drag_start: Option<SplitDragStartCallback>,
     on_right_key_down: Option<CodeKeyDownCallback>,
     on_register_right_ime: Option<RegisterImeCallback>,
@@ -1718,6 +1832,7 @@ fn render_jetbrains_dual_pane(
     let q_left = query_lower.clone();
     let hit_left = active_hit.clone();
     let left_md = on_code_mouse_down.clone();
+    let left_ctx = on_code_context_menu.clone();
     let left_rect_row = layout_cache.left_rect.clone();
     let id_prefix_left = id_prefix.to_string();
     let left_list = uniform_list(
@@ -1726,9 +1841,14 @@ fn render_jetbrains_dual_pane(
         move |range, _window, _cx| {
             range
                 .map(|row_idx| {
-                    render_side_row(
+                    let row = &diff_left.left_rows[row_idx];
+                    let line_no = match row {
+                        SideRow::Line { cell, .. } => cell.line_no,
+                        SideRow::Folded { .. } => None,
+                    };
+                    let el = render_side_row(
                         &id_prefix_left,
-                        &diff_left.left_rows[row_idx],
+                        row,
                         row_idx,
                         false,
                         &left_hl,
@@ -1751,7 +1871,20 @@ fn render_jetbrains_dual_pane(
                         hit_left.as_ref(),
                         &theme,
                         &expand_left,
-                    )
+                    );
+                    if let (Some(ln), Some(ctx_cb)) = (line_no, left_ctx.clone()) {
+                        div()
+                            .w_full()
+                            .h(px(line_height))
+                            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                ctx_cb(ln, ev.position, window, cx);
+                                cx.stop_propagation();
+                            })
+                            .child(el)
+                            .into_any_element()
+                    } else {
+                        el
+                    }
                 })
                 .collect()
         },
@@ -1799,6 +1932,7 @@ fn render_jetbrains_dual_pane(
     let q_right = query_lower;
     let hit_right = active_hit;
     let right_md = on_code_mouse_down;
+    let right_ctx = on_code_context_menu;
     let right_rect_row = layout_cache.right_rect.clone();
     let id_prefix_right = id_prefix.to_string();
     let right_blame_lines = blame_lines;
@@ -1827,7 +1961,7 @@ fn render_jetbrains_dual_pane(
                             .is_some_and(|ln| right_plan_list.commented_lines.contains(&ln));
                         let in_draft =
                             line_no.is_some_and(|ln| right_plan_list.draft_lines.contains(&ln));
-                        render_side_row(
+                        let el = render_side_row(
                             &id_prefix_right,
                             row,
                             orig_idx,
@@ -1852,7 +1986,20 @@ fn render_jetbrains_dual_pane(
                             hit_right.as_ref(),
                             &theme,
                             &expand_right,
-                        )
+                        );
+                        if let (Some(ln), Some(ctx_cb)) = (line_no, right_ctx.clone()) {
+                            div()
+                                .w_full()
+                                .h(px(line_height))
+                                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                    ctx_cb(ln, ev.position, window, cx);
+                                    cx.stop_propagation();
+                                })
+                                .child(el)
+                                .into_any_element()
+                        } else {
+                            el
+                        }
                     }
                 })
                 .collect()
@@ -2874,6 +3021,7 @@ fn render_unified_list(
     theme: JetBrainsDarkTheme,
     on_expand_fold: IndexCallback,
     on_click_blame_commit: Option<BlameClickCallback>,
+    on_code_context_menu: Option<CodeContextMenuCallback>,
 ) -> AnyElement {
     let diff = loaded.diff.clone();
     let left_hl = loaded.left_highlights.clone();
@@ -3133,6 +3281,17 @@ fn render_unified_list(
                                     .line_height(px(line_height))
                                     .child(StyledText::new(text.clone()).with_runs(runs)),
                             );
+
+                        let urow = if let (Some(ln), Some(ctx_cb)) =
+                            ((*new_line_no).or(*old_line_no), on_code_context_menu.clone())
+                        {
+                            urow.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                ctx_cb(ln, ev.position, window, cx);
+                                cx.stop_propagation();
+                            })
+                        } else {
+                            urow
+                        };
 
                         if let Some(grp) = row_group {
                             urow.id(grp.clone()).group(grp).into_any_element()

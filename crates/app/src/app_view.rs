@@ -13,7 +13,9 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UTF16Selection, UniformListScrollHandle, Window,
     WindowAppearance, WindowControlArea, actions, div, prelude::*, px, svg, uniform_list,
 };
-use jetdiff_diff_engine::{ConflictResolution, DiffOptions, SideRow, compute_diff};
+use jetdiff_diff_engine::{
+    ConflictResolution, DiffOptions, MergeDisplayRow, SideRow, compute_diff,
+};
 use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
     FileTreeNode, GitOpOutcome, GitResetMode, LogFilter, MultiCommitFile, PartialFileCommit,
@@ -52,6 +54,10 @@ use crate::diff_pane::{
     DiffCallbacks, DiffPaneLayoutCache, DiffRenderProps, DiffReviewProps, DiffViewMode, LoadedDiff,
     SearchHit, SplitDragEdge, compute_search_hits, render_diff_pane,
     side_by_side_display_row_for_line,
+};
+use crate::external_editor::{
+    DetectedEditor, ExternalEditorId, ProjectKind, detect_installed_editors, detect_project_kind,
+    open_file_in_editor, resolve_preferred_editor_for_kind,
 };
 use crate::log_pane::{
     DateRangePreset, LogCallbacks, LogFilterMenu, LogRefKind, LogRenderProps,
@@ -99,6 +105,7 @@ actions!(
         SaveInlineEdits,
         UndoAction,
         RedoAction,
+        JumpToSource,
         QuitApp,
         CloseWindow,
         MinimizeWindow,
@@ -276,6 +283,7 @@ struct GittyConfig {
     recent_repos: Vec<PathBuf>,
     window_geometry: SavedWindowGeometry,
     last_seen_version: Option<String>,
+    preferred_editor: ExternalEditorId,
 }
 
 #[derive(Debug, Clone)]
@@ -442,6 +450,13 @@ struct LogFileMenuState {
     commit_hash: String,
     commit_short: String,
     file: ChangedFile,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+struct DiffLineMenuState {
+    line: usize,
+    is_commit_view: bool,
     position: Point<Pixels>,
 }
 
@@ -686,9 +701,16 @@ pub struct JetDiffApp {
     log_commit_menu: Option<LogCommitMenuState>,
     log_ref_menu: Option<LogRefMenuState>,
     log_file_menu: Option<LogFileMenuState>,
+    diff_line_menu: Option<DiffLineMenuState>,
     log_commit_modal: Option<LogCommitModal>,
     log_modal_primary_input: Entity<TextInput>,
     log_modal_secondary_input: Entity<TextInput>,
+
+    // External Editor / IDE Jump-to-Source
+    preferred_editor: ExternalEditorId,
+    detected_editors: Vec<DetectedEditor>,
+    repo_project_kinds: HashMap<PathBuf, ProjectKind>,
+    editor_picker_open: bool,
 
     // Async generation counters (prevent stale background updates)
     open_gen: u64,
@@ -763,6 +785,7 @@ impl JetDiffApp {
         let saved_theme_pref = saved_cfg.theme_pref;
         let saved_recent_repos = saved_cfg.recent_repos;
         let saved_window_geometry = saved_cfg.window_geometry;
+        let saved_preferred_editor = saved_cfg.preferred_editor;
         let mut last_seen_version = saved_cfg.last_seen_version.clone();
         let mut release_notes_modal: Option<ReleaseNotesModalState> = None;
         let mut should_persist_version = false;
@@ -818,6 +841,7 @@ impl JetDiffApp {
                 &saved_recent_repos,
                 saved_window_geometry,
                 last_seen_version.as_deref(),
+                saved_preferred_editor,
             );
         }
         let initial_is_dark = theme_pref.resolve_is_dark(window.appearance());
@@ -1222,9 +1246,14 @@ impl JetDiffApp {
             log_commit_menu: None,
             log_ref_menu: None,
             log_file_menu: None,
+            diff_line_menu: None,
             log_commit_modal: None,
             log_modal_primary_input,
             log_modal_secondary_input,
+            preferred_editor: saved_preferred_editor,
+            detected_editors: Vec::new(),
+            repo_project_kinds: HashMap::new(),
+            editor_picker_open: false,
             open_gen: 0,
             status_gen: 0,
             meta_gen: 0,
@@ -1248,6 +1277,8 @@ impl JetDiffApp {
 
         // Detect installed local AI CLIs & env keys in background (zero startup block)
         app.refresh_ai_detection_async(cx);
+        // Detect installed external IDEs/editors in background (zero startup block)
+        app.refresh_detected_editors_async(cx);
 
         // Start lightweight background poll loop for file watcher notifications (zero UI block)
         let watcher_rx_shared = app.watcher_rx.clone();
@@ -1345,6 +1376,7 @@ impl JetDiffApp {
                         &app.recent_repos,
                         app.window_geometry,
                         app.last_seen_version.as_deref(),
+                        app.preferred_editor,
                     );
                 }
             });
@@ -1400,6 +1432,7 @@ impl JetDiffApp {
             &self.recent_repos,
             self.window_geometry,
             self.last_seen_version.as_deref(),
+            self.preferred_editor,
         );
         let my_win_id = window.window_handle().window_id();
         cx.defer(move |cx| {
@@ -1447,6 +1480,7 @@ impl JetDiffApp {
             &self.recent_repos,
             self.window_geometry,
             self.last_seen_version.as_deref(),
+            self.preferred_editor,
         );
         self.sync_recent_repos_to_other_windows(cx);
         cx.notify();
@@ -1464,15 +1498,16 @@ impl JetDiffApp {
                 .spawn(async move {
                     let root = discover_repo_root(&path)?;
                     let common_dir = git_common_dir(&root).unwrap_or_else(|| root.clone());
+                    let root_kind = detect_project_kind(&root);
                     if current_root.as_ref() == Some(&root) {
-                        return anyhow::Ok((root, common_dir, None, None));
+                        return anyhow::Ok((root, common_dir, root_kind, None, None));
                     }
                     let (tx, rx) = mpsc::channel::<()>();
                     let watcher = start_repo_watcher(root.clone(), move || {
                         let _ = tx.send(());
                     })
                     .ok();
-                    anyhow::Ok((root, common_dir, watcher, Some(rx)))
+                    anyhow::Ok((root, common_dir, root_kind, watcher, Some(rx)))
                 })
                 .await;
 
@@ -1480,7 +1515,7 @@ impl JetDiffApp {
                 if app.open_gen != epoch {
                     return;
                 }
-                let (root, common_dir, new_watcher, new_rx) = match outcome {
+                let (root, common_dir, root_kind, new_watcher, new_rx) = match outcome {
                     Ok(v) => v,
                     Err(_) => {
                         let msg = format!(
@@ -1492,16 +1527,18 @@ impl JetDiffApp {
                 };
 
                 app.welcome_error = None;
+                app.repo_project_kinds.insert(root.clone(), root_kind);
                 // Record at the top of Recent Repositories
                 app.recent_repos.retain(|p| p != &root);
                 app.recent_repos.insert(0, root.clone());
                 app.recent_repos.truncate(10);
                 save_gitty_config(
-                        app.theme_pref,
-                        &app.recent_repos,
-                        app.window_geometry,
-                        app.last_seen_version.as_deref(),
-                    );
+                    app.theme_pref,
+                    &app.recent_repos,
+                    app.window_geometry,
+                    app.last_seen_version.as_deref(),
+                    app.preferred_editor,
+                );
                 app.sync_recent_repos_to_other_windows(cx);
 
                 if app.repo_root.as_ref() == Some(&root) {
@@ -2585,6 +2622,7 @@ impl JetDiffApp {
                             .retain(|k, _| new_keys.contains(k));
 
                         app.sub_repos = sub_repos;
+                        app.cache_missing_project_kinds_async(cx);
                         app.sub_repo_files = sub_files_map;
                         app.changed_files = root_files;
                         app.rebuild_file_trees();
@@ -5443,6 +5481,359 @@ impl JetDiffApp {
             }
         })
         .detach();
+    }
+
+    fn refresh_detected_editors_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { detect_installed_editors() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.detected_editors = detected;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cache_missing_project_kinds_async(&mut self, cx: &mut Context<Self>) {
+        let mut missing: Vec<PathBuf> = self
+            .sub_repos
+            .iter()
+            .map(|sr| sr.root.clone())
+            .filter(|p| !self.repo_project_kinds.contains_key(p))
+            .collect();
+        if let Some(root) = &self.repo_root
+            && !self.repo_project_kinds.contains_key(root)
+            && !missing.contains(root)
+        {
+            missing.push(root.clone());
+        }
+        if missing.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let computed: Vec<(PathBuf, ProjectKind)> = cx
+                .background_executor()
+                .spawn(async move {
+                    missing
+                        .into_iter()
+                        .map(|p| {
+                            let kind = detect_project_kind(&p);
+                            (p, kind)
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                for (path, kind) in computed {
+                    app.repo_project_kinds.insert(path, kind);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn project_kind_for_repo(&self, repo_root: Option<&std::path::Path>) -> ProjectKind {
+        repo_root
+            .and_then(|r| self.repo_project_kinds.get(r).copied())
+            .unwrap_or(ProjectKind::Generic)
+    }
+
+    fn active_editor_for_repo(
+        &self,
+        repo_root: Option<&std::path::Path>,
+    ) -> Option<DetectedEditor> {
+        let kind = self.project_kind_for_repo(repo_root);
+        resolve_preferred_editor_for_kind(self.preferred_editor, &self.detected_editors, kind)
+            .cloned()
+    }
+
+    fn active_editor_display_label(&self, repo_root: Option<&std::path::Path>) -> String {
+        match self.preferred_editor {
+            ExternalEditorId::SystemDefault => {
+                ExternalEditorId::SystemDefault.display_name().to_string()
+            }
+            ExternalEditorId::Auto => self
+                .active_editor_for_repo(repo_root)
+                .map(|e| e.id.display_name().to_string())
+                .unwrap_or_else(|| "External Editor".to_string()),
+            explicit => self
+                .active_editor_for_repo(repo_root)
+                .map(|e| e.id.display_name().to_string())
+                .unwrap_or_else(|| explicit.display_name().to_string()),
+        }
+    }
+
+    fn select_preferred_editor(&mut self, id: ExternalEditorId, cx: &mut Context<Self>) {
+        self.preferred_editor = id;
+        self.editor_picker_open = false;
+        save_gitty_config(
+            self.theme_pref,
+            &self.recent_repos,
+            self.window_geometry,
+            self.last_seen_version.as_deref(),
+            self.preferred_editor,
+        );
+        let my_entity = cx.entity_id();
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(wh) = handle.downcast::<JetDiffApp>() {
+                    let _ = wh.update(cx, |other, _, cx| {
+                        if cx.entity_id() != my_entity && other.preferred_editor != id {
+                            other.preferred_editor = id;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        });
+        let label = self.active_editor_display_label(self.repo_root.as_deref());
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("External editor set to {label}"),
+        });
+        cx.notify();
+    }
+
+    fn current_jump_line_and_col(&self) -> (Option<usize>, Option<usize>) {
+        match self.active_view {
+            ActiveView::Commit => {
+                if self.sidebar_tab == CommitSidebarTab::Stash {
+                    if let Some(loaded) = &self.stash_diff_loaded {
+                        let hunk = self
+                            .stash_active_hunk
+                            .and_then(|i| loaded.diff.hunks.get(i))
+                            .or_else(|| loaded.diff.hunks.first());
+                        if let Some(h) = hunk {
+                            let line = h.new_lines.start + 1;
+                            return (Some(line.max(1)), None);
+                        }
+                    }
+                    return (None, None);
+                }
+
+                if !self.merge_raw_diff_override
+                    && let Some(merge) = &self.merge_loaded
+                {
+                    if let Some(caret) = merge.caret {
+                        for row in merge.rows.iter() {
+                            if let MergeDisplayRow::Code {
+                                chunk_index,
+                                center_chunk_line,
+                                center,
+                                left,
+                                ..
+                            } = row
+                                && *chunk_index == caret.chunk_index
+                                && *center_chunk_line == Some(caret.line_in_chunk)
+                            {
+                                let line = center.line_no.or(left.line_no).unwrap_or(1);
+                                return (Some(line), Some(caret.col + 1));
+                            }
+                        }
+                    }
+                    for row in merge.rows.iter() {
+                        if let MergeDisplayRow::Code {
+                            conflict_id: Some(cid),
+                            center,
+                            left,
+                            ..
+                        } = row
+                            && *cid == merge.active_conflict
+                        {
+                            let line = center.line_no.or(left.line_no).unwrap_or(1);
+                            return (Some(line), None);
+                        }
+                    }
+                    return (Some(1), None);
+                }
+
+                if let Some(ed) = &self.code_editor
+                    && (ed.cursor.line > 0 || ed.cursor.col > 0 || ed.has_selection())
+                {
+                    return (Some(ed.cursor.line + 1), Some(ed.cursor.col + 1));
+                }
+                if let Some(sel) = &self.readonly_selection {
+                    return (Some(sel.head.line + 1), Some(sel.head.col + 1));
+                }
+                if let Some(loaded) = &self.diff_loaded {
+                    let hunk = self
+                        .active_hunk
+                        .and_then(|i| loaded.diff.hunks.get(i))
+                        .or_else(|| loaded.diff.hunks.first());
+                    if let Some(h) = hunk {
+                        let line = h.new_lines.start + 1;
+                        return (Some(line.max(1)), None);
+                    }
+                }
+                (None, None)
+            }
+            ActiveView::Log => {
+                if let Some(sel) = &self.log_readonly_selection {
+                    return (Some(sel.head.line + 1), Some(sel.head.col + 1));
+                }
+                if let Some(loaded) = &self.log_diff_loaded {
+                    let hunk = self
+                        .log_active_hunk
+                        .and_then(|i| loaded.diff.hunks.get(i))
+                        .or_else(|| loaded.diff.hunks.first());
+                    if let Some(h) = hunk {
+                        let line = h.new_lines.start + 1;
+                        return (Some(line.max(1)), None);
+                    }
+                }
+                (None, None)
+            }
+        }
+    }
+
+    fn has_active_code_selection(&self) -> bool {
+        match self.active_view {
+            ActiveView::Commit => {
+                if self.code_editor.as_ref().is_some_and(|ed| ed.has_selection()) {
+                    return true;
+                }
+                self.readonly_selection
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty())
+            }
+            ActiveView::Log => self
+                .log_readonly_selection
+                .as_ref()
+                .is_some_and(|s| !s.is_empty()),
+        }
+    }
+
+    fn open_specific_file_in_ide_async(
+        &mut self,
+        repo_root: PathBuf,
+        rel_path: String,
+        fallback_rev: Option<String>,
+        line: Option<usize>,
+        col: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.active_editor_for_repo(Some(&repo_root));
+        let disk_path = repo_root.join(&rel_path);
+        let file_name = std::path::Path::new(&rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&rel_path)
+            .to_string();
+
+        cx.spawn(async move |this, cx| {
+            let res: anyhow::Result<String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let target_path = if disk_path.exists() {
+                        disk_path
+                    } else if let Some(ref rev) = fallback_rev {
+                        extract_blob_to_preview_file(&repo_root, rev, &rel_path)?
+                    } else {
+                        anyhow::bail!("File does not exist on disk: {}", disk_path.display());
+                    };
+                    open_file_in_editor(editor.as_ref(), &target_path, line, col)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(editor_name) => {
+                        let loc = match line {
+                            Some(l) if l > 0 => format!("{file_name}:{l}"),
+                            _ => file_name,
+                        };
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Opened {loc} in {editor_name}"),
+                        });
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("Failed to open in IDE: {err}"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_current_file_in_ide_async(
+        &mut self,
+        override_line: Option<usize>,
+        override_col: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let (auto_line, auto_col) = self.current_jump_line_and_col();
+        let line = override_line.or(auto_line);
+        let col = if override_line.is_some() {
+            override_col
+        } else {
+            override_col.or(auto_col)
+        };
+
+        match self.active_view {
+            ActiveView::Commit => {
+                if self.sidebar_tab == CommitSidebarTab::Stash {
+                    if let Some((repo_rel, stash_ref, file)) = self.selected_stash_file.clone()
+                        && let Some(root) = self.repo_root_for_rel(&repo_rel)
+                    {
+                        self.open_specific_file_in_ide_async(
+                            root,
+                            file.path,
+                            Some(stash_ref),
+                            line,
+                            col,
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                if !self.merge_raw_diff_override
+                    && let Some(merge) = &self.merge_loaded
+                {
+                    let root = merge.repo_root.clone();
+                    let rel = merge.stages.path.clone();
+                    self.open_specific_file_in_ide_async(root, rel, None, line, col, cx);
+                    return;
+                }
+                if let Some((root, _, file)) = self.selected_file_and_repo() {
+                    let rel = if file.status == FileStatus::Deleted {
+                        file.old_path.clone().unwrap_or(file.path)
+                    } else {
+                        file.path
+                    };
+                    let fallback = Some("HEAD".to_string());
+                    self.open_specific_file_in_ide_async(root, rel, fallback, line, col, cx);
+                }
+            }
+            ActiveView::Log => {
+                let Some(root) = self.active_log_repo_root() else {
+                    return;
+                };
+                let Some(file) = self.log_selected_file.clone() else {
+                    return;
+                };
+                let rev = self
+                    .log_multi_files
+                    .iter()
+                    .find(|m| m.file.path == file.path)
+                    .map(|m| m.target_rev.clone())
+                    .or_else(|| {
+                        self.log_selected_indices
+                            .first()
+                            .and_then(|&i| self.log_commits.get(i))
+                            .map(|c| c.hash.clone())
+                    });
+                self.open_specific_file_in_ide_async(root, file.path, rev, line, col, cx);
+            }
+        }
     }
 
     fn install_cli_command(&mut self, cx: &mut Context<Self>) {
@@ -10393,6 +10784,36 @@ impl JetDiffApp {
                     });
                 }
             })),
+            on_open_in_ide: Some(Arc::new({
+                let e = entity.clone();
+                move |line, col, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.open_current_file_in_ide_async(line, col, cx);
+                    });
+                }
+            })),
+            on_toggle_editor_picker: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.editor_picker_open = !this.editor_picker_open;
+                        cx.notify();
+                    });
+                }
+            })),
+            on_code_context_menu: Some(Arc::new({
+                let e = entity.clone();
+                move |line, pos, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_line_menu = Some(DiffLineMenuState {
+                            line,
+                            is_commit_view: false,
+                            position: pos,
+                        });
+                        cx.notify();
+                    });
+                }
+            })),
             on_click_blame_commit: None,
             on_toggle_search: Arc::new(|_, _| {}),
             on_toggle_maximize: Arc::new({
@@ -10478,6 +10899,10 @@ impl JetDiffApp {
             active_search_idx: 0,
             header_subtitle: sub,
             file_position: stash_file_pos,
+            preferred_editor_label: Some(
+                self.active_editor_display_label(self.repo_root.as_deref()),
+            ),
+            editor_picker_open: self.editor_picker_open,
             review: None,
             theme: self.theme,
             callbacks,
@@ -10595,6 +11020,36 @@ impl JetDiffApp {
                             let (repo_rel, _) = split_file_key(&file_key);
                             this.show_file_history_in_log(repo_rel.to_string(), file.path, cx);
                         }
+                    });
+                }
+            })),
+            on_open_in_ide: Some(Arc::new({
+                let e = entity.clone();
+                move |line, col, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.open_current_file_in_ide_async(line, col, cx);
+                    });
+                }
+            })),
+            on_toggle_editor_picker: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.editor_picker_open = !this.editor_picker_open;
+                        cx.notify();
+                    });
+                }
+            })),
+            on_code_context_menu: Some(Arc::new({
+                let e = entity.clone();
+                move |line, pos, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.diff_line_menu = Some(DiffLineMenuState {
+                            line,
+                            is_commit_view: true,
+                            position: pos,
+                        });
+                        cx.notify();
                     });
                 }
             })),
@@ -10963,6 +11418,15 @@ impl JetDiffApp {
                     .and_then(|k| keys.iter().position(|x| x == k))
                     .map(|idx| (idx + 1, keys.len()))
             },
+            preferred_editor_label: Some(
+                self.active_editor_display_label(
+                    self.selected_file_and_repo()
+                        .as_ref()
+                        .map(|(r, _, _)| r.as_path())
+                        .or(self.repo_root.as_deref()),
+                ),
+            ),
+            editor_picker_open: self.editor_picker_open,
             review: review_props,
             theme: self.theme,
             callbacks,
@@ -12116,6 +12580,36 @@ impl JetDiffApp {
                         });
                     }
                 })),
+                on_open_in_ide: Some(Arc::new({
+                    let e = entity.clone();
+                    move |line, col, _, cx| {
+                        e.update(cx, |this, cx| {
+                            this.open_current_file_in_ide_async(line, col, cx);
+                        });
+                    }
+                })),
+                on_toggle_editor_picker: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            this.editor_picker_open = !this.editor_picker_open;
+                            cx.notify();
+                        });
+                    }
+                })),
+                on_code_context_menu: Some(Arc::new({
+                    let e = entity.clone();
+                    move |line, pos, _, cx| {
+                        e.update(cx, |this, cx| {
+                            this.diff_line_menu = Some(DiffLineMenuState {
+                                line,
+                                is_commit_view: false,
+                                position: pos,
+                            });
+                            cx.notify();
+                        });
+                    }
+                })),
                 on_click_blame_commit: Some(Arc::new({
                     let e = entity.clone();
                     move |hash, _, cx| {
@@ -12292,6 +12786,14 @@ impl JetDiffApp {
                         .position(|f| f.path == sel_file.path)
                         .map(|idx| (idx + 1, ordered.len()))
                 },
+                preferred_editor_label: Some(
+                    self.active_editor_display_label(
+                        self.active_log_repo_root()
+                            .as_deref()
+                            .or(self.repo_root.as_deref()),
+                    ),
+                ),
+                editor_picker_open: self.editor_picker_open,
                 review: None,
                 theme: self.theme,
                 callbacks: diff_callbacks,
@@ -13940,7 +14442,10 @@ impl JetDiffApp {
                     menu_item(
                         "ctx-open-external",
                         icons::EXTERNAL_OPEN,
-                        "Open in External Editor".to_string(),
+                        format!(
+                            "Open in {}",
+                            self.active_editor_display_label(Some(root_open.as_path()))
+                        ),
                         None,
                         None,
                     )
@@ -13948,13 +14453,22 @@ impl JetDiffApp {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
-                            let full = root_open.join(&file_open.path);
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = launch_macos_preview(&full, "open");
-                                })
-                                .detach();
-                            cx.notify();
+                            let rel = if file_open.status == FileStatus::Deleted {
+                                file_open
+                                    .old_path
+                                    .clone()
+                                    .unwrap_or_else(|| file_open.path.clone())
+                            } else {
+                                file_open.path.clone()
+                            };
+                            this.open_specific_file_in_ide_async(
+                                root_open.clone(),
+                                rel,
+                                Some("HEAD".to_string()),
+                                None,
+                                None,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     ),
@@ -15542,7 +16056,7 @@ impl JetDiffApp {
         let vw: f32 = vp.width.into();
         let vh: f32 = vp.height.into();
         let menu_w = 240.0f32;
-        let menu_h = 112.0f32;
+        let menu_h = 142.0f32;
         let raw_x: f32 = menu.position.x.into();
         let raw_y: f32 = menu.position.y.into();
         let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
@@ -15575,6 +16089,10 @@ impl JetDiffApp {
                     .child(div().text_size(px(12.5)).text_color(fg).child(label))
             };
 
+        let root_open = menu.repo_root.clone();
+        let path_open = menu.file.path.clone();
+        let hash_open = menu.commit_hash.clone();
+        let ide_label = self.active_editor_display_label(Some(menu.repo_root.as_path()));
         let rel_h = menu.repo_rel.clone();
         let path_h = menu.file.path.clone();
         let root_r = menu.repo_root.clone();
@@ -15602,6 +16120,29 @@ impl JetDiffApp {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                menu_item(
+                    "log-file-ctx-open-ide",
+                    icons::EXTERNAL_OPEN,
+                    format!("Open in {ide_label}"),
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.log_file_menu = None;
+                        this.open_specific_file_in_ide_async(
+                            root_open.clone(),
+                            path_open.clone(),
+                            Some(hash_open.clone()),
+                            None,
+                            None,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
             .child(
                 menu_item(
                     "log-file-ctx-history",
@@ -15683,6 +16224,388 @@ impl JetDiffApp {
                     MouseButton::Right,
                     cx.listener(|this, _, _, cx| {
                         this.log_file_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_editor_picker_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.editor_picker_open {
+            return None;
+        }
+        let theme = self.theme;
+        let current_repo_root = match self.active_view {
+            ActiveView::Commit => self
+                .selected_file_and_repo()
+                .map(|(r, _, _)| r)
+                .or_else(|| self.repo_root.clone()),
+            ActiveView::Log => self
+                .active_log_repo_root()
+                .or_else(|| self.repo_root.clone()),
+        };
+        let auto_resolved = resolve_preferred_editor_for_kind(
+            ExternalEditorId::Auto,
+            &self.detected_editors,
+            self.project_kind_for_repo(current_repo_root.as_deref()),
+        )
+        .map(|e| e.id.display_name())
+        .unwrap_or("System Default");
+
+        let picker_row = |id: SharedString,
+                          label: String,
+                          subtitle: Option<String>,
+                          selected: bool,
+                          editor_id: ExternalEditorId,
+                          cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .h(px(28.0))
+                .mx(px(4.0))
+                .px(px(8.0))
+                .rounded(px(4.5))
+                .hover(|s| s.bg(theme.list_selected))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_preferred_editor(editor_id, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| {
+                            d.child(
+                                svg()
+                                    .data(icons::CHECK)
+                                    .size(px(12.5))
+                                    .text_color(theme.border_focus),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .text_color(if selected {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .truncate()
+                        .child(label),
+                )
+                .when_some(subtitle, |d, sub| {
+                    d.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .flex_shrink_0()
+                            .child(sub),
+                    )
+                })
+        };
+
+        let mut panel = div()
+            .id("editor-picker-panel")
+            .absolute()
+            .top(px(metrics::TOP_BAR_HEIGHT + metrics::SUB_TOOLBAR_HEIGHT + 6.0))
+            .right(px(12.0))
+            .w(px(244.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("EXTERNAL EDITOR"),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.5))
+                            .bg(theme.panel_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child("F4"),
+                    ),
+            )
+            .child(picker_row(
+                SharedString::from("editor-opt-auto"),
+                "Auto".to_string(),
+                Some(auto_resolved.to_string()),
+                self.preferred_editor == ExternalEditorId::Auto,
+                ExternalEditorId::Auto,
+                cx,
+            ))
+            .child(div().h(px(1.0)).my(px(4.0)).mx(px(8.0)).bg(theme.border));
+
+        if self.detected_editors.is_empty() {
+            panel = panel.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child("No supported IDEs detected"),
+            );
+        } else {
+            for ed in &self.detected_editors {
+                let id = ed.id;
+                panel = panel.child(picker_row(
+                    SharedString::from(format!("editor-opt-{}", id.config_key())),
+                    id.display_name().to_string(),
+                    None,
+                    self.preferred_editor == id,
+                    id,
+                    cx,
+                ));
+            }
+        }
+
+        panel = panel
+            .child(div().h(px(1.0)).my(px(4.0)).mx(px(8.0)).bg(theme.border))
+            .child(picker_row(
+                SharedString::from("editor-opt-system"),
+                ExternalEditorId::SystemDefault.display_name().to_string(),
+                None,
+                self.preferred_editor == ExternalEditorId::SystemDefault,
+                ExternalEditorId::SystemDefault,
+                cx,
+            ));
+
+        Some(
+            div()
+                .id("editor-picker-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.editor_picker_open = false;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.editor_picker_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_diff_line_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.diff_line_menu.as_ref()?;
+        let theme = self.theme;
+        let line = menu.line;
+        let is_commit_view = menu.is_commit_view;
+        let has_sel = self.has_active_code_selection();
+
+        let current_repo_root = match self.active_view {
+            ActiveView::Commit => self
+                .selected_file_and_repo()
+                .map(|(r, _, _)| r)
+                .or_else(|| self.repo_root.clone()),
+            ActiveView::Log => self
+                .active_log_repo_root()
+                .or_else(|| self.repo_root.clone()),
+        };
+        let ide_label = self.active_editor_display_label(current_repo_root.as_deref());
+
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        let menu_w = 248.0f32;
+        let item_count = 1 + usize::from(is_commit_view) + usize::from(has_sel);
+        let menu_h = (item_count as f32) * 28.0 + 18.0;
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = raw_y
+            .min((vh - menu_h - 8.0).max(metrics::TOP_BAR_HEIGHT + 4.0))
+            .max(metrics::TOP_BAR_HEIGHT + 4.0);
+
+        let menu_item = |id: &'static str,
+                         icon: &'static [u8],
+                         label: String,
+                         shortcut: Option<&'static str>| {
+            div()
+                .id(id)
+                .h(px(27.0))
+                .mx(px(4.0))
+                .px(px(8.0))
+                .rounded(px(4.5))
+                .hover(|s| s.bg(theme.list_selected))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg()
+                        .data(icon)
+                        .size(px(13.5))
+                        .flex_shrink_0()
+                        .text_color(theme.text_secondary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(label),
+                )
+                .when_some(shortcut, |d, sc| {
+                    d.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .flex_shrink_0()
+                            .child(sc),
+                    )
+                })
+        };
+
+        let mut panel = div()
+            .id("diff-line-context-menu-panel")
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                menu_item(
+                    "diff-line-ctx-open-ide",
+                    icons::EXTERNAL_OPEN,
+                    format!("Open in {ide_label} (Line {line})"),
+                    Some("F4"),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.diff_line_menu = None;
+                        this.open_current_file_in_ide_async(Some(line), None, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+
+        if is_commit_view {
+            panel = panel.child(
+                menu_item(
+                    "diff-line-ctx-review-note",
+                    icons::COMMENT_ADD,
+                    format!("Add AI Review Note (Line {line})"),
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.diff_line_menu = None;
+                        this.open_review_draft_for_line(line, window, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        }
+
+        if has_sel {
+            panel = panel
+                .child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border))
+                .child(
+                    menu_item(
+                        "diff-line-ctx-copy",
+                        icons::COPY,
+                        "Copy".to_string(),
+                        Some(if cfg!(target_os = "macos") {
+                            "⌘C"
+                        } else {
+                            "Ctrl+C"
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.diff_line_menu = None;
+                            if let Some(ed) = &this.code_editor
+                                && ed.has_selection()
+                            {
+                                let txt = ed.selected_text();
+                                if !txt.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                }
+                            } else {
+                                this.copy_readonly_selection(cx);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+        }
+
+        Some(
+            div()
+                .id("diff-line-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.diff_line_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.diff_line_menu = None;
                         cx.notify();
                     }),
                 )
@@ -17309,6 +18232,10 @@ impl Render for JetDiffApp {
                     this.log_ref_menu = None;
                 } else if this.log_file_menu.is_some() {
                     this.log_file_menu = None;
+                } else if this.diff_line_menu.is_some() {
+                    this.diff_line_menu = None;
+                } else if this.editor_picker_open {
+                    this.editor_picker_open = false;
                 } else if this.log_open_filter_menu.is_some() {
                     this.log_open_filter_menu = None;
                 } else if this.review_draft.is_some() {
@@ -17368,6 +18295,9 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
                 this.handle_redo_action(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &JumpToSource, _, cx| {
+                this.open_current_file_in_ide_async(None, None, cx);
+            }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
                 crate::open_gitty_window(LaunchOptions::blank(), cx);
             }))
@@ -17415,6 +18345,12 @@ impl Render for JetDiffApp {
         }
         if let Some(file_menu) = self.render_log_file_menu(window, cx) {
             root = root.child(file_menu);
+        }
+        if let Some(diff_line_menu) = self.render_diff_line_menu(window, cx) {
+            root = root.child(diff_line_menu);
+        }
+        if let Some(editor_picker) = self.render_editor_picker_popover(cx) {
+            root = root.child(editor_picker);
         }
         if let Some(modal) = self.render_confirm_modal(cx) {
             root = root.child(modal);
@@ -21893,6 +22829,7 @@ fn load_gitty_config() -> GittyConfig {
         recent_repos: Vec::new(),
         window_geometry: SavedWindowGeometry::default(),
         last_seen_version: marker_ver.clone(),
+        preferred_editor: ExternalEditorId::Auto,
     };
     let Some(path) = gitty_config_path() else {
         return cfg;
@@ -21918,6 +22855,8 @@ fn load_gitty_config() -> GittyConfig {
                 cfg.last_seen_version =
                     pick_higher_version(cfg.last_seen_version.as_deref(), Some(v));
             }
+        } else if let Some(val) = line.strip_prefix("editor=") {
+            cfg.preferred_editor = ExternalEditorId::from_config_key(val);
         } else if let Some(val) = line.strip_prefix("recent=") {
             let pb = PathBuf::from(val.trim());
             if pb.is_dir() && !cfg.recent_repos.contains(&pb) {
@@ -21934,6 +22873,7 @@ fn save_gitty_config(
     recents: &[PathBuf],
     geom: SavedWindowGeometry,
     last_seen_version: Option<&str>,
+    preferred_editor: ExternalEditorId,
 ) {
     let Some(path) = gitty_config_path() else {
         return;
@@ -21947,11 +22887,12 @@ fn save_gitty_config(
         persist_last_seen_version_monotonic(ver);
     }
     let mut buf = format!(
-        "theme={}\nwindow_size={},{}\nwindow_maximized={}\n",
+        "theme={}\nwindow_size={},{}\nwindow_maximized={}\neditor={}\n",
         pref.as_str(),
         geom.width.round() as u32,
         geom.height.round() as u32,
-        geom.maximized
+        geom.maximized,
+        preferred_editor.config_key(),
     );
     if let Some(ref ver) = merged_ver {
         buf.push_str("last_seen_version=");

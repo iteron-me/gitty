@@ -7,6 +7,7 @@ mod ai_commit;
 mod app_view;
 mod code_editor;
 mod diff_pane;
+mod external_editor;
 mod ipc;
 mod log_pane;
 mod merge_pane;
@@ -30,10 +31,10 @@ use jetdiff_theme::register_embedded_fonts;
 
 use crate::app_view::{
     ActiveView, AddReviewComment, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage,
-    JetDiffApp, LaunchOptions, NewWindow, NextDiff, OpenRepository, PrevDiff, QuitApp, RedoAction,
-    RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry, SwitchToCommit,
-    SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction, ZoomIn, ZoomOut,
-    ZoomReset, load_saved_window_geometry, normalize_optional_initial_path,
+    JetDiffApp, JumpToSource, LaunchOptions, NewWindow, NextDiff, OpenRepository, PrevDiff,
+    QuitApp, RedoAction, RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry,
+    SwitchToCommit, SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction,
+    ZoomIn, ZoomOut, ZoomReset, load_saved_window_geometry, normalize_optional_initial_path,
 };
 #[cfg(target_os = "macos")]
 use crate::app_view::{HideApp, MinimizeWindow};
@@ -135,6 +136,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f7", NextDiff, None),
         KeyBinding::new("shift-f7", PrevDiff, None),
+        KeyBinding::new("f4", JumpToSource, None),
         KeyBinding::new("cmd-d", ToggleMaximizeDiff, None),
         KeyBinding::new("cmd-alt-z", RollbackSelected, None),
         KeyBinding::new("cmd-k", FocusCommitMessage, None),
@@ -166,6 +168,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f7", NextDiff, None),
         KeyBinding::new("shift-f7", PrevDiff, None),
+        KeyBinding::new("f4", JumpToSource, None),
         KeyBinding::new("ctrl-d", ToggleMaximizeDiff, None),
         KeyBinding::new("ctrl-alt-z", RollbackSelected, None),
         KeyBinding::new("ctrl-k", FocusCommitMessage, None),
