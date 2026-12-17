@@ -1,3 +1,6 @@
+pub mod merge3;
+pub use merge3::*;
+
 use std::collections::HashSet;
 use std::ops::Range;
 

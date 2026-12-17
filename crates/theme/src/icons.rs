@@ -94,6 +94,12 @@ pub const HISTORY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 
 pub const PIN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 2.6l3.8 3.8-1.4 1.4-1.2-.5-2.6 2.6.5 1.5-1.1 1.1-2.7-2.7-2.4 2.4"/><path d="M5.4 10.6L2.7 7.9l1.1-1.1 1.5.5 2.6-2.6-.5-1.2 1.4-1.4"/></svg>"##;
 
+pub const MERGE_APPLY_LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 4.2L7.3 8l-3.8 3.8"/><path d="M8.5 4.2L12.3 8l-3.8 3.8"/></svg>"##;
+
+pub const MERGE_APPLY_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 4.2L8.7 8l3.8 3.8"/><path d="M7.5 4.2L3.7 8l3.8 3.8"/></svg>"##;
+
+pub const MERGE_NON_CONFLICTING: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 4.6L3.8 8 1 11.4"/><path d="M4.5 4.6L7.3 8l-2.8 3.4"/><path d="M10 2.6v10.8"/><path d="M15.5 4.6L12.7 8l2.8 3.4"/><path d="M19 4.6L16.2 8 19 11.4"/></svg>"##;
+
 // ─── File Tree Folder & File-Type Icons (16x16 JetBrains style) ──────────────
 
 pub const FOLDER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3.1l1.4 1.5h5.1A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8z"/></svg>"##;

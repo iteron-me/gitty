@@ -887,6 +887,7 @@ fn run_openai_compat_api(
     endpoint: &str,
     api_key: &str,
     model: &str,
+    system_prompt: &str,
     prompt: &str,
 ) -> Result<String> {
     let body_json = serde_json::json!({
@@ -895,7 +896,7 @@ fn run_openai_compat_api(
         "messages": [
             {
                 "role": "system",
-                "content": "You write clear, accurate Git commit messages. Return ONLY the commit message text with no markdown fences or explanation."
+                "content": system_prompt
             },
             {
                 "role": "user",
@@ -1021,7 +1022,13 @@ pub fn generate_commit_message(
                 api_key,
                 model,
                 ..
-            } => run_openai_compat_api(endpoint, api_key, model, &prompt),
+            } => run_openai_compat_api(
+                endpoint,
+                api_key,
+                model,
+                "You write clear, accurate Git commit messages. Return ONLY the commit message text with no markdown fences or explanation.",
+                &prompt,
+            ),
         };
         match attempt {
             Ok(raw) => {
@@ -1040,6 +1047,139 @@ pub fn generate_commit_message(
     }
 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to generate commit message")))
+}
+
+fn sanitize_ai_merge_lines(raw: &str) -> Result<Vec<String>> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normalized.lines().collect();
+
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+
+    if lines.len() >= 2
+        && lines.first().is_some_and(|l| l.trim_start().starts_with("```"))
+        && lines.last().is_some_and(|l| l.trim() == "```")
+    {
+        lines.remove(0);
+        lines.pop();
+    }
+
+    if lines.iter().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("<<<<<<<") || t.starts_with("=======") || t.starts_with(">>>>>>>")
+    }) {
+        bail!("AI output still contained Git conflict markers");
+    }
+
+    Ok(lines.into_iter().map(str::to_string).collect())
+}
+
+/// Resolve a single 3-way merge conflict block using the user's configured AI provider
+/// (with automatic fallback across detected local CLIs / custom OpenAI-compatible APIs).
+pub fn resolve_conflict_with_ai(
+    file_path: &str,
+    conflict: &jetdiff_diff_engine::ConflictContext,
+    ours_label: &str,
+    theirs_label: &str,
+    config: &AiCommitConfig,
+    detected: &DetectedAiBackends,
+) -> Result<(Vec<String>, String)> {
+    let candidates = resolve_candidate_backends(config, detected);
+    if candidates.is_empty() {
+        bail!("No AI provider ready. Configure a provider in AI settings.");
+    }
+
+    let mut prompt = String::new();
+    prompt.push_str("You are resolving a Git 3-way merge conflict in a source file.\n");
+    prompt.push_str(
+        "Merge BOTH intentions cleanly when compatible, or choose the most correct logic.\n",
+    );
+    prompt.push_str("CRITICAL RULES:\n");
+    prompt.push_str("- Output ONLY the exact replacement lines for the conflicting region.\n");
+    prompt.push_str("- Do NOT include surrounding context lines, explanations, or conflict markers (<<<<<<< / ======= / >>>>>>>).\n");
+    prompt.push_str("- Preserve exact indentation and syntax style.\n\n");
+    prompt.push_str(&format!("File: {file_path}\n\n"));
+
+    if !conflict.before_lines.is_empty() {
+        prompt.push_str("=== CONTEXT BEFORE ===\n");
+        for l in &conflict.before_lines {
+            prompt.push_str(l);
+            prompt.push('\n');
+        }
+        prompt.push('\n');
+    }
+    if !conflict.base_lines.is_empty() {
+        prompt.push_str("=== BASE (COMMON ANCESTOR) ===\n");
+        for l in &conflict.base_lines {
+            prompt.push_str(l);
+            prompt.push('\n');
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!("=== OURS ({ours_label}) ===\n"));
+    for l in &conflict.ours_lines {
+        prompt.push_str(l);
+        prompt.push('\n');
+    }
+    prompt.push('\n');
+    prompt.push_str(&format!("=== THEIRS ({theirs_label}) ===\n"));
+    for l in &conflict.theirs_lines {
+        prompt.push_str(l);
+        prompt.push('\n');
+    }
+    prompt.push('\n');
+    if !conflict.after_lines.is_empty() {
+        prompt.push_str("=== CONTEXT AFTER ===\n");
+        for l in &conflict.after_lines {
+            prompt.push_str(l);
+            prompt.push('\n');
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str("Return ONLY the resolved replacement lines:");
+
+    let sys_prompt = "You are an expert code merge resolver. Return ONLY the resolved replacement code lines for the conflict block, with exact indentation and no markdown fences or explanation.";
+    let total = candidates.len();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (idx, backend) in candidates.into_iter().enumerate() {
+        let timeout = if idx + 1 < total {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(45)
+        };
+        let backend_name = backend.display_name();
+        let attempt = match &backend {
+            ResolvedBackend::ClaudeCli { bin, model } => {
+                run_claude_cli(bin, model.as_deref(), &prompt, timeout)
+            }
+            ResolvedBackend::CodexCli { bin, model } => {
+                run_codex_cli(bin, model.as_deref(), &prompt, timeout)
+            }
+            ResolvedBackend::GeminiCli { bin, model } => {
+                run_gemini_cli(bin, model.as_deref(), &prompt, timeout)
+            }
+            ResolvedBackend::OpenAiCompat {
+                endpoint,
+                api_key,
+                model,
+                ..
+            } => run_openai_compat_api(endpoint, api_key, model, sys_prompt, &prompt),
+        };
+        match attempt {
+            Ok(raw) => match sanitize_ai_merge_lines(&raw) {
+                Ok(lines) => return Ok((lines, backend_name)),
+                Err(err) => last_err = Some(err),
+            },
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("AI conflict resolution failed")))
 }
 
 #[cfg(test)]
@@ -1116,5 +1256,16 @@ mod tests {
         assert!(is_noise_diff_file("Cargo.lock"));
         assert!(is_noise_diff_file("frontend/package-lock.json"));
         assert!(!is_noise_diff_file("crates/app/src/app_view.rs"));
+    }
+
+    #[test]
+    fn sanitize_ai_merge_preserves_indent_and_rejects_markers() {
+        let fenced = "```rust\n    let x = a + b;\n    let y = x * 2;\n```\n";
+        assert_eq!(
+            sanitize_ai_merge_lines(fenced).unwrap(),
+            vec!["    let x = a + b;", "    let y = x * 2;"]
+        );
+        let bad = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n";
+        assert!(sanitize_ai_merge_lines(bad).is_err());
     }
 }

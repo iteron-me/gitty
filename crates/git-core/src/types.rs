@@ -137,6 +137,24 @@ impl WorktreeMergeStrategy {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct MergeStages {
+    pub path: String,
+    /// Common ancestor blob (`:1:<path>`), empty for add/add conflicts.
+    pub base_text: String,
+    /// Local / current branch blob (`:2:<path>`).
+    pub ours_text: String,
+    /// Incoming branch blob (`:3:<path>`).
+    pub theirs_text: String,
+    /// Current working-tree file content on disk.
+    pub working_text: String,
+    pub ours_label: String,
+    pub theirs_label: String,
+    pub ours_exists: bool,
+    pub theirs_exists: bool,
+    pub is_binary: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeMergeOutcome {
     Merged {

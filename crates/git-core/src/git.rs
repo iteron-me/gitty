@@ -13,8 +13,8 @@ use tempfile::NamedTempFile;
 use crate::graph::compute_commit_graph;
 use crate::types::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CommitEntry, CommitOutcome, FileContentPair,
-    FileStatus, LogFilter, MultiCommitFile, PartialFileCommit, RefBadge, RefKind, RepoInfo,
-    StashEntry, SubRepoInfo, WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy,
+    FileStatus, LogFilter, MergeStages, MultiCommitFile, PartialFileCommit, RefBadge, RefKind,
+    RepoInfo, StashEntry, SubRepoInfo, WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy,
 };
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety guard
@@ -789,31 +789,167 @@ pub fn unmerged_conflict_files(repo_root: &Path) -> Vec<String> {
     paths
 }
 
-/// Returns true when `repo_root` has an active merge (`MERGE_HEAD`) or unmerged squash conflict.
-pub fn is_merge_in_progress(repo_root: &Path) -> bool {
-    if let Ok(merge_head) = run_git_string(repo_root, &["rev-parse", "--git-path", "MERGE_HEAD"], true)
-    {
-        let p = PathBuf::from(merge_head.trim());
-        let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
-        if resolved.exists() {
-            return true;
-        }
-    }
-    !unmerged_conflict_files(repo_root).is_empty()
-}
-
-/// Abort an in-progress merge or squash-merge conflict cleanly.
-pub fn abort_merge(repo_root: &Path) -> Result<()> {
-    let has_merge_head = run_git_string(repo_root, &["rev-parse", "--git-path", "MERGE_HEAD"], true)
+fn git_path_exists(repo_root: &Path, name: &str) -> bool {
+    run_git_string(repo_root, &["rev-parse", "--git-path", name], true)
         .ok()
         .map(|s| {
             let p = PathBuf::from(s.trim());
             if p.is_absolute() { p } else { repo_root.join(p) }
         })
-        .is_some_and(|p| p.exists());
+        .is_some_and(|p| p.exists())
+}
 
-    if has_merge_head {
+fn read_git_path_text(repo_root: &Path, name: &str) -> Option<String> {
+    let rel = run_git_string(repo_root, &["rev-parse", "--git-path", name], true).ok()?;
+    let p = PathBuf::from(rel.trim());
+    let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
+    fs::read_to_string(resolved).ok()
+}
+
+/// Returns true when `repo_root` has an active merge/rebase/cherry-pick or unmerged conflict.
+pub fn is_merge_in_progress(repo_root: &Path) -> bool {
+    if git_path_exists(repo_root, "MERGE_HEAD")
+        || git_path_exists(repo_root, "REBASE_HEAD")
+        || git_path_exists(repo_root, "CHERRY_PICK_HEAD")
+    {
+        return true;
+    }
+    !unmerged_conflict_files(repo_root).is_empty()
+}
+
+fn detect_incoming_merge_label(repo_root: &Path) -> String {
+    // 1. Check MERGE_MSG / SQUASH_MSG for branch name (e.g. "Merge branch 'feat/foo'")
+    for msg_file in ["MERGE_MSG", "SQUASH_MSG"] {
+        if let Some(txt) = read_git_path_text(repo_root, msg_file)
+            && let Some(first_line) = txt.lines().find(|l| !l.trim().is_empty())
+        {
+            if let Some(after_quote) = first_line.split('\'').nth(1)
+                && !after_quote.trim().is_empty()
+            {
+                return format!("{} (Incoming)", after_quote.trim());
+            }
+            if let Some(rest) = first_line.strip_prefix("Squashed commit of the following:") {
+                let _ = rest;
+            }
+        }
+    }
+    // 2. Try describing MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD
+    for head_ref in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"] {
+        if git_path_exists(repo_root, head_ref) {
+            if let Ok(name) = run_git_string(
+                repo_root,
+                &["name-rev", "--name-only", "--exclude=tags/*", head_ref],
+                true,
+            ) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && trimmed != "undefined" {
+                    return format!("{trimmed} (Incoming)");
+                }
+            }
+            if let Ok(short) = run_git_string(repo_root, &["rev-parse", "--short", head_ref], true)
+            {
+                let trimmed = short.trim();
+                if !trimmed.is_empty() {
+                    return format!("{trimmed} (Incoming)");
+                }
+            }
+        }
+    }
+    "Incoming (Theirs)".to_string()
+}
+
+/// Read all three Git index merge stages (`:1:` base, `:2:` ours, `:3:` theirs) plus the
+/// current working-tree file for a conflicted path.
+pub fn read_merge_stages(repo_root: &Path, rel_path: &str) -> Result<MergeStages> {
+    let read_stage = |stage: u8| -> Option<Vec<u8>> {
+        let spec = format!(":{stage}:{rel_path}");
+        run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).ok()
+    };
+
+    let base_bytes = read_stage(1);
+    let ours_bytes = read_stage(2);
+    let theirs_bytes = read_stage(3);
+
+    let disk_path = safe_repo_join(repo_root, rel_path)?;
+    let working_bytes = fs::read(&disk_path).unwrap_or_default();
+
+    let is_binary = base_bytes.as_deref().is_some_and(is_binary_bytes)
+        || ours_bytes.as_deref().is_some_and(is_binary_bytes)
+        || theirs_bytes.as_deref().is_some_and(is_binary_bytes)
+        || is_binary_bytes(&working_bytes);
+
+    let ours_branch = run_git_string(repo_root, &["symbolic-ref", "--short", "HEAD"], true)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string());
+    let ours_label = format!("{ours_branch} (Local)");
+    let theirs_label = detect_incoming_merge_label(repo_root);
+
+    let to_text = |opt: Option<Vec<u8>>| -> String {
+        if is_binary {
+            return String::new();
+        }
+        match opt {
+            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+            None => String::new(),
+        }
+    };
+
+    Ok(MergeStages {
+        path: rel_path.to_string(),
+        ours_exists: ours_bytes.is_some(),
+        theirs_exists: theirs_bytes.is_some(),
+        base_text: to_text(base_bytes),
+        ours_text: to_text(ours_bytes),
+        theirs_text: to_text(theirs_bytes),
+        working_text: if is_binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&working_bytes).into_owned()
+        },
+        ours_label,
+        theirs_label,
+        is_binary,
+    })
+}
+
+/// Write the resolved merge content to disk atomically and stage it (`git add`) so Git marks
+/// the conflict as resolved.
+pub fn resolve_conflict_file(
+    repo_root: &Path,
+    rel_path: &str,
+    resolved_content: &str,
+) -> Result<()> {
+    write_working_file_on_disk(repo_root, rel_path, resolved_content)?;
+    run_git_string(repo_root, &["add", "--", rel_path], false)?;
+    Ok(())
+}
+
+/// Resolve a delete/modify conflict by removing the file from both working tree and index.
+pub fn resolve_conflict_delete(repo_root: &Path, rel_path: &str) -> Result<()> {
+    let _ = safe_repo_join(repo_root, rel_path)?;
+    run_git_string(repo_root, &["rm", "-f", "--", rel_path], false)?;
+    Ok(())
+}
+
+/// Resolve a binary (or whole-file) conflict by checking out `--ours` or `--theirs` and staging it.
+pub fn resolve_conflict_side(repo_root: &Path, rel_path: &str, use_ours: bool) -> Result<()> {
+    let _ = safe_repo_join(repo_root, rel_path)?;
+    let flag = if use_ours { "--ours" } else { "--theirs" };
+    run_git_string(repo_root, &["checkout", flag, "--", rel_path], false)?;
+    run_git_string(repo_root, &["add", "--", rel_path], false)?;
+    Ok(())
+}
+
+/// Abort an in-progress merge, rebase, cherry-pick, or squash-merge conflict cleanly.
+pub fn abort_merge(repo_root: &Path) -> Result<()> {
+    if git_path_exists(repo_root, "MERGE_HEAD") {
         run_git_string(repo_root, &["merge", "--abort"], false)?;
+    } else if git_path_exists(repo_root, "REBASE_HEAD") {
+        run_git_string(repo_root, &["rebase", "--abort"], false)?;
+    } else if git_path_exists(repo_root, "CHERRY_PICK_HEAD") {
+        run_git_string(repo_root, &["cherry-pick", "--abort"], false)?;
     } else {
         run_git_string(repo_root, &["reset", "--merge"], false)?;
         if let Ok(squash_msg) =
@@ -3439,5 +3575,71 @@ fn three() { println!(\"3-NEW\"); }
         let cjk_pair = read_working_diff_contents_against(root, &snap, cjk_file).unwrap();
         assert_eq!(cjk_pair.old_text, "a\n");
         assert_eq!(cjk_pair.new_text, "a\nb\n");
+    }
+
+    #[test]
+    fn test_read_merge_stages_and_resolve_conflict_file() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        fs::write(root.join("config.toml"), "port = 8080\ntimeout = 10\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "base"], false).unwrap();
+
+        // Create feature branch with conflicting timeout
+        run_git_string(root, &["checkout", "-b", "feat/fast-timeout"], false).unwrap();
+        fs::write(root.join("config.toml"), "port = 8080\ntimeout = 5\n").unwrap();
+        run_git_string(root, &["commit", "-am", "feat timeout 5"], false).unwrap();
+
+        // Back on main, make conflicting change
+        run_git_string(root, &["checkout", "main"], false).unwrap();
+        fs::write(root.join("config.toml"), "port = 8080\ntimeout = 30\n").unwrap();
+        run_git_string(root, &["commit", "-am", "main timeout 30"], false).unwrap();
+
+        // Merge triggers real Git conflict
+        let merge_res = run_git_string(root, &["merge", "feat/fast-timeout"], false);
+        assert!(merge_res.is_err());
+        assert!(is_merge_in_progress(root));
+
+        let files = status(root).unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path == "config.toml" && f.status == FileStatus::Conflicted)
+        );
+
+        let stages = read_merge_stages(root, "config.toml").unwrap();
+        assert!(!stages.is_binary);
+        assert!(stages.ours_exists && stages.theirs_exists);
+        assert_eq!(stages.base_text, "port = 8080\ntimeout = 10\n");
+        assert_eq!(stages.ours_text, "port = 8080\ntimeout = 30\n");
+        assert_eq!(stages.theirs_text, "port = 8080\ntimeout = 5\n");
+        assert!(stages.ours_label.contains("main"));
+        assert!(stages.theirs_label.contains("feat/fast-timeout"));
+
+        // Resolve via 3-way merge engine + write & stage
+        let mut doc = jetdiff_diff_engine::compute_merge3(
+            &stages.base_text,
+            &stages.ours_text,
+            &stages.theirs_text,
+            &stages.working_text,
+        );
+        assert_eq!(doc.conflict_count(), 1);
+        doc.resolve_conflict(
+            0,
+            jetdiff_diff_engine::ConflictResolution::Custom(vec!["timeout = 15".to_string()]),
+        );
+        resolve_conflict_file(root, "config.toml", &doc.assemble_result()).unwrap();
+
+        // File is no longer Conflicted (it is now staged Modified), and working tree holds resolved text
+        let after = status(root).unwrap();
+        assert!(
+            !after.iter().any(|f| f.status == FileStatus::Conflicted),
+            "expected zero conflicts after resolve, got: {after:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("config.toml")).unwrap(),
+            "port = 8080\ntimeout = 15\n"
+        );
     }
 }

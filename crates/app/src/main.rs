@@ -9,6 +9,7 @@ mod code_editor;
 mod diff_pane;
 mod ipc;
 mod log_pane;
+mod merge_pane;
 mod release_notes;
 mod review;
 mod text_input;

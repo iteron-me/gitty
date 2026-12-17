@@ -13,7 +13,7 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UTF16Selection, UniformListScrollHandle, Window,
     WindowAppearance, WindowControlArea, actions, div, prelude::*, px, svg, uniform_list,
 };
-use jetdiff_diff_engine::{DiffOptions, SideRow, compute_diff};
+use jetdiff_diff_engine::{ConflictResolution, DiffOptions, SideRow, compute_diff};
 use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
     FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
@@ -25,18 +25,19 @@ use jetdiff_git_core::{
     git_blame, git_common_dir, git_log, is_merge_in_progress, last_commit_message, list_authors,
     list_branches, list_stashes, list_top_level_dirs, list_tracked_files, list_worktrees,
     merge_worktree_into_base, multi_commit_changed_files, prune_worktrees, pull, push,
-    read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents,
-    read_working_diff_contents_against, remove_worktree, repo_info, revert_hunk_on_disk,
-    rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop, stash_push, status,
-    status_vs_base, status_vs_snapshot, strip_windows_verbatim_prefix,
-    write_working_file_on_disk,
+    read_commit_diff_contents, read_merge_stages, read_stash_file_contents,
+    read_working_diff_contents, read_working_diff_contents_against, remove_worktree, repo_info,
+    resolve_conflict_delete, resolve_conflict_file, resolve_conflict_side, revert_hunk_on_disk, rollback_file,
+    stash_apply, stash_changed_files, stash_drop, stash_pop, stash_push, status, status_vs_base,
+    status_vs_snapshot, strip_windows_verbatim_prefix, write_working_file_on_disk,
 };
 use jetdiff_syntax::{highlight_file, is_fast_inline_highlight};
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
 
 use crate::ai_commit::{
     AiCommitConfig, AiProviderKind, CommitDiffTarget, CommitLanguage, DetectedAiBackends,
-    detect_ai_backends, generate_commit_message, load_ai_config, resolve_backend, save_ai_config,
+    detect_ai_backends, generate_commit_message, load_ai_config, resolve_backend,
+    resolve_conflict_with_ai, save_ai_config,
 };
 use crate::code_editor::{
     CodeEditorBuffer, ReadOnlySelection, TextPos, snap_char_boundary, utf8_to_utf16, utf16_to_utf8,
@@ -50,6 +51,9 @@ use crate::diff_pane::{
 use crate::log_pane::{
     DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, extract_tracked_dirs,
     filter_repo_paths, render_log_view,
+};
+use crate::merge_pane::{
+    LoadedMerge3, MergeCaret, MergePaneCallbacks, MergePaneProps, render_merge_pane,
 };
 use crate::release_notes::{
     ReleaseNotesEntry, ReleaseNotesLang, build_rich_release_text, current_version_release_notes,
@@ -421,6 +425,11 @@ pub struct JetDiffApp {
     review_snapshot: Option<ReviewSnapshot>,
     snapshot_gen: u64,
     merge_in_progress: bool,
+    merge_loaded: Option<LoadedMerge3>,
+    merge_gen: u64,
+    merge_scroll: UniformListScrollHandle,
+    merge_editor_focus: FocusHandle,
+    merge_raw_diff_override: bool,
     wt_merge_modal: Option<WorktreeMergeModal>,
     wt_merge_message_input: Entity<TextInput>,
     wt_last_merge_strategy: WorktreeMergeStrategy,
@@ -649,6 +658,7 @@ impl JetDiffApp {
         let wt_merge_message_input = cx.new(|cx| {
             TextInput::new("Commit message for merged changes…", true, cx).with_borderless(true)
         });
+        let merge_editor_focus = cx.focus_handle();
         let ai_config = load_ai_config();
         let ai_draft_provider = ai_config.provider;
         let ai_draft_language = ai_config.language;
@@ -935,6 +945,11 @@ impl JetDiffApp {
             review_snapshot: None,
             snapshot_gen: 0,
             merge_in_progress: false,
+            merge_loaded: None,
+            merge_gen: 0,
+            merge_scroll: UniformListScrollHandle::new(),
+            merge_editor_focus,
+            merge_raw_diff_override: false,
             wt_merge_modal: None,
             wt_merge_message_input,
             wt_last_merge_strategy: WorktreeMergeStrategy::Squash,
@@ -1390,6 +1405,9 @@ impl JetDiffApp {
                 app.review_snapshot = None;
                 app.snapshot_gen = app.snapshot_gen.wrapping_add(1);
                 app.merge_in_progress = false;
+                app.merge_loaded = None;
+                app.merge_gen = app.merge_gen.wrapping_add(1);
+                app.merge_raw_diff_override = false;
                 app.wt_merge_modal = None;
                 app.review_popover_open = false;
                 app.review_draft = None;
@@ -2609,8 +2627,34 @@ impl JetDiffApp {
         let Some((root, repo_rel, file)) = self.selected_file_and_repo() else {
             self.diff_loaded = None;
             self.diff_loading = false;
+            self.merge_loaded = None;
+            self.merge_raw_diff_override = false;
             return;
         };
+
+        let file_key = make_file_key(&repo_rel, &file.path);
+        if file.status == FileStatus::Conflicted
+            && !self.is_snapshot_review_mode()
+            && !self.is_branch_review_mode()
+        {
+            let already_loaded = self
+                .merge_loaded
+                .as_ref()
+                .is_some_and(|m| m.file_key == file_key);
+            if !already_loaded {
+                self.merge_raw_diff_override = false;
+                self.load_selected_merge_3way_async(
+                    root.clone(),
+                    repo_rel.clone(),
+                    file_key,
+                    file.path.clone(),
+                    cx,
+                );
+            }
+        } else {
+            self.merge_loaded = None;
+            self.merge_raw_diff_override = false;
+        }
 
         self.diff_gen = self.diff_gen.wrapping_add(1);
         let epoch = self.diff_gen;
@@ -4810,7 +4854,18 @@ impl JetDiffApp {
             }
         }
 
-        // 2. Right-pane CodeEditorBuffer (active focus OR has pending edit undo steps)
+        // 2. 3-Way Merge Result editor & gutter actions (unified undo)
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && let Some(merge) = &mut self.merge_loaded
+        {
+            if merge.undo() {
+                cx.notify();
+            }
+            return;
+        }
+
+        // 3. Right-pane CodeEditorBuffer (active focus OR has pending edit undo steps)
         if self.active_view == ActiveView::Commit
             && let Some(ed) = &mut self.code_editor
             && (self.right_editor_focus.is_focused(window) || !ed.undo_stack.is_empty())
@@ -4820,7 +4875,7 @@ impl JetDiffApp {
             return;
         }
 
-        // 3. Fallback: undo last instant single-hunk revert
+        // 4. Fallback: undo last instant single-hunk revert
         self.undo_last_hunk_revert(cx);
     }
 
@@ -4835,6 +4890,16 @@ impl JetDiffApp {
         }
 
         if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && let Some(merge) = &mut self.merge_loaded
+        {
+            if merge.redo() {
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.active_view == ActiveView::Commit
             && let Some(ed) = &mut self.code_editor
             && ed.redo()
         {
@@ -4845,6 +4910,20 @@ impl JetDiffApp {
     fn copy_readonly_selection(&self, cx: &mut Context<Self>) -> bool {
         match self.active_view {
             ActiveView::Commit => {
+                if !self.merge_raw_diff_override
+                    && let Some(merge) = &self.merge_loaded
+                {
+                    let side_txt = merge.copy_side_selection();
+                    if !side_txt.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(side_txt));
+                        return true;
+                    }
+                    let center_txt = merge.copy_selected_text();
+                    if !center_txt.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(center_txt));
+                        return true;
+                    }
+                }
                 if let (Some(sel), Some(loaded)) = (&self.readonly_selection, &self.diff_loaded)
                     && !sel.is_empty()
                 {
@@ -7823,26 +7902,58 @@ impl JetDiffApp {
                     )
                     .child(
                         div()
-                            .id("abort-merge-btn")
-                            .h(px(22.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(gpui::rgb(0xd9434f))
-                            .hover(|s| s.bg(gpui::rgb(0xe5535f)))
-                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(gpui::white())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.abort_current_merge_async(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child("Abort Merge"),
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .when(conflict_n > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("resolve-first-conflict-btn")
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.button_primary)
+                                        .hover(|s| s.bg(theme.button_primary_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(gpui::white())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.open_first_conflicted_file(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Resolve"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("abort-merge-btn")
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(gpui::rgb(0xd9434f))
+                                    .hover(|s| s.bg(gpui::rgb(0xe5535f)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.abort_current_merge_async(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Abort Merge"),
+                            ),
                     )
                     .into_any_element(),
             )
@@ -10051,6 +10162,10 @@ impl JetDiffApp {
     }
 
     fn build_commit_diff_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.merge_loaded.is_some() && !self.merge_raw_diff_override {
+            return self.build_merge_3way_pane(window, cx);
+        }
+
         let entity = cx.entity().clone();
         let selected_hunks = self.selected_hunks_for_current_file();
         let search_query = self.diff_search_input.read(cx).text().to_string();
@@ -10484,7 +10599,7 @@ impl JetDiffApp {
                 })
         };
 
-        render_diff_pane(DiffRenderProps {
+        let raw_diff = render_diff_pane(DiffRenderProps {
             id_prefix: "commit",
             loaded: self.diff_loaded.as_ref(),
             loading: self.diff_loading,
@@ -10528,7 +10643,1038 @@ impl JetDiffApp {
             review: review_props,
             theme: self.theme,
             callbacks,
+        });
+
+        if self.merge_loaded.is_some() && self.merge_raw_diff_override {
+            let theme = self.theme;
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(28.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .bg(theme.git_conflict.opacity(0.14))
+                        .border_b_1()
+                        .border_color(theme.git_conflict.opacity(0.35))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child("Viewing raw conflict markers"),
+                        )
+                        .child(
+                            div()
+                                .id("back-to-3way-merge-btn")
+                                .h(px(20.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(theme.button_primary)
+                                .hover(|s| s.bg(theme.button_primary_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(gpui::white())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.merge_raw_diff_override = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Switch to 3-Way Merge"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .child(raw_diff),
+                )
+                .into_any_element();
+        }
+        raw_diff
+    }
+
+    // ─── JetBrains-Style 3-Way Merge Conflict Resolver ───────────────────────
+
+    fn open_first_conflicted_file(&mut self, cx: &mut Context<Self>) {
+        self.active_view = ActiveView::Commit;
+        self.sidebar_tab = CommitSidebarTab::Changes;
+        if self.changes_scope != ChangesScope::Working {
+            self.changes_scope = ChangesScope::Working;
+            self.changes_scope_user_pinned = true;
+        }
+        self.merge_raw_diff_override = false;
+
+        let mut first_key: Option<String> = None;
+        for sr in &self.sub_repos {
+            if let Some(files) = self.sub_repo_files.get(&sr.rel_path)
+                && let Some(f) = files.iter().find(|f| f.status == FileStatus::Conflicted)
+            {
+                first_key = Some(make_file_key(&sr.rel_path, &f.path));
+                break;
+            }
+        }
+        if first_key.is_none()
+            && let Some(f) = self
+                .changed_files
+                .iter()
+                .find(|f| f.status == FileStatus::Conflicted)
+        {
+            first_key = Some(f.path.clone());
+        }
+
+        if let Some(key) = first_key {
+            self.select_commit_file_key(key, cx);
+        }
+    }
+
+    fn load_selected_merge_3way_async(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        file_key: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.merge_gen = self.merge_gen.wrapping_add(1);
+        let epoch = self.merge_gen;
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let stages = read_merge_stages(&repo_root, &rel_path)?;
+                    anyhow::Ok(LoadedMerge3::from_stages(
+                        repo_root, repo_rel, file_key, stages,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.merge_gen != epoch {
+                    return;
+                }
+                match loaded {
+                    Ok(m) => {
+                        let first_row = m.row_index_for_conflict(0);
+                        app.merge_loaded = Some(m);
+                        if let Some(r) = first_row {
+                            app.merge_scroll.scroll_to_item(r, ScrollStrategy::Center);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.merge_loaded = None;
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: format!("Failed to load 3-way merge stages: {err}"),
+                        });
+                        cx.notify();
+                    }
+                }
+            });
         })
+        .detach();
+    }
+
+    fn resolve_merge_conflict_chunk(
+        &mut self,
+        conflict_id: usize,
+        resolution: ConflictResolution,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        let snapshot = merge.doc.chunks.clone();
+        let prev_caret = merge.caret;
+        if merge.doc.resolve_conflict(conflict_id, resolution) {
+            merge.undo_stack.push((snapshot, prev_caret));
+            if merge.undo_stack.len() > 100 {
+                merge.undo_stack.remove(0);
+            }
+            merge.redo_stack.clear();
+            merge.active_conflict = conflict_id;
+            merge.rebuild_rows_and_center_highlights();
+            cx.notify();
+        }
+    }
+
+    fn apply_merge_gutter_action(
+        &mut self,
+        chunk_index: usize,
+        is_left: bool,
+        is_apply: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        let snapshot = merge.doc.chunks.clone();
+        let prev_caret = merge.caret;
+        let changed = match (is_left, is_apply) {
+            (true, true) => merge.doc.apply_left_chunk(chunk_index),
+            (true, false) => merge.doc.ignore_left_chunk(chunk_index),
+            (false, true) => merge.doc.apply_right_chunk(chunk_index),
+            (false, false) => merge.doc.ignore_right_chunk(chunk_index),
+        };
+        if changed {
+            merge.undo_stack.push((snapshot, prev_caret));
+            if merge.undo_stack.len() > 100 {
+                merge.undo_stack.remove(0);
+            }
+            merge.redo_stack.clear();
+            merge.rebuild_rows_and_center_highlights();
+            cx.notify();
+        }
+    }
+
+    fn apply_non_conflicting_changes(&mut self, mode: u8, cx: &mut Context<Self>) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        let snapshot = merge.doc.chunks.clone();
+        let prev_caret = merge.caret;
+        let count = match mode {
+            0 => merge.doc.apply_all_non_conflicting(),
+            1 => merge.doc.apply_all_non_conflicting_ours(),
+            _ => merge.doc.apply_all_non_conflicting_theirs(),
+        };
+        if count > 0 {
+            merge.undo_stack.push((snapshot, prev_caret));
+            if merge.undo_stack.len() > 100 {
+                merge.undo_stack.remove(0);
+            }
+            merge.redo_stack.clear();
+            merge.rebuild_rows_and_center_highlights();
+            let rem = merge.doc.unresolved_count();
+            let scope = match mode {
+                0 => "non-conflicting",
+                1 => "non-conflicting left",
+                _ => "non-conflicting right",
+            };
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: if rem > 0 {
+                    format!(
+                        "Applied {count} {scope} change{} — {rem} conflict{} remaining",
+                        if count == 1 { "" } else { "s" },
+                        if rem == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "Applied {count} {scope} change{} — ready to apply!",
+                        if count == 1 { "" } else { "s" }
+                    )
+                },
+            });
+            cx.notify();
+        } else {
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: "No pending non-conflicting changes left.".to_string(),
+            });
+            cx.notify();
+        }
+    }
+
+    fn resolve_binary_merge_side(&mut self, use_ours: bool, cx: &mut Context<Self>) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        let root = merge.repo_root.clone();
+        let rel_path = merge.stages.path.clone();
+        let repo_rel = merge.repo_rel.clone();
+        merge.applying = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { resolve_conflict_side(&root, &rel_path, use_ours) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    app.merge_loaded = None;
+                    app.merge_raw_diff_override = false;
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!(
+                            "Resolved binary conflict ({}) & staged",
+                            if use_ours { "Local" } else { "Incoming" }
+                        ),
+                    });
+                    app.refresh_status_fast_async(Some(repo_rel), true, cx);
+                }
+                Err(err) => {
+                    if let Some(m) = &mut app.merge_loaded {
+                        m.applying = false;
+                    }
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Failed to resolve binary conflict: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn step_merge_conflict(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        let total = merge.doc.conflict_count();
+        if total == 0 {
+            return;
+        }
+        let next = if delta >= 0 {
+            (merge.active_conflict + 1) % total
+        } else {
+            (merge.active_conflict + total - 1) % total
+        };
+        merge.active_conflict = next;
+        if let Some(row) = merge.row_index_for_conflict(next) {
+            self.merge_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn ensure_merge_caret_visible(&self) {
+        if let Some(merge) = &self.merge_loaded
+            && let Some(row) = merge.row_index_for_caret()
+        {
+            self.merge_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_merge_center_mouse_down(
+        &mut self,
+        chunk_index: usize,
+        line_in_chunk: usize,
+        col: usize,
+        click_count: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        let pos = MergeCaret {
+            chunk_index,
+            line_in_chunk,
+            col,
+        };
+        if click_count >= 3 {
+            merge.select_line_at(pos);
+        } else if click_count == 2 {
+            merge.select_word_at(pos);
+        } else {
+            merge.set_caret(pos, shift);
+        }
+        window.focus(&self.merge_editor_focus, cx);
+        cx.notify();
+    }
+
+    fn on_merge_center_mouse_drag(
+        &mut self,
+        chunk_index: usize,
+        line_in_chunk: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        merge.set_caret(
+            MergeCaret {
+                chunk_index,
+                line_in_chunk,
+                col,
+            },
+            true,
+        );
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_merge_side_mouse_down(
+        &mut self,
+        is_left: bool,
+        line_index: usize,
+        col: usize,
+        click_count: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        merge.start_side_selection(is_left, line_index, col, click_count, shift);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn on_merge_side_mouse_drag(
+        &mut self,
+        is_left: bool,
+        line_index: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        merge.extend_side_selection(is_left, line_index, col);
+        cx.notify();
+    }
+
+    fn on_merge_center_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.merge_loaded.is_none() || self.merge_raw_diff_override {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+
+        if cmd {
+            match key {
+                "a" => {
+                    if let Some(m) = &mut self.merge_loaded {
+                        m.select_all();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "c" => {
+                    if let Some(m) = &self.merge_loaded {
+                        let txt = m.copy_selected_text();
+                        if !txt.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        } else {
+                            let side_txt = m.copy_side_selection();
+                            if !side_txt.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(side_txt));
+                            }
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "x" => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && let Some(txt) = m.cut_selected_text()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(txt) = item.text()
+                        && let Some(m) = &mut self.merge_loaded
+                        && m.insert_text(&txt)
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" if mods.shift => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && m.redo()
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "y" => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && m.redo()
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && m.undo()
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "left" => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && m.move_line_start(mods.shift)
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && m.move_line_end(mods.shift)
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    if let Some(m) = &mut self.merge_loaded
+                        && m.delete_to_line_start()
+                    {
+                        self.ensure_merge_caret_visible();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        let mut changed = false;
+        let mut moved = false;
+
+        match key {
+            "left" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    moved = m.move_left(mods.shift);
+                }
+            }
+            "right" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    moved = m.move_right(mods.shift);
+                }
+            }
+            "up" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    moved = m.move_vertical(-1, mods.shift);
+                }
+            }
+            "down" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    moved = m.move_vertical(1, mods.shift);
+                }
+            }
+            "home" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    moved = m.move_line_start(mods.shift);
+                }
+            }
+            "end" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    moved = m.move_line_end(mods.shift);
+                }
+            }
+            "enter" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    changed = m.insert_newline_auto_indent();
+                }
+            }
+            "tab" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    changed = m.insert_text("    ");
+                }
+            }
+            "backspace" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    changed = m.backspace();
+                }
+            }
+            "delete" => {
+                if let Some(m) = &mut self.merge_loaded {
+                    changed = m.delete_forward();
+                }
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !ch.is_empty()
+                    && !ch.chars().all(|c| c.is_control())
+                    && let Some(m) = &mut self.merge_loaded
+                {
+                    changed = m.insert_text(ch);
+                }
+            }
+        }
+
+        if changed || moved {
+            self.ensure_merge_caret_visible();
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    fn ai_resolve_all_merge_conflicts_async(&mut self, cx: &mut Context<Self>) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        if merge.ai_resolving_all {
+            return;
+        }
+        let ids = merge.doc.unresolved_conflict_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let contexts: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| merge.doc.conflict_context(id, 6))
+            .collect();
+        if contexts.is_empty() {
+            return;
+        }
+        let file_path = merge.stages.path.clone();
+        let ours_label = merge.stages.ours_label.clone();
+        let theirs_label = merge.stages.theirs_label.clone();
+        let file_key = merge.file_key.clone();
+        let ai_cfg = self.ai_config.clone();
+        let detected = self.ai_detected.clone();
+
+        merge.ai_resolving_all = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            // Run AI conflict resolution in parallel across all remaining conflicts for faster turnaround.
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = contexts
+                            .iter()
+                            .map(|ctx| {
+                                let fp = &file_path;
+                                let ol = &ours_label;
+                                let tl = &theirs_label;
+                                let cfg = &ai_cfg;
+                                let det = &detected;
+                                s.spawn(move || {
+                                    (
+                                        ctx.conflict_id,
+                                        resolve_conflict_with_ai(fp, ctx, ol, tl, cfg, det),
+                                    )
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| match h.join() {
+                                Ok(pair) => pair,
+                                Err(_) => (0, Err(anyhow::anyhow!("AI worker thread panicked"))),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let Some(m) = &mut app.merge_loaded else {
+                    return;
+                };
+                if m.file_key != file_key {
+                    return;
+                }
+                m.ai_resolving_all = false;
+
+                let mut solved = Vec::new();
+                let mut first_err: Option<String> = None;
+                let mut backend_name = String::new();
+                let mut failed_count = 0usize;
+
+                for (cid, outcome) in results {
+                    match outcome {
+                        Ok((lines, backend)) => {
+                            backend_name = backend;
+                            solved.push((cid, lines));
+                        }
+                        Err(err) => {
+                            failed_count += 1;
+                            if first_err.is_none() {
+                                first_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+
+                if !solved.is_empty() {
+                    m.push_undo_snapshot();
+                    let n = solved.len();
+                    for (cid, lines) in solved {
+                        m.doc
+                            .resolve_conflict(cid, ConflictResolution::AiResolved(lines));
+                    }
+                    m.rebuild_rows_and_center_highlights();
+                    app.status_banner = Some(StatusBanner {
+                        is_error: failed_count > 0,
+                        message: if failed_count > 0 {
+                            format!(
+                                "Resolved {n} conflict{} via {backend_name}, {failed_count} failed: {}",
+                                if n == 1 { "" } else { "s" },
+                                first_err.unwrap_or_default()
+                            )
+                        } else {
+                            format!(
+                                "Resolved {n} conflict{} via {backend_name}",
+                                if n == 1 { "" } else { "s" }
+                            )
+                        },
+                    });
+                } else if let Some(err) = first_err {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("AI conflict resolve failed: {err}"),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_merge_resolution_async(&mut self, cx: &mut Context<Self>) {
+        let Some(merge) = &self.merge_loaded else {
+            return;
+        };
+        if merge.applying {
+            return;
+        }
+        let rem = merge.doc.unresolved_count();
+        if rem > 0 {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: format!(
+                    "Resolve {rem} remaining conflict{} first (click » / «, AI, or edit directly in Result).",
+                    if rem == 1 { "" } else { "s" }
+                ),
+            });
+            cx.notify();
+            return;
+        }
+        let resolved_text = merge.doc.assemble_result();
+
+        let root = merge.repo_root.clone();
+        let rel_path = merge.stages.path.clone();
+        let repo_rel = merge.repo_rel.clone();
+        let file_key = merge.file_key.clone();
+
+        if let Some(m) = &mut self.merge_loaded {
+            m.applying = true;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { resolve_conflict_file(&root, &rel_path, &resolved_text) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    app.merge_loaded = None;
+                    app.merge_raw_diff_override = false;
+                    // Look for any remaining conflicted file to auto-advance smoothly
+                    let next_conflict = app
+                        .changed_files
+                        .iter()
+                        .find(|f| f.status == FileStatus::Conflicted && f.path != file_key)
+                        .map(|f| f.path.clone());
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: if next_conflict.is_some() {
+                            format!("Resolved {file_key} & staged — opened next conflict")
+                        } else {
+                            format!("Resolved {file_key} & staged — all conflicts resolved!")
+                        },
+                    });
+                    if let Some(next_k) = next_conflict {
+                        app.selected_file_path = Some(next_k);
+                    }
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.refresh_status_fast_async(Some(repo_rel), true, cx);
+                }
+                Err(err) => {
+                    if let Some(m) = &mut app.merge_loaded {
+                        m.applying = false;
+                    }
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Failed to apply resolution: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn accept_merge_deletion_async(&mut self, cx: &mut Context<Self>) {
+        let Some(merge) = &mut self.merge_loaded else {
+            return;
+        };
+        if merge.applying {
+            return;
+        }
+        let root = merge.repo_root.clone();
+        let rel_path = merge.stages.path.clone();
+        let repo_rel = merge.repo_rel.clone();
+        let display = rel_path.clone();
+        merge.applying = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { resolve_conflict_delete(&root, &rel_path) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    app.merge_loaded = None;
+                    app.merge_raw_diff_override = false;
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Accepted deletion of {display} & marked resolved"),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.refresh_status_fast_async(Some(repo_rel), true, cx);
+                }
+                Err(err) => {
+                    if let Some(m) = &mut app.merge_loaded {
+                        m.applying = false;
+                    }
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Failed to remove conflicted file: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn build_merge_3way_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(merge) = &self.merge_loaded else {
+            return div().flex_1().into_any_element();
+        };
+        let entity = cx.entity().clone();
+        let center_focused = self.merge_editor_focus.is_focused(window);
+        let callbacks = MergePaneCallbacks {
+            on_apply_left_chunk: Arc::new({
+                let e = entity.clone();
+                move |cidx, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.apply_merge_gutter_action(cidx, true, true, cx);
+                    });
+                }
+            }),
+            on_ignore_left_chunk: Arc::new({
+                let e = entity.clone();
+                move |cidx, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.apply_merge_gutter_action(cidx, true, false, cx);
+                    });
+                }
+            }),
+            on_apply_right_chunk: Arc::new({
+                let e = entity.clone();
+                move |cidx, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.apply_merge_gutter_action(cidx, false, true, cx);
+                    });
+                }
+            }),
+            on_ignore_right_chunk: Arc::new({
+                let e = entity.clone();
+                move |cidx, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.apply_merge_gutter_action(cidx, false, false, cx);
+                    });
+                }
+            }),
+            on_resolve_conflict: Arc::new({
+                let e = entity.clone();
+                move |cid, res, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.resolve_merge_conflict_chunk(cid, res, cx);
+                    });
+                }
+            }),
+            on_ai_resolve_all: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.ai_resolve_all_merge_conflicts_async(cx);
+                    });
+                }
+            }),
+            on_apply_all_non_conflicting: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.apply_non_conflicting_changes(0, cx));
+                }
+            }),
+            on_apply_all_non_conflicting_ours: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.apply_non_conflicting_changes(1, cx));
+                }
+            }),
+            on_apply_all_non_conflicting_theirs: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.apply_non_conflicting_changes(2, cx));
+                }
+            }),
+            on_binary_keep_ours: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.resolve_binary_merge_side(true, cx));
+                }
+            }),
+            on_binary_keep_theirs: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.resolve_binary_merge_side(false, cx));
+                }
+            }),
+            on_prev_conflict: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.step_merge_conflict(-1, cx));
+                }
+            }),
+            on_next_conflict: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.step_merge_conflict(1, cx));
+                }
+            }),
+            on_apply_resolved: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.apply_merge_resolution_async(cx));
+                }
+            }),
+            on_accept_delete: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| this.accept_merge_deletion_async(cx));
+                }
+            }),
+            on_toggle_raw_diff: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.merge_raw_diff_override = true;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_center_mouse_down: Arc::new({
+                let e = entity.clone();
+                move |cidx, lidx, col, clicks, shift, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_merge_center_mouse_down(
+                            cidx, lidx, col, clicks, shift, window, cx,
+                        );
+                    });
+                }
+            }),
+            on_center_mouse_drag: Arc::new({
+                let e = entity.clone();
+                move |cidx, lidx, col, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_merge_center_mouse_drag(cidx, lidx, col, cx);
+                    });
+                }
+            }),
+            on_side_mouse_down: Arc::new({
+                let e = entity.clone();
+                move |is_left, lidx, col, clicks, shift, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_merge_side_mouse_down(
+                            is_left, lidx, col, clicks, shift, window, cx,
+                        );
+                    });
+                }
+            }),
+            on_side_mouse_drag: Arc::new({
+                let e = entity.clone();
+                move |is_left, lidx, col, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_merge_side_mouse_drag(is_left, lidx, col, cx);
+                    });
+                }
+            }),
+            on_center_key_down: Arc::new({
+                let e = entity.clone();
+                move |ev, window, cx| {
+                    e.update(cx, |this, cx| {
+                        this.on_merge_center_key_down(ev, window, cx);
+                    });
+                }
+            }),
+            on_register_center_ime: Arc::new({
+                let e = entity.clone();
+                let fh = self.merge_editor_focus.clone();
+                move |bounds, window, cx| {
+                    window.handle_input(&fh, ElementInputHandler::new(bounds, e.clone()), cx);
+                }
+            }),
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(render_merge_pane(MergePaneProps {
+                merge,
+                scroll: &self.merge_scroll,
+                center_focus: &self.merge_editor_focus,
+                center_focused,
+                code_font_size: self.code_font_size,
+                theme: &self.theme,
+                callbacks,
+            }))
+            .into_any_element()
     }
 
     // ─── Log View Rendering ──────────────────────────────────────────────────
@@ -13131,9 +14277,21 @@ impl EntityInputHandler for JetDiffApp {
         &mut self,
         range_utf16: Range<usize>,
         actual_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &self.merge_loaded
+        {
+            let line = m.current_line_text()?;
+            let s = utf16_to_utf8(&line, range_utf16.start);
+            let e = utf16_to_utf8(&line, range_utf16.end);
+            let (a, b) = (s.min(e), s.max(e));
+            *actual_range = Some(utf8_to_utf16(&line, a)..utf8_to_utf16(&line, b));
+            return Some(line[a..b].to_string());
+        }
         let ed = self.code_editor.as_ref()?;
         let line = ed.lines.get(ed.cursor.line)?;
         let s = utf16_to_utf8(line, range_utf16.start);
@@ -13146,9 +14304,20 @@ impl EntityInputHandler for JetDiffApp {
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &self.merge_loaded
+        {
+            let range = m.selected_utf16_range_on_current_line()?;
+            return Some(UTF16Selection {
+                range,
+                reversed: false,
+            });
+        }
         let ed = self.code_editor.as_ref()?;
         let line = ed.lines.get(ed.cursor.line)?;
         let (s, e) = if ed.has_selection() && ed.anchor.line == ed.cursor.line {
@@ -13165,16 +14334,31 @@ impl EntityInputHandler for JetDiffApp {
 
     fn marked_text_range(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &self.merge_loaded
+        {
+            return m.marked_utf16_range_on_current_line();
+        }
         let ed = self.code_editor.as_ref()?;
         let (ml, mr) = ed.marked_range.as_ref()?;
         let line = ed.lines.get(*ml)?;
         Some(utf8_to_utf16(line, mr.start)..utf8_to_utf16(line, mr.end))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &mut self.merge_loaded
+        {
+            m.marked_range = None;
+            return;
+        }
         if let Some(ed) = &mut self.code_editor {
             ed.marked_range = None;
         }
@@ -13184,9 +14368,19 @@ impl EntityInputHandler for JetDiffApp {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &mut self.merge_loaded
+        {
+            if m.ime_replace_current_line(range_utf16, new_text, false, None) {
+                cx.notify();
+            }
+            return;
+        }
         if let Some(ed) = &mut self.code_editor {
             ed.ime_replace_current_line(range_utf16, new_text, false, None);
             self.apply_code_editor_live_update(cx);
@@ -13198,9 +14392,19 @@ impl EntityInputHandler for JetDiffApp {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &mut self.merge_loaded
+        {
+            if m.ime_replace_current_line(range_utf16, new_text, true, new_selected_range_utf16) {
+                cx.notify();
+            }
+            return;
+        }
         if let Some(ed) = &mut self.code_editor {
             ed.ime_replace_current_line(range_utf16, new_text, true, new_selected_range_utf16);
             self.apply_code_editor_live_update(cx);
@@ -13220,9 +14424,18 @@ impl EntityInputHandler for JetDiffApp {
     fn character_index_for_point(
         &mut self,
         _point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.active_view == ActiveView::Commit
+            && !self.merge_raw_diff_override
+            && self.merge_editor_focus.is_focused(window)
+            && let Some(m) = &self.merge_loaded
+        {
+            let cur = m.caret?;
+            let line = m.current_line_text()?;
+            return Some(utf8_to_utf16(&line, snap_char_boundary(&line, cur.col)));
+        }
         let ed = self.code_editor.as_ref()?;
         let line = ed.lines.get(ed.cursor.line)?;
         Some(utf8_to_utf16(line, snap_char_boundary(line, ed.cursor.col)))
@@ -13319,10 +14532,24 @@ impl Render for JetDiffApp {
             )
             // JetBrains Keyboard Shortcuts
             .on_action(cx.listener(|this, _: &NextDiff, _, cx| {
-                this.navigate_diff_hunk(true, cx);
+                if this.active_view == ActiveView::Commit
+                    && this.merge_loaded.is_some()
+                    && !this.merge_raw_diff_override
+                {
+                    this.step_merge_conflict(1, cx);
+                } else {
+                    this.navigate_diff_hunk(true, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PrevDiff, _, cx| {
-                this.navigate_diff_hunk(false, cx);
+                if this.active_view == ActiveView::Commit
+                    && this.merge_loaded.is_some()
+                    && !this.merge_raw_diff_override
+                {
+                    this.step_merge_conflict(-1, cx);
+                } else {
+                    this.navigate_diff_hunk(false, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleMaximizeDiff, _, cx| {
                 match this.active_view {
@@ -13399,6 +14626,18 @@ impl Render for JetDiffApp {
                 } else if this.stash_dialog_open {
                     this.stash_dialog_open = false;
                     window.focus(&this.focus_handle, cx);
+                } else if this.merge_editor_focus.is_focused(window) {
+                    if let Some(m) = &mut this.merge_loaded
+                        && m.has_selection()
+                    {
+                        m.clear_selection();
+                    } else {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                } else if let Some(m) = &mut this.merge_loaded
+                    && m.side_selection.is_some()
+                {
+                    m.side_selection = None;
                 } else if this.right_editor_focus.is_focused(window) {
                     if let Some(ed) = &mut this.code_editor
                         && ed.has_selection()
