@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -445,6 +446,303 @@ pub fn read_working_diff_contents_against(
     };
 
     build_content_pair(&file.path, file.old_path.clone(), old_bytes, new_bytes)
+}
+
+static SNAPSHOT_INDEX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Capture an immutable, side-effect-free Git tree snapshot of the current working tree
+/// (including tracked staged/unstaged modifications, deletions, and non-ignored untracked files)
+/// using an isolated temporary `GIT_INDEX_FILE`. Never touches the real `.git/index`, `HEAD`, or refs.
+pub fn capture_working_tree_snapshot(
+    repo_root: &Path,
+    exclude_rel_paths: &[String],
+) -> Result<String> {
+    let seq = SNAPSHOT_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_index_path = std::env::temp_dir().join(format!(
+        "gitty-snap-idx-{}-{seq}",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(temp_index_path.clone());
+
+    // Seed temporary index from the repository's real index if it exists so Git's stat cache
+    // avoids re-hashing unchanged tracked files (works for both main repos and linked worktrees).
+    if let Ok(index_rel) = run_git_string(repo_root, &["rev-parse", "--git-path", "index"], true) {
+        let trimmed = index_rel.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let real_index = if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
+            if real_index.is_file() {
+                let _ = fs::copy(&real_index, &temp_index_path);
+            }
+        }
+    }
+
+    let mut add_cmd = git_cmd(repo_root, true);
+    add_cmd.env("GIT_INDEX_FILE", &temp_index_path);
+    add_cmd.args(["add", "-A", "--", "."]);
+    for rel in exclude_rel_paths {
+        let trimmed = rel.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            add_cmd.arg(format!(":(exclude){trimmed}"));
+        }
+    }
+    let add_out = add_cmd
+        .output()
+        .context("failed to spawn git add -A for snapshot")?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        bail!("git add -A (snapshot) failed: {}", stderr.trim());
+    }
+
+    let write_out = git_cmd(repo_root, true)
+        .env("GIT_INDEX_FILE", &temp_index_path)
+        .arg("write-tree")
+        .output()
+        .context("failed to spawn git write-tree for snapshot")?;
+    if !write_out.status.success() {
+        let stderr = String::from_utf8_lossy(&write_out.stderr);
+        bail!("git write-tree (snapshot) failed: {}", stderr.trim());
+    }
+
+    let tree_sha = String::from_utf8_lossy(&write_out.stdout).trim().to_string();
+    if tree_sha.is_empty() {
+        bail!("git write-tree returned empty tree SHA");
+    }
+    validate_rev(&tree_sha)?;
+    Ok(tree_sha)
+}
+
+fn hash_working_files(repo_root: &Path, paths: &[String]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+
+    let mut batch_paths = Vec::new();
+    let mut single_paths = Vec::new();
+    for p in paths {
+        if p.contains('\n') || p.contains('\r') {
+            single_paths.push(p.clone());
+        } else {
+            batch_paths.push(p.clone());
+        }
+    }
+
+    for chunk in batch_paths.chunks(256) {
+        let mut child = match git_cmd(repo_root, true)
+            .args(["hash-object", "--stdin-paths"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                single_paths.extend(chunk.iter().cloned());
+                continue;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            for p in chunk {
+                let _ = writeln!(stdin, "{p}");
+            }
+        }
+        if let Ok(output) = child.wait_with_output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() == chunk.len() {
+                for (p, oid) in chunk.iter().zip(lines) {
+                    out.insert(p.clone(), oid.trim().to_string());
+                }
+                continue;
+            }
+        }
+        single_paths.extend(chunk.iter().cloned());
+    }
+
+    for p in single_paths {
+        if let Ok(oid) = run_git_string(repo_root, &["hash-object", "--", &p], true) {
+            let trimmed = oid.trim();
+            if !trimmed.is_empty() {
+                out.insert(p, trimmed.to_string());
+            }
+        }
+    }
+
+    out
+}
+
+fn read_snapshot_tree_oids(
+    repo_root: &Path,
+    snapshot_tree: &str,
+    paths: &[String],
+) -> HashMap<String, String> {
+    let mut oids = HashMap::new();
+    for chunk in paths.chunks(200) {
+        let mut cmd = git_cmd(repo_root, true);
+        cmd.args(["ls-tree", "-r", "-z", snapshot_tree, "--"]);
+        for p in chunk {
+            cmd.arg(p);
+        }
+        let Ok(output) = cmd.output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        for entry in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let text = String::from_utf8_lossy(entry);
+            if let Some((meta, path)) = text.split_once('\t')
+                && let Some(oid) = meta.split_whitespace().last()
+            {
+                oids.insert(path.to_string(), oid.to_string());
+            }
+        }
+    }
+    oids
+}
+
+/// Compute all changed files in `repo_root`'s current working tree relative to a previously
+/// captured `snapshot_tree` (from `capture_working_tree_snapshot`).
+/// Read-only: writes zero Git objects and never modifies `.git/index`.
+pub fn status_vs_snapshot(
+    repo_root: &Path,
+    snapshot_tree: &str,
+    exclude_rel_paths: &[String],
+) -> Result<Vec<ChangedFile>> {
+    validate_rev(snapshot_tree)?;
+    let exclude_set: HashSet<&str> = exclude_rel_paths
+        .iter()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let raw = run_git_bytes(
+        repo_root,
+        &["diff", "--name-status", "-z", "-M", snapshot_tree],
+        true,
+    )?;
+    let mut files = parse_name_status_z(&raw);
+    if !exclude_set.is_empty() {
+        files.retain(|f| !exclude_set.contains(f.path.trim_end_matches('/')));
+    }
+
+    let mut untracked = Vec::new();
+    if let Ok(untracked_raw) =
+        run_git_bytes(repo_root, &["ls-files", "--others", "--exclude-standard", "-z"], true)
+    {
+        for token in untracked_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let path = String::from_utf8_lossy(token).into_owned();
+            if exclude_set.is_empty() || !exclude_set.contains(path.trim_end_matches('/')) {
+                untracked.push(path);
+            }
+        }
+    }
+
+    if !untracked.is_empty() {
+        let untracked_set: HashSet<&str> = untracked.iter().map(String::as_str).collect();
+        // Files that were untracked at snapshot time exist in `snapshot_tree` but not in real `.git/index`,
+        // so `git diff <snapshot_tree>` reports them as Deleted. Reconcile them against disk contents.
+        let overlap: Vec<String> = files
+            .iter()
+            .filter(|f| f.status == FileStatus::Deleted && untracked_set.contains(f.path.as_str()))
+            .map(|f| f.path.clone())
+            .collect();
+
+        let mut overlap_unchanged: HashSet<String> = HashSet::new();
+        let mut overlap_modified: HashSet<String> = HashSet::new();
+
+        if !overlap.is_empty() {
+            let mut regular_overlap = Vec::new();
+            let mut symlink_overlap = Vec::new();
+            for p in &overlap {
+                let is_symlink = safe_repo_join(repo_root, p)
+                    .ok()
+                    .and_then(|dp| fs::symlink_metadata(dp).ok())
+                    .is_some_and(|m| m.file_type().is_symlink());
+                if is_symlink {
+                    symlink_overlap.push(p.clone());
+                } else {
+                    regular_overlap.push(p.clone());
+                }
+            }
+
+            if !regular_overlap.is_empty() {
+                let snap_oids = read_snapshot_tree_oids(repo_root, snapshot_tree, &regular_overlap);
+                let cur_oids = hash_working_files(repo_root, &regular_overlap);
+                for p in regular_overlap {
+                    if let (Some(so), Some(co)) = (snap_oids.get(&p), cur_oids.get(&p))
+                        && so == co
+                    {
+                        overlap_unchanged.insert(p);
+                    } else {
+                        overlap_modified.insert(p);
+                    }
+                }
+            }
+
+            for p in symlink_overlap {
+                let cur_target = safe_repo_join(repo_root, &p)
+                    .ok()
+                    .and_then(|dp| fs::read_link(dp).ok())
+                    .map(|t| t.to_string_lossy().into_owned().into_bytes());
+                let spec = format!("{snapshot_tree}:{p}");
+                let snap_target = run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).ok();
+                if cur_target.is_some() && cur_target == snap_target {
+                    overlap_unchanged.insert(p);
+                } else {
+                    overlap_modified.insert(p);
+                }
+            }
+        }
+
+        files.retain(|f| {
+            !(f.status == FileStatus::Deleted && overlap_unchanged.contains(&f.path))
+        });
+        for f in &mut files {
+            if f.status == FileStatus::Deleted && overlap_modified.contains(&f.path) {
+                f.status = FileStatus::Modified;
+            }
+        }
+
+        let existing_paths: HashSet<String> = files
+            .iter()
+            .map(|f| f.path.clone())
+            .chain(overlap_unchanged)
+            .collect();
+        for p in untracked {
+            if !existing_paths.contains(&p) {
+                files.push(ChangedFile {
+                    path: p,
+                    old_path: None,
+                    status: FileStatus::Untracked,
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| {
+        a.status
+            .is_unversioned()
+            .cmp(&b.status.is_unversioned())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Ok(files)
 }
 
 /// Build a sensible default commit message for Squash / Merge of a worktree branch into `base_ref`.
@@ -2950,5 +3248,196 @@ fn three() { println!(\"3-NEW\"); }
         .unwrap();
         assert!(reverted.contains("\r\n"));
         assert!(!reverted.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn test_working_tree_snapshot_incremental_diff_and_hunk_revert() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        // Initial commit
+        fs::write(
+            root.join("app.rs"),
+            "fn a() { 1 }\n// c1\n// c2\n// c3\n// c4\nfn b() { 2 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("untouched.rs"), "const X: i32 = 1;\n").unwrap();
+        fs::write(root.join("to_revert.rs"), "orig\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "initial"], false).unwrap();
+
+        // Round 1 edits BEFORE snapshot (mix of tracked modified, staged, and untracked)
+        fs::write(
+            root.join("app.rs"),
+            "fn a() { 10 }\n// c1\n// c2\n// c3\n// c4\nfn b() { 20 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("to_revert.rs"), "dirty_before_snap\n").unwrap();
+        fs::write(root.join("untracked_same.txt"), "stay_same\n").unwrap();
+        fs::write(root.join("untracked_mod.txt"), "u_v1\n").unwrap();
+        fs::write(root.join("untracked_del.txt"), "gone_soon\n").unwrap();
+
+        let real_status_before = status(root).unwrap();
+        let snap_tree = capture_working_tree_snapshot(root, &[]).unwrap();
+
+        // Snapshot MUST NOT touch real git index or status
+        let real_status_after = status(root).unwrap();
+        assert_eq!(real_status_before.len(), real_status_after.len());
+
+        // Immediately after snapshot, delta MUST be completely empty!
+        let delta_empty = status_vs_snapshot(root, &snap_tree, &[]).unwrap();
+        assert!(
+            delta_empty.is_empty(),
+            "expected empty delta immediately after snapshot, got: {delta_empty:?}"
+        );
+
+        // Round 2 (AI Agent edits after Copy / Snapshot):
+        // - edits both hunks in app.rs
+        // - reverts to_revert.rs back to HEAD
+        // - modifies untracked_mod.txt
+        // - deletes untracked_del.txt
+        // - creates brand-new untracked_new.txt
+        // - leaves untouched.rs & untracked_same.txt alone
+        fs::write(
+            root.join("app.rs"),
+            "fn a() { 100 }\n// c1\n// c2\n// c3\n// c4\nfn b() { 200 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("to_revert.rs"), "orig\n").unwrap();
+        fs::write(root.join("untracked_mod.txt"), "u_v2\n").unwrap();
+        fs::remove_file(root.join("untracked_del.txt")).unwrap();
+        fs::write(root.join("untracked_new.txt"), "brand_new\n").unwrap();
+
+        let delta = status_vs_snapshot(root, &snap_tree, &[]).unwrap();
+        let by_path: HashMap<&str, FileStatus> =
+            delta.iter().map(|f| (f.path.as_str(), f.status)).collect();
+
+        assert_eq!(by_path.get("app.rs"), Some(&FileStatus::Modified));
+        assert_eq!(by_path.get("to_revert.rs"), Some(&FileStatus::Modified));
+        assert_eq!(by_path.get("untracked_mod.txt"), Some(&FileStatus::Modified));
+        assert_eq!(by_path.get("untracked_del.txt"), Some(&FileStatus::Deleted));
+        assert_eq!(
+            by_path.get("untracked_new.txt"),
+            Some(&FileStatus::Untracked)
+        );
+        assert!(
+            !by_path.contains_key("untracked_same.txt"),
+            "unchanged untracked file must not appear in delta"
+        );
+        assert!(
+            !by_path.contains_key("untouched.rs"),
+            "untouched tracked file must not appear in delta"
+        );
+
+        // Diff contents for untracked_mod.txt compare snapshot v1 -> current v2
+        let umod_file = delta
+            .iter()
+            .find(|f| f.path == "untracked_mod.txt")
+            .unwrap();
+        let umod_pair = read_working_diff_contents_against(root, &snap_tree, umod_file).unwrap();
+        assert_eq!(umod_pair.old_text, "u_v1\n");
+        assert_eq!(umod_pair.new_text, "u_v2\n");
+
+        // Single-hunk revert in snapshot mode reverts ONLY hunk 1 of app.rs back to Round 1 (20),
+        // keeping Round 2 hunk 0 (100) AND keeping Round 1 changes intact (NOT reverting to HEAD 2)!
+        let app_file = delta.iter().find(|f| f.path == "app.rs").unwrap();
+        let app_pair = read_working_diff_contents_against(root, &snap_tree, app_file).unwrap();
+        assert!(app_pair.old_text.contains("fn a() { 10 }"));
+        assert!(app_pair.old_text.contains("fn b() { 20 }"));
+        assert!(app_pair.new_text.contains("fn a() { 100 }"));
+        assert!(app_pair.new_text.contains("fn b() { 200 }"));
+
+        let diff = compute_diff(
+            &app_pair.old_text,
+            &app_pair.new_text,
+            DiffOptions::default(),
+            &HashSet::new(),
+        );
+        assert_eq!(diff.hunks.len(), 2);
+        let after_revert = revert_hunk_on_disk(
+            root,
+            app_file,
+            &app_pair.old_text,
+            &app_pair.new_text,
+            &diff.hunks[1],
+        )
+        .unwrap();
+        assert!(after_revert.contains("fn a() { 100 }"));
+        assert!(after_revert.contains("fn b() { 20 }"));
+        assert!(!after_revert.contains("fn b() { 200 }"));
+    }
+
+    #[test]
+    fn test_snapshot_unborn_repo_and_subrepo_exclusion() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        run_git_string(root, &["init"], false).unwrap();
+        fs::write(root.join("first.txt"), "hello\n").unwrap();
+
+        // Embedded nested sub-repo
+        let sub = root.join("submod");
+        fs::create_dir_all(&sub).unwrap();
+        run_git_string(&sub, &["init"], false).unwrap();
+        fs::write(sub.join("inside.txt"), "sub1\n").unwrap();
+
+        let excludes = vec!["submod".to_string()];
+        let snap = capture_working_tree_snapshot(root, &excludes).unwrap();
+        assert!(status_vs_snapshot(root, &snap, &excludes).unwrap().is_empty());
+
+        fs::write(root.join("first.txt"), "hello world\n").unwrap();
+        fs::write(sub.join("inside.txt"), "sub2\n").unwrap();
+
+        let delta = status_vs_snapshot(root, &snap, &excludes).unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].path, "first.txt");
+        assert_eq!(delta[0].status, FileStatus::Modified);
+    }
+
+    #[test]
+    fn test_snapshot_edge_cases_stage_commit_cjk_and_crlf() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git_string(root, &["config", "core.autocrlf", "true"], false).unwrap();
+
+        let cjk_rel = "src/中文 目录/测试 file.rs";
+        fs::create_dir_all(root.join("src").join("中文 目录")).unwrap();
+        fs::write(root.join("main.rs"), "fn main() { 1 }\r\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "init"], false).unwrap();
+
+        // Dirty tracked + CRLF untracked + CJK untracked before snapshot
+        fs::write(root.join("main.rs"), "fn main() { 2 }\r\n").unwrap();
+        fs::write(root.join("crlf_untracked.txt"), "line1\r\nline2\r\n").unwrap();
+        fs::write(root.join("src").join("中文 目录").join("测试 file.rs"), "a\n").unwrap();
+
+        let snap = capture_working_tree_snapshot(root, &[]).unwrap();
+
+        // Immediately after snapshot: CRLF + CJK untracked files must report 0 changes
+        let delta0 = status_vs_snapshot(root, &snap, &[]).unwrap();
+        assert!(delta0.is_empty(), "expected empty delta, got: {delta0:?}");
+
+        // Staging untracked file & committing main.rs WITHOUT changing disk bytes must STILL be 0 delta!
+        run_git_string(root, &["add", "crlf_untracked.txt", "main.rs"], false).unwrap();
+        run_git_string(root, &["commit", "-m", "commit round 1"], false).unwrap();
+        let delta1 = status_vs_snapshot(root, &snap, &[]).unwrap();
+        assert!(
+            delta1.is_empty(),
+            "committing without content changes must keep snapshot delta empty, got: {delta1:?}"
+        );
+
+        // Agent edits both committed main.rs and CJK untracked file after commit
+        fs::write(root.join("main.rs"), "fn main() { 3 }\r\n").unwrap();
+        fs::write(root.join("src").join("中文 目录").join("测试 file.rs"), "a\nb\n").unwrap();
+
+        let delta2 = status_vs_snapshot(root, &snap, &[]).unwrap();
+        let paths: HashSet<&str> = delta2.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains("main.rs"));
+        assert!(paths.contains(cjk_rel));
+        assert!(!paths.contains("crlf_untracked.txt"));
+
+        let cjk_file = delta2.iter().find(|f| f.path == cjk_rel).unwrap();
+        let cjk_pair = read_working_diff_contents_against(root, &snap, cjk_file).unwrap();
+        assert_eq!(cjk_pair.old_text, "a\n");
+        assert_eq!(cjk_pair.new_text, "a\nb\n");
     }
 }

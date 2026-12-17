@@ -13,6 +13,7 @@ snapshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 notify.workspace = true

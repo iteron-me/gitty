@@ -22,15 +22,16 @@ Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, B
 - **Side-by-Side Diff & Inline Editing** — Per-hunk staging/rollback, draggable split divider, word-level highlights, Tree-sitter syntax, image preview, and direct right-pane editing with auto-save.
 - **AI Commit Message** — Generate commit messages in one click (`✦ AI`) strictly from checked files and selected hunks. Auto-detects local `Claude`, `Codex`, and `Gemini` CLIs with automatic fallback, or connects to any OpenAI-compatible API (OpenAI, DeepSeek, Ollama) with `Auto / 中文 / EN` language options.
 - **AI Review Notes** — Add inline single-line, multi-line (`⌘⇧C`), or file-level review notes while auditing diffs, copy them as a structured Markdown prompt with line-numbered code context for any AI coding agent, and automatically collapse notes as `Updated` once edits land.
+- **Baseline Snapshot & Incremental Review** — Pin the current working tree at any time via the sidebar **Pin** icon (or automatically when copying AI review notes) to create a zero-side-effect baseline snapshot, then switch to **`Since HH:MM`** to inspect only subsequent edits and revert individual hunks (`»`) back to the snapshot.
 - **Multi-Worktree Review & Merge** — Automatically tracks all linked worktrees with live `uncommitted` / `commits` / `Merged` status badges. Review any worktree in **`All vs main`** mode (unifying committed + uncommitted changes with inline editing & AI Review Notes), then **`Merge into main…`** via Squash, Merge Commit, or Rebase with optional auto-cleanup and conflict protection.
 - **Git Blame, Log & Stash** — Per-line Blame heat-map with click-to-jump into Git Log, single-file & directory history (`--follow`), `Text / User / Date / Paths` filters, multi-commit inspection, native Stash, and sub-repository support.
 - **Multi-Window, Fast & Native** — Pure Rust + GPUI, single-process multi-window per project (`gitty .` opens a new window for different projects and focuses/switches in-place for the same repo), Light / Dark / System themes, and one-click `gitty` CLI installation.
 
 ## Screenshots
 
-### AI Review Notes & Prompt Export
+### AI Review Notes, Prompt Export & Incremental Snapshot
 
-![AI Review Notes and Prompt Export](docs/screenshots/ai-review.png)
+![AI Review Notes, Prompt Export, and Baseline Snapshot](docs/screenshots/ai-review.png)
 
 ### Multi-Worktree Review & Merge
 

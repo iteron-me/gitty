@@ -22,15 +22,16 @@ Gitty 将 JetBrains IDE 的核心 Git 体验（Changes、左右对照 Diff、Bla
 - **左右 Diff 与行内编辑** — 支持按 Hunk 勾选提交/回滚、左右分栏拖拽、词级高亮、语法高亮与图片预览，右侧可直接编辑并自动保存。
 - **AI Commit 生成** — 点击提交区 **`✦ AI`**，严格基于当前勾选的文件与 Hunk 一键生成提交信息；自动检测本机 `Claude` / `Codex` / `Gemini` CLI 并支持自动回退，也可配置任意 OpenAI 兼容接口（OpenAI / DeepSeek / Ollama），支持 `Auto / 中文 / EN` 语言切换。
 - **AI Review 批注** — 审阅 Diff 时可直接对单行、多行（`⌘⇧C`）或整文件添加 `✦` 批注，一键复制为带路径、行号与代码片段的结构化 Markdown 提示词交给任意 AI Coding Agent；代码修改后自动折叠为 `Updated` 确认条。
+- **增量快照回审（Baseline Snapshot）** — 点击侧栏 **Pin 图钉**（或复制 AI 批注时自动触发）即可锁定零副作用的工作区基线快照，切入 **`Since HH:MM`** 只查看后续新增改动，并支持单 Hunk 一键回滚（`»`）至快照状态。
 - **多 Worktree 审阅与合并** — 自动感知并实时展示全部 Worktree 状态（`uncommitted` / `commits` / `Merged`）；切入子 Worktree 支持 **`All vs main`** 整包审阅模式（汇总已提交与未提交全部改动，支持行内编辑与 AI 批注），审完可一键 **`Merge into main…`**（支持 Squash / Merge Commit / Rebase、自动清理 Worktree 与冲突保护）。
 - **Git Blame、Log 与 Stash** — 逐行 Blame 时间热度色带点击直达提交、单文件/目录历史（`--follow`）、`Text / User / Date / Paths` 筛选、多选提交汇总、原生 Stash 与子仓库支持。
 - **多窗口与轻量原生** — 纯 Rust + GPUI 构建，支持按项目自动开启独立窗口（同一仓库与 Worktree 自动复用并激活原窗口），日间/夜间/跟随系统主题，内置 `gitty` 命令行一键安装。
 
 ## 截图
 
-### AI Review 批注与提示词导出
+### AI Review 批注、提示词导出与增量快照回审
 
-![AI Review 批注与结构化 Prompt 复制](docs/screenshots/ai-review.png)
+![AI Review 批注、提示词复制与增量快照回审](docs/screenshots/ai-review.png)
 
 ### 多 Worktree 整包审阅与合并
 

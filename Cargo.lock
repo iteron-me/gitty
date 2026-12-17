@@ -2632,6 +2632,7 @@ name = "jetdiff-app"
 version = "0.0.9"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui",
  "gpui_platform",
  "jetdiff-diff-engine",

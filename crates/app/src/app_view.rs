@@ -17,16 +17,18 @@ use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
     FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
     WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy, abort_merge, add_file_to_git,
-    build_file_tree, canonicalize_clean, checkout_branch, checkout_remote_branch, collect_dir_keys,
-    collect_node_paths, commit_partial, compute_group_check_state, create_and_checkout_branch,
-    default_worktree_merge_message, delete_file_from_repo, discover_repo_root, discover_sub_repos,
-    fetch, file_patch_text, git_blame, git_common_dir, git_log, is_merge_in_progress,
-    last_commit_message, list_authors, list_branches, list_stashes, list_top_level_dirs,
-    list_tracked_files, list_worktrees, merge_worktree_into_base, multi_commit_changed_files,
-    prune_worktrees, pull, push, read_commit_diff_contents, read_stash_file_contents,
-    read_working_diff_contents, read_working_diff_contents_against, remove_worktree, repo_info,
-    revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
-    stash_push, status, status_vs_base, strip_windows_verbatim_prefix, write_working_file_on_disk,
+    build_file_tree, canonicalize_clean, capture_working_tree_snapshot, checkout_branch,
+    checkout_remote_branch, collect_dir_keys, collect_node_paths, commit_partial,
+    compute_group_check_state, create_and_checkout_branch, default_worktree_merge_message,
+    delete_file_from_repo, discover_repo_root, discover_sub_repos, fetch, file_patch_text,
+    git_blame, git_common_dir, git_log, is_merge_in_progress, last_commit_message, list_authors,
+    list_branches, list_stashes, list_top_level_dirs, list_tracked_files, list_worktrees,
+    merge_worktree_into_base, multi_commit_changed_files, prune_worktrees, pull, push,
+    read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents,
+    read_working_diff_contents_against, remove_worktree, repo_info, revert_hunk_on_disk,
+    rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop, stash_push, status,
+    status_vs_base, status_vs_snapshot, strip_windows_verbatim_prefix,
+    write_working_file_on_disk,
 };
 use jetdiff_syntax::{highlight_file, is_fast_inline_highlight};
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
@@ -285,6 +287,47 @@ enum ChangesScope {
     Working,
     /// Worktree review mode: working tree vs `merge-base(main, HEAD)` (branch commits + uncommitted edits).
     BranchReview,
+    /// Incremental review mode: working tree vs pinned review snapshot (Diff Since Last Copy / Pin).
+    Snapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotOrigin {
+    CopiedNotes,
+    ManualPin,
+}
+
+#[derive(Debug, Clone)]
+struct ReviewSnapshot {
+    time_label: String,
+    origin: SnapshotOrigin,
+    /// Per-repository immutable Git tree OID captured at baseline time (`""` for root repo).
+    repo_trees: HashMap<String, String>,
+    /// Per-repository files changed since `repo_trees[repo_rel]`.
+    repo_files: HashMap<String, Vec<ChangedFile>>,
+    /// Per-repository file trees built from `repo_files`.
+    repo_trees_ui: HashMap<String, Vec<FileTreeNode>>,
+}
+
+impl ReviewSnapshot {
+    fn total_changed_count(&self) -> usize {
+        self.repo_files.values().map(Vec::len).sum()
+    }
+
+    fn origin_label(&self) -> &'static str {
+        match self.origin {
+            SnapshotOrigin::CopiedNotes => "Copied AI notes",
+            SnapshotOrigin::ManualPin => "Pinned baseline",
+        }
+    }
+
+    fn diff_left_label(&self) -> String {
+        format!("Snapshot ({})", self.time_label)
+    }
+
+    fn diff_subtitle(&self) -> String {
+        format!("since {}", self.time_label)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +392,8 @@ pub struct JetDiffApp {
     branch_review_base_commit: Option<String>,
     branch_review_files: Vec<ChangedFile>,
     branch_review_tree: Vec<FileTreeNode>,
+    review_snapshot: Option<ReviewSnapshot>,
+    snapshot_gen: u64,
     merge_in_progress: bool,
     wt_merge_modal: Option<WorktreeMergeModal>,
     wt_merge_message_input: Entity<TextInput>,
@@ -807,6 +852,8 @@ impl JetDiffApp {
             branch_review_base_commit: None,
             branch_review_files: Vec::new(),
             branch_review_tree: Vec::new(),
+            review_snapshot: None,
+            snapshot_gen: 0,
             merge_in_progress: false,
             wt_merge_modal: None,
             wt_merge_message_input,
@@ -1240,6 +1287,8 @@ impl JetDiffApp {
                 app.branch_review_base_commit = None;
                 app.branch_review_files.clear();
                 app.branch_review_tree.clear();
+                app.review_snapshot = None;
+                app.snapshot_gen = app.snapshot_gen.wrapping_add(1);
                 app.merge_in_progress = false;
                 app.wt_merge_modal = None;
                 app.review_popover_open = false;
@@ -1358,6 +1407,170 @@ impl JetDiffApp {
         self.changes_scope == ChangesScope::BranchReview && self.branch_review_base_commit.is_some()
     }
 
+    fn is_snapshot_review_mode(&self) -> bool {
+        self.changes_scope == ChangesScope::Snapshot && self.review_snapshot.is_some()
+    }
+
+    fn apply_snapshot_status_updates(&mut self, snap_updates: HashMap<String, Vec<ChangedFile>>) {
+        let Some(snap) = &mut self.review_snapshot else {
+            return;
+        };
+        for (rel, files) in snap_updates {
+            let tree = build_file_tree(&files, true);
+            snap.repo_files.insert(rel.clone(), files);
+            snap.repo_trees_ui.insert(rel, tree);
+        }
+    }
+
+    fn capture_review_snapshot_async(
+        &mut self,
+        origin: SnapshotOrigin,
+        switch_to_snapshot: bool,
+        banner_prefix: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let targets: Vec<SubRepoInfo> = if self.sub_repos.is_empty() {
+            let name = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("repo")
+                .to_string();
+            vec![SubRepoInfo {
+                name,
+                rel_path: String::new(),
+                root: root.clone(),
+                is_root: true,
+                branch: self
+                    .repo_info
+                    .as_ref()
+                    .map(|i| i.branch.clone())
+                    .unwrap_or_default(),
+                ahead: 0,
+                behind: 0,
+            }]
+        } else {
+            self.sub_repos.clone()
+        };
+        let exclude_rels: Vec<String> = targets
+            .iter()
+            .filter(|r| !r.is_root)
+            .map(|r| r.rel_path.clone())
+            .collect();
+
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        let epoch = self.snapshot_gen;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let captured = cx
+                .background_executor()
+                .spawn(async move {
+                    let results: Vec<(String, anyhow::Result<String>)> = std::thread::scope(|s| {
+                        let handles: Vec<_> = targets
+                            .iter()
+                            .map(|sr| {
+                                let excl = if sr.is_root {
+                                    exclude_rels.as_slice()
+                                } else {
+                                    &[]
+                                };
+                                s.spawn(move || {
+                                    (
+                                        sr.rel_path.clone(),
+                                        capture_working_tree_snapshot(&sr.root, excl),
+                                    )
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    });
+                    let mut repo_trees = HashMap::new();
+                    let mut first_err: Option<anyhow::Error> = None;
+                    for (rel, res) in results {
+                        match res {
+                            Ok(tree) => {
+                                repo_trees.insert(rel, tree);
+                            }
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if repo_trees.is_empty() {
+                        Err(first_err
+                            .unwrap_or_else(|| anyhow::anyhow!("failed to capture snapshot")))
+                    } else {
+                        Ok(repo_trees)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.snapshot_gen != epoch || app.repo_root.as_ref() != Some(&root) {
+                    return;
+                }
+                match captured {
+                    Ok(repo_trees) => {
+                        let time_label = chrono::Local::now().format("%H:%M").to_string();
+                        app.review_snapshot = Some(ReviewSnapshot {
+                            time_label: time_label.clone(),
+                            origin,
+                            repo_trees,
+                            repo_files: HashMap::new(),
+                            repo_trees_ui: HashMap::new(),
+                        });
+                        if switch_to_snapshot {
+                            app.switch_changes_scope(ChangesScope::Snapshot, cx);
+                        } else if app.changes_scope == ChangesScope::Snapshot {
+                            // Re-pinned while already inside Snapshot mode -> delta resets cleanly to 0
+                            app.selected_file_path = None;
+                            app.selected_file_keys.clear();
+                            app.diff_loaded = None;
+                            app.active_hunk = None;
+                            app.code_editor = None;
+                        }
+                        let msg = match banner_prefix {
+                            Some(prefix) => format!("{prefix} · Baseline pinned ({time_label})"),
+                            None => format!(
+                                "Baseline snapshot pinned ({time_label}) — subsequent edits appear in Since {time_label}"
+                            ),
+                        };
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: msg,
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if origin == SnapshotOrigin::ManualPin {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!("Failed to pin snapshot: {err}"),
+                            });
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_review_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.review_snapshot = None;
+        if self.changes_scope == ChangesScope::Snapshot {
+            self.switch_changes_scope(ChangesScope::Working, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn current_worktree(&self) -> Option<&WorktreeInfo> {
         let root = self.repo_root.as_ref()?;
         self.worktrees.iter().find(|w| &w.path == root)
@@ -1372,6 +1585,42 @@ impl JetDiffApp {
     /// before files; Flat mode: tracked -> unversioned; Multi-repo: per-repo order).
     fn ordered_commit_file_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
+        if self.is_snapshot_review_mode() {
+            if let Some(snap) = &self.review_snapshot {
+                if self.sub_repos.len() <= 1 {
+                    if self.tree_view_mode {
+                        if let Some(tree) = snap.repo_trees_ui.get("") {
+                            collect_tree_file_keys("", tree, &mut keys);
+                        }
+                    } else if let Some(files) = snap.repo_files.get("") {
+                        for f in files {
+                            keys.push(f.path.clone());
+                        }
+                    }
+                } else {
+                    for sr in &self.sub_repos {
+                        let files = snap
+                            .repo_files
+                            .get(&sr.rel_path)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if files.is_empty() {
+                            continue;
+                        }
+                        if self.tree_view_mode {
+                            if let Some(tree) = snap.repo_trees_ui.get(&sr.rel_path) {
+                                collect_tree_file_keys(&sr.rel_path, tree, &mut keys);
+                            }
+                        } else {
+                            for f in files {
+                                keys.push(make_file_key(&sr.rel_path, &f.path));
+                            }
+                        }
+                    }
+                }
+            }
+            return keys;
+        }
         if self.is_branch_review_mode() {
             if self.tree_view_mode {
                 collect_tree_file_keys("", &self.branch_review_tree, &mut keys);
@@ -1441,6 +1690,16 @@ impl JetDiffApp {
 
     fn selected_file_and_repo(&self) -> Option<(PathBuf, String, ChangedFile)> {
         let key = self.selected_file_path.as_deref()?;
+        if self.is_snapshot_review_mode() {
+            let snap = self.review_snapshot.as_ref()?;
+            let (repo_rel, rel_path) = split_file_key(key);
+            let root = self.repo_root_for_rel(repo_rel)?;
+            let file = snap
+                .repo_files
+                .get(repo_rel)
+                .and_then(|list| list.iter().find(|f| f.path == rel_path))?;
+            return Some((root, repo_rel.to_string(), file.clone()));
+        }
         if self.is_branch_review_mode() {
             let root = self.repo_root.clone()?;
             let file = self.branch_review_files.iter().find(|f| f.path == key)?;
@@ -1515,19 +1774,23 @@ impl JetDiffApp {
             .retain(|k, _| new_keys.contains(k));
         self.rebuild_file_trees();
 
+        let active_ordered = self.ordered_commit_file_keys();
+        let active_set: HashSet<&str> = active_ordered.iter().map(String::as_str).collect();
         let still_exists = self
             .selected_file_path
-            .as_ref()
-            .is_some_and(|k| new_keys.contains(k));
+            .as_deref()
+            .is_some_and(|k| active_set.contains(k));
 
         let next_sel = if still_exists {
             self.selected_file_path.clone()
         } else if let Some(init_f) = self.initial_select_file.take()
-            && new_keys.contains(&init_f)
+            && active_set.contains(init_f.as_str())
         {
             Some(init_f)
+        } else if self.is_snapshot_review_mode() || self.is_branch_review_mode() {
+            active_ordered.into_iter().next()
         } else {
-            first_key
+            active_ordered.into_iter().next().or(first_key)
         };
 
         let changed_selection = next_sel != self.selected_file_path;
@@ -1536,6 +1799,7 @@ impl JetDiffApp {
         if self.selected_file_path.is_none() {
             self.diff_loaded = None;
             self.active_hunk = None;
+            self.code_editor = None;
         } else if changed_selection || reload_selected_diff || self.diff_loaded.is_none() {
             self.load_selected_commit_diff_async(cx);
         }
@@ -1578,14 +1842,20 @@ impl JetDiffApp {
 
         let refresh_wt_meta = target_repo_rel.is_none();
         let root_for_meta = self.repo_root.clone();
+        let snap_trees = self
+            .review_snapshot
+            .as_ref()
+            .map(|s| s.repo_trees.clone());
+        let snap_epoch = self.snapshot_gen;
+        let exclude_rels: Vec<String> = sub_rel_set.iter().cloned().collect();
         self.status_gen = self.status_gen.wrapping_add(1);
         let epoch = self.status_gen;
 
         cx.spawn(async move |this, cx| {
-            let (updates, wt_meta) = cx
+            let (updates, snap_updates, wt_meta) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (results, wt_meta) = std::thread::scope(|s| {
+                    let (results, snap_results, wt_meta) = std::thread::scope(|s| {
                         let h_wt = s.spawn(move || {
                             if !refresh_wt_meta {
                                 return None;
@@ -1627,15 +1897,44 @@ impl JetDiffApp {
                                 })
                             })
                             .collect();
+
+                        let snap_handles: Vec<_> = if let Some(ref trees) = snap_trees {
+                            targets
+                                .iter()
+                                .filter_map(|sr| {
+                                    let tree_sha = trees.get(&sr.rel_path)?.clone();
+                                    let excl = if sr.is_root {
+                                        exclude_rels.as_slice()
+                                    } else {
+                                        &[]
+                                    };
+                                    Some(s.spawn(move || {
+                                        let fs = status_vs_snapshot(&sr.root, &tree_sha, excl)
+                                            .unwrap_or_default();
+                                        (sr.rel_path.clone(), fs)
+                                    }))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
                         let res: Vec<(String, Vec<ChangedFile>)> = handles
                             .into_iter()
                             .filter_map(|h| h.join().ok())
                             .collect();
+                        let snap_res: Vec<(String, Vec<ChangedFile>)> = snap_handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect();
                         let meta = h_wt.join().ok().flatten();
-                        (res, meta)
+                        (res, snap_res, meta)
                     });
                     (
                         results.into_iter().collect::<HashMap<String, Vec<ChangedFile>>>(),
+                        snap_results
+                            .into_iter()
+                            .collect::<HashMap<String, Vec<ChangedFile>>>(),
                         wt_meta,
                     )
                 })
@@ -1644,6 +1943,9 @@ impl JetDiffApp {
             let _ = this.update(cx, |app, cx| {
                 if app.status_gen != epoch {
                     return;
+                }
+                if app.snapshot_gen == snap_epoch && !snap_updates.is_empty() {
+                    app.apply_snapshot_status_updates(snap_updates);
                 }
                 if let Some((worktrees, merge_act, br_rev)) = wt_meta {
                     app.worktrees = worktrees;
@@ -1660,7 +1962,9 @@ impl JetDiffApp {
                             app.branch_review_base_commit = None;
                             app.branch_review_files.clear();
                             app.branch_review_tree.clear();
-                            app.changes_scope = ChangesScope::Working;
+                            if app.changes_scope == ChangesScope::BranchReview {
+                                app.changes_scope = ChangesScope::Working;
+                            }
                         }
                     }
                 }
@@ -1743,6 +2047,11 @@ impl JetDiffApp {
         };
         let log_repo_rel = self.log_repo_rel.clone();
         let need_authors = self.log_authors.is_empty() || self.active_view == ActiveView::Log;
+        let snap_trees = self
+            .review_snapshot
+            .as_ref()
+            .map(|s| s.repo_trees.clone());
+        let snap_epoch = self.snapshot_gen;
         self.meta_gen = self.meta_gen.wrapping_add(1);
         let epoch = self.meta_gen;
 
@@ -1768,6 +2077,8 @@ impl JetDiffApp {
                         .filter(|r| !r.is_root)
                         .map(|r| r.rel_path.as_str())
                         .collect();
+                    let exclude_rels: Vec<String> =
+                        sub_rel_set.iter().map(|s| (*s).to_string()).collect();
 
                     let log_root = sub_repos
                         .iter()
@@ -1775,82 +2086,114 @@ impl JetDiffApp {
                         .map(|r| r.root.clone())
                         .unwrap_or_else(|| root.clone());
 
-                    let (sub_results, branches, top_dirs, tracked_files, merge_active, branch_review) =
-                        std::thread::scope(|s| {
-                            let sub_handles: Vec<_> = sub_repos
-                                .iter()
-                                .map(|sr| {
-                                    let sub_rel_ref = &sub_rel_set;
-                                    s.spawn(move || {
-                                        let mut fs = status(&sr.root).unwrap_or_default();
-                                        if sr.is_root && !sub_rel_ref.is_empty() {
-                                            fs.retain(|f| {
-                                                !(f.status.is_unversioned()
-                                                    && sub_rel_ref
-                                                        .contains(f.path.trim_end_matches('/')))
-                                            });
-                                        }
-                                        let stashes: Vec<RepoStashEntry> = list_stashes(&sr.root)
-                                            .unwrap_or_default()
-                                            .into_iter()
-                                            .map(|entry| RepoStashEntry {
-                                                repo_rel: sr.rel_path.clone(),
-                                                repo_name: sr.name.clone(),
-                                                repo_root: sr.root.clone(),
-                                                entry,
-                                            })
-                                            .collect();
-                                        (sr.rel_path.clone(), fs, stashes)
-                                    })
+                    let (
+                        sub_results,
+                        snap_results,
+                        branches,
+                        top_dirs,
+                        tracked_files,
+                        merge_active,
+                        branch_review,
+                    ) = std::thread::scope(|s| {
+                        let sub_handles: Vec<_> = sub_repos
+                            .iter()
+                            .map(|sr| {
+                                let sub_rel_ref = &sub_rel_set;
+                                s.spawn(move || {
+                                    let mut fs = status(&sr.root).unwrap_or_default();
+                                    if sr.is_root && !sub_rel_ref.is_empty() {
+                                        fs.retain(|f| {
+                                            !(f.status.is_unversioned()
+                                                && sub_rel_ref
+                                                    .contains(f.path.trim_end_matches('/')))
+                                        });
+                                    }
+                                    let stashes: Vec<RepoStashEntry> = list_stashes(&sr.root)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|entry| RepoStashEntry {
+                                            repo_rel: sr.rel_path.clone(),
+                                            repo_name: sr.name.clone(),
+                                            repo_root: sr.root.clone(),
+                                            entry,
+                                        })
+                                        .collect();
+                                    (sr.rel_path.clone(), fs, stashes)
                                 })
-                                .collect();
+                            })
+                            .collect();
 
-                            let h_branches = s.spawn(|| {
-                                list_branches(&log_root).unwrap_or(BranchList {
-                                    current: Some(info.branch.clone()),
-                                    local: Vec::new(),
-                                    remote: Vec::new(),
-                                    tags: Vec::new(),
-                                })
-                            });
-                            let h_dirs = s.spawn(|| list_top_level_dirs(&log_root));
-                            let h_tracked = s.spawn(|| list_tracked_files(&log_root));
-                            let root_for_merge = root.clone();
-                            let h_merge = s.spawn(move || is_merge_in_progress(&root_for_merge));
-
-                            let linked_base_branch = worktrees
+                        let snap_handles: Vec<_> = if let Some(ref trees) = snap_trees {
+                            sub_repos
                                 .iter()
-                                .find(|w| w.path == root)
-                                .filter(|w| !w.is_main)
-                                .and_then(|_| {
-                                    worktrees
-                                        .iter()
-                                        .find(|w| w.is_main && !w.is_bare)
-                                        .and_then(|m| m.branch.clone())
-                                });
-                            let root_for_br = root.clone();
-                            let h_branch_rev = s.spawn(move || {
-                                let base_br = linked_base_branch?;
-                                let (mb, files) = status_vs_base(&root_for_br, &base_br).ok()?;
-                                Some((base_br, mb, files))
-                            });
+                                .filter_map(|sr| {
+                                    let tree_sha = trees.get(&sr.rel_path)?.clone();
+                                    let excl = if sr.is_root {
+                                        exclude_rels.as_slice()
+                                    } else {
+                                        &[]
+                                    };
+                                    Some(s.spawn(move || {
+                                        let fs = status_vs_snapshot(&sr.root, &tree_sha, excl)
+                                            .unwrap_or_default();
+                                        (sr.rel_path.clone(), fs)
+                                    }))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
 
-                            let sub_res: Vec<_> = sub_handles
-                                .into_iter()
-                                .filter_map(|h| h.join().ok())
-                                .collect();
-                            let br = h_branches.join().unwrap_or(BranchList {
+                        let h_branches = s.spawn(|| {
+                            list_branches(&log_root).unwrap_or(BranchList {
                                 current: Some(info.branch.clone()),
                                 local: Vec::new(),
                                 remote: Vec::new(),
                                 tags: Vec::new(),
-                            });
-                            let dirs = h_dirs.join().unwrap_or_default();
-                            let tracked = h_tracked.join().unwrap_or_default();
-                            let merge_act = h_merge.join().unwrap_or(false);
-                            let br_rev = h_branch_rev.join().ok().flatten();
-                            (sub_res, br, dirs, tracked, merge_act, br_rev)
+                            })
                         });
+                        let h_dirs = s.spawn(|| list_top_level_dirs(&log_root));
+                        let h_tracked = s.spawn(|| list_tracked_files(&log_root));
+                        let root_for_merge = root.clone();
+                        let h_merge = s.spawn(move || is_merge_in_progress(&root_for_merge));
+
+                        let linked_base_branch = worktrees
+                            .iter()
+                            .find(|w| w.path == root)
+                            .filter(|w| !w.is_main)
+                            .and_then(|_| {
+                                worktrees
+                                    .iter()
+                                    .find(|w| w.is_main && !w.is_bare)
+                                    .and_then(|m| m.branch.clone())
+                            });
+                        let root_for_br = root.clone();
+                        let h_branch_rev = s.spawn(move || {
+                            let base_br = linked_base_branch?;
+                            let (mb, files) = status_vs_base(&root_for_br, &base_br).ok()?;
+                            Some((base_br, mb, files))
+                        });
+
+                        let sub_res: Vec<_> = sub_handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect();
+                        let snap_res: HashMap<String, Vec<ChangedFile>> = snap_handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect();
+                        let br = h_branches.join().unwrap_or(BranchList {
+                            current: Some(info.branch.clone()),
+                            local: Vec::new(),
+                            remote: Vec::new(),
+                            tags: Vec::new(),
+                        });
+                        let dirs = h_dirs.join().unwrap_or_default();
+                        let tracked = h_tracked.join().unwrap_or_default();
+                        let merge_act = h_merge.join().unwrap_or(false);
+                        let br_rev = h_branch_rev.join().ok().flatten();
+                        (sub_res, snap_res, br, dirs, tracked, merge_act, br_rev)
+                    });
 
                     let mut sub_files_map: HashMap<String, Vec<ChangedFile>> = HashMap::new();
                     let mut all_stashes: Vec<RepoStashEntry> = Vec::new();
@@ -1865,6 +2208,7 @@ impl JetDiffApp {
                         worktrees,
                         sub_repos,
                         sub_files_map,
+                        snap_results,
                         root_files,
                         all_stashes,
                         branches,
@@ -1887,6 +2231,7 @@ impl JetDiffApp {
                         worktrees,
                         sub_repos,
                         sub_files_map,
+                        snap_updates,
                         root_files,
                         all_stashes,
                         branches,
@@ -1898,6 +2243,9 @@ impl JetDiffApp {
                     )) => {
                         app.repo_info = Some(info);
                         app.sync_reviews_for_current_branch();
+                        if app.snapshot_gen == snap_epoch && !snap_updates.is_empty() {
+                            app.apply_snapshot_status_updates(snap_updates);
+                        }
                         app.worktrees = worktrees;
                         app.merge_in_progress = merge_active;
                         match branch_review {
@@ -1907,6 +2255,7 @@ impl JetDiffApp {
                                 app.branch_review_tree = build_file_tree(&files, true);
                                 app.branch_review_files = files;
                                 if !app.changes_scope_user_pinned
+                                    && app.changes_scope != ChangesScope::Snapshot
                                     && root_files.is_empty()
                                     && !app.branch_review_files.is_empty()
                                 {
@@ -1918,7 +2267,9 @@ impl JetDiffApp {
                                 app.branch_review_base_commit = None;
                                 app.branch_review_files.clear();
                                 app.branch_review_tree.clear();
-                                app.changes_scope = ChangesScope::Working;
+                                if app.changes_scope == ChangesScope::BranchReview {
+                                    app.changes_scope = ChangesScope::Working;
+                                }
                             }
                         }
                         app.branches = branches;
@@ -2007,6 +2358,8 @@ impl JetDiffApp {
                             && active_set.contains(init_f.as_str())
                         {
                             Some(init_f)
+                        } else if app.is_snapshot_review_mode() || app.is_branch_review_mode() {
+                            active_ordered.into_iter().next()
                         } else {
                             active_ordered.into_iter().next().or(first_key)
                         };
@@ -2017,6 +2370,7 @@ impl JetDiffApp {
                         if app.selected_file_path.is_none() {
                             app.diff_loaded = None;
                             app.active_hunk = None;
+                            app.code_editor = None;
                         } else if changed_selection || reload_selected_diff || app.diff_loaded.is_none()
                         {
                             app.load_selected_commit_diff_async(cx);
@@ -2070,6 +2424,13 @@ impl JetDiffApp {
             self.all_changed_file_keys().into_iter().collect();
         for f in &self.branch_review_files {
             active_review_keys.insert(f.path.clone());
+        }
+        if let Some(snap) = &self.review_snapshot {
+            for (rel, files) in &snap.repo_files {
+                for f in files {
+                    active_review_keys.insert(make_file_key(rel, &f.path));
+                }
+            }
         }
         self.selected_file_keys
             .retain(|k| active_review_keys.contains(k));
@@ -2145,7 +2506,7 @@ impl JetDiffApp {
     }
 
     fn load_selected_commit_diff_async(&mut self, cx: &mut Context<Self>) {
-        let Some((root, _repo_rel, file)) = self.selected_file_and_repo() else {
+        let Some((root, repo_rel, file)) = self.selected_file_and_repo() else {
             self.diff_loaded = None;
             self.diff_loading = false;
             return;
@@ -2160,10 +2521,15 @@ impl JetDiffApp {
             context_lines: 3,
         };
         let expanded = self.expanded_folds.clone();
-        let diff_base_rev = self
-            .is_branch_review_mode()
-            .then(|| self.branch_review_base_commit.clone())
-            .flatten();
+        let diff_base_rev = if self.is_snapshot_review_mode() {
+            self.review_snapshot
+                .as_ref()
+                .and_then(|s| s.repo_trees.get(&repo_rel).cloned())
+        } else if self.is_branch_review_mode() {
+            self.branch_review_base_commit.clone()
+        } else {
+            None
+        };
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -7384,14 +7750,241 @@ impl JetDiffApp {
             None
         };
 
-        // Optional Worktree Scope Toggle Bar (only inside a linked non-main worktree)
-        let wt_scope_bar: Option<AnyElement> =
-            self.branch_review_base_branch.as_ref().map(|base_br| {
-                let in_review = self.is_branch_review_mode();
+        // Unified Scope Toggle Bar (shown inside linked worktrees and/or whenever a review snapshot is pinned)
+        let scope_bar: Option<AnyElement> =
+            if self.branch_review_base_branch.is_some() || self.review_snapshot.is_some() {
+                let in_working =
+                    !self.is_branch_review_mode() && !self.is_snapshot_review_mode();
+                let in_branch_review = self.is_branch_review_mode();
+                let in_snapshot = self.is_snapshot_review_mode();
                 let working_count = self.total_changed_file_count();
-                let review_count = self.branch_review_files.len();
+                let has_branch_tab = self.branch_review_base_branch.is_some();
+                let has_snap_tab = self.review_snapshot.is_some();
+                let three_tabs = has_branch_tab && has_snap_tab;
 
-                div()
+                let mut seg = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.0))
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(if theme.is_dark {
+                        theme.editor_bg
+                    } else {
+                        gpui::rgb(0xe8ebf2).into()
+                    })
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child({
+                        let working_label = if three_tabs {
+                            format!("Changes ({working_count})")
+                        } else {
+                            format!("Uncommitted ({working_count})")
+                        };
+                        div()
+                            .id("scope-working-btn")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(20.0))
+                            .px(px(5.0))
+                            .rounded(px(4.5))
+                            .bg(if in_working {
+                                theme.button_bg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| {
+                                if in_working {
+                                    s.bg(theme.button_bg)
+                                } else {
+                                    s.bg(theme.list_hover)
+                                }
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .font_weight(if in_working {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if in_working {
+                                theme.text_bright
+                            } else {
+                                theme.text_secondary
+                            })
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    crate::ui_helpers::GittyTooltip::new(
+                                        "Uncommitted files vs HEAD (staging & commit workflow)",
+                                        None,
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.switch_changes_scope(ChangesScope::Working, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(working_label)
+                    });
+
+                if let Some(base_br) = self.branch_review_base_branch.as_ref() {
+                    let review_count = self.branch_review_files.len();
+                    let review_tab_label = if !three_tabs && base_br.len() <= 8 {
+                        format!("All vs {base_br} ({review_count})")
+                    } else if base_br.len() <= 6 {
+                        format!("vs {base_br} ({review_count})")
+                    } else {
+                        format!("vs base ({review_count})")
+                    };
+                    let review_tip = format!(
+                        "All files changed since {base_br} (committed + uncommitted)"
+                    );
+                    seg = seg.child(
+                        div()
+                            .id("scope-branch-review-btn")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(20.0))
+                            .px(px(5.0))
+                            .rounded(px(4.5))
+                            .bg(if in_branch_review {
+                                theme.button_bg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| {
+                                if in_branch_review {
+                                    s.bg(theme.button_bg)
+                                } else {
+                                    s.bg(theme.list_hover)
+                                }
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .font_weight(if in_branch_review {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if in_branch_review {
+                                theme.text_bright
+                            } else {
+                                theme.text_secondary
+                            })
+                            .tooltip(move |_, cx| {
+                                let tip = review_tip.clone();
+                                cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip, None))
+                                    .into()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.switch_changes_scope(ChangesScope::BranchReview, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(review_tab_label),
+                    );
+                }
+
+                if let Some(snap) = self.review_snapshot.as_ref() {
+                    let snap_count = snap.total_changed_count();
+                    let snap_label = if three_tabs {
+                        format!("Since ({snap_count})")
+                    } else {
+                        format!("Since {} ({snap_count})", snap.time_label)
+                    };
+                    let snap_tip = format!(
+                        "Incremental review: {snap_count} file{} changed since {} ({})",
+                        if snap_count == 1 { "" } else { "s" },
+                        snap.origin_label(),
+                        snap.time_label
+                    );
+                    let show_dot = snap_count > 0 && !in_snapshot;
+                    seg = seg.child(
+                        div()
+                            .id("scope-snapshot-btn")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(20.0))
+                            .px(px(5.0))
+                            .rounded(px(4.5))
+                            .bg(if in_snapshot {
+                                theme.button_bg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| {
+                                if in_snapshot {
+                                    s.bg(theme.button_bg)
+                                } else {
+                                    s.bg(theme.list_hover)
+                                }
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .overflow_hidden()
+                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .font_weight(if in_snapshot || show_dot {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if in_snapshot {
+                                theme.text_bright
+                            } else if show_dot {
+                                theme.border_focus
+                            } else {
+                                theme.text_secondary
+                            })
+                            .tooltip(move |_, cx| {
+                                let tip = snap_tip.clone();
+                                cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip, None))
+                                    .into()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.switch_changes_scope(ChangesScope::Snapshot, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .when(show_dot, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(theme.border_focus),
+                                )
+                            })
+                            .child(snap_label),
+                    );
+                }
+
+                let mut bar = div()
                     .h(px(34.0))
                     .w_full()
                     .flex_shrink_0()
@@ -7401,140 +7994,56 @@ impl JetDiffApp {
                     .px(px(8.0))
                     .flex()
                     .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(24.0))
-                            .p(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(if theme.is_dark {
-                                theme.editor_bg
-                            } else {
-                                gpui::rgb(0xe8ebf2).into()
-                            })
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .id("scope-working-btn")
-                                    .flex_1()
-                                    .h(px(20.0))
-                                    .px(px(6.5))
-                                    .rounded(px(4.5))
-                                    .bg(if !in_review {
-                                        theme.button_bg
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| {
-                                        if !in_review {
-                                            s.bg(theme.button_bg)
-                                        } else {
-                                            s.bg(theme.list_hover)
-                                        }
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.0))
-                                    .whitespace_nowrap()
-                                    .font_weight(if !in_review {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if !in_review {
-                                        theme.text_bright
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| {
-                                            crate::ui_helpers::GittyTooltip::new(
-                                                "Uncommitted files in this worktree (commit to this branch)",
-                                                None,
-                                            )
-                                        })
-                                        .into()
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.switch_changes_scope(ChangesScope::Working, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(format!("Uncommitted ({working_count})")),
-                            )
-                            .child({
-                                let review_tab_label = if base_br.len() <= 8 {
-                                    format!("All vs {base_br} ({review_count})")
-                                } else {
-                                    format!("vs {base_br} ({review_count})")
-                                };
-                                let review_tip = format!(
-                                    "All files changed since {base_br} (committed + uncommitted)"
-                                );
-                                div()
-                                    .id("scope-branch-review-btn")
-                                    .flex_1()
-                                    .h(px(20.0))
-                                    .px(px(6.5))
-                                    .rounded(px(4.5))
-                                    .bg(if in_review {
-                                        theme.button_bg
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| {
-                                        if in_review {
-                                            s.bg(theme.button_bg)
-                                        } else {
-                                            s.bg(theme.list_hover)
-                                        }
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.0))
-                                    .whitespace_nowrap()
-                                    .font_weight(if in_review {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if in_review {
-                                        theme.text_bright
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .tooltip(move |_, cx| {
-                                        let tip = review_tip.clone();
-                                        cx.new(move |_| {
-                                            crate::ui_helpers::GittyTooltip::new(tip, None)
-                                        })
-                                        .into()
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.switch_changes_scope(
-                                                ChangesScope::BranchReview,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(review_tab_label)
+                    .gap(px(4.0))
+                    .child(seg);
+
+                if has_snap_tab {
+                    bar = bar.child(
+                        icon_button(
+                            "scope-snapshot-clear",
+                            icons::CLOSE,
+                            false,
+                            "Clear Review Snapshot",
+                            None,
+                            &theme,
+                        )
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_review_snapshot(cx);
+                                cx.stop_propagation();
                             }),
-                    )
-                    .into_any_element()
-            });
+                        ),
+                    );
+                }
+
+                Some(bar.into_any_element())
+            } else {
+                None
+            };
+
+        if self.is_snapshot_review_mode() {
+            let mut sidebar = div()
+                .w(px(self.sidebar_width))
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme.panel_bg)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(sidebar_tabs);
+            if let Some(b) = merge_banner {
+                sidebar = sidebar.child(b);
+            }
+            if let Some(s) = scope_bar {
+                sidebar = sidebar.child(s);
+            }
+            return sidebar
+                .child(self.render_snapshot_review_sidebar_body(cx))
+                .into_any_element();
+        }
 
         if self.is_branch_review_mode() {
             let mut sidebar = div()
@@ -7549,7 +8058,7 @@ impl JetDiffApp {
             if let Some(b) = merge_banner {
                 sidebar = sidebar.child(b);
             }
-            if let Some(s) = wt_scope_bar {
+            if let Some(s) = scope_bar {
                 sidebar = sidebar.child(s);
             }
             return sidebar
@@ -7687,6 +8196,32 @@ impl JetDiffApp {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
+                    .child(
+                        icon_button(
+                            "sidebar-pin-snapshot",
+                            icons::PIN,
+                            self.review_snapshot.is_some(),
+                            if self.review_snapshot.is_some() {
+                                "Update Review Snapshot to Current State"
+                            } else {
+                                "Pin Baseline Snapshot (review only subsequent edits)"
+                            },
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.capture_review_snapshot_async(
+                                    SnapshotOrigin::ManualPin,
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
                     .child(
                         icon_button(
                             "sidebar-stash-quick",
@@ -8672,7 +9207,7 @@ impl JetDiffApp {
         if let Some(b) = merge_banner {
             sidebar = sidebar.child(b);
         }
-        if let Some(s) = wt_scope_bar {
+        if let Some(s) = scope_bar {
             sidebar = sidebar.child(s);
         }
         sidebar
@@ -9569,7 +10104,8 @@ impl JetDiffApp {
                     });
                 }
             }),
-            on_toggle_hunk_commit: if self.is_branch_review_mode() {
+            on_toggle_hunk_commit: if self.is_branch_review_mode() || self.is_snapshot_review_mode()
+            {
                 None
             } else {
                 Some(Arc::new({
@@ -9794,7 +10330,12 @@ impl JetDiffApp {
             }),
         });
 
-        let diff_left_label_owned = if self.is_branch_review_mode() {
+        let diff_left_label_owned = if self.is_snapshot_review_mode() {
+            self.review_snapshot
+                .as_ref()
+                .map(ReviewSnapshot::diff_left_label)
+                .unwrap_or_else(|| "Snapshot".to_string())
+        } else if self.is_branch_review_mode() {
             format!(
                 "{} (base)",
                 self.branch_review_base_branch
@@ -9804,7 +10345,29 @@ impl JetDiffApp {
         } else {
             "HEAD".to_string()
         };
-        let diff_header_subtitle = if self.is_branch_review_mode() {
+        let diff_header_subtitle = if self.is_snapshot_review_mode() {
+            let snap_sub = self
+                .review_snapshot
+                .as_ref()
+                .map(ReviewSnapshot::diff_subtitle);
+            let repo_sub = self
+                .selected_file_path
+                .as_deref()
+                .map(split_file_key)
+                .and_then(|(repo_rel, _)| {
+                    if repo_rel.is_empty() {
+                        None
+                    } else {
+                        Some(repo_rel.to_string())
+                    }
+                });
+            match (repo_sub, snap_sub) {
+                (Some(r), Some(s)) => Some(format!("{r} · {s}")),
+                (None, Some(s)) => Some(s),
+                (Some(r), None) => Some(r),
+                (None, None) => None,
+            }
+        } else if self.is_branch_review_mode() {
             self.branch_review_base_branch
                 .as_ref()
                 .map(|b| format!("vs {b}"))
@@ -12196,7 +12759,10 @@ impl Render for JetDiffApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &RollbackSelected, _, cx| {
-                if this.active_view == ActiveView::Commit {
+                if this.active_view == ActiveView::Commit
+                    && !this.is_branch_review_mode()
+                    && !this.is_snapshot_review_mode()
+                {
                     this.request_rollback_selected(cx);
                 }
             }))
@@ -12216,7 +12782,9 @@ impl Render for JetDiffApp {
                     && this.review_input.focus_handle(cx).is_focused(window)
                 {
                     this.save_review_draft(window, cx);
-                } else if this.active_view == ActiveView::Commit && !this.is_branch_review_mode()
+                } else if this.active_view == ActiveView::Commit
+                    && !this.is_branch_review_mode()
+                    && !this.is_snapshot_review_mode()
                 {
                     this.trigger_commit(false, window, cx);
                 }
@@ -13454,18 +14022,50 @@ impl JetDiffApp {
                     ),
             )
             .child(
-                icon_button(
-                    "wt-rev-refresh",
-                    icons::REFRESH,
-                    false,
-                    "Refresh Worktree Diff",
-                    Some(crate::ui_helpers::platform_shortcut("⌘R", "Ctrl+R")),
-                    &theme,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.refresh_repo_async(true, cx)),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        icon_button(
+                            "wt-rev-pin-snapshot",
+                            icons::PIN,
+                            self.review_snapshot.is_some(),
+                            if self.review_snapshot.is_some() {
+                                "Update Review Snapshot to Current State"
+                            } else {
+                                "Pin Baseline Snapshot (review only subsequent edits)"
+                            },
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.capture_review_snapshot_async(
+                                    SnapshotOrigin::ManualPin,
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "wt-rev-refresh",
+                            icons::REFRESH,
+                            false,
+                            "Refresh Worktree Diff",
+                            Some(crate::ui_helpers::platform_shortcut("⌘R", "Ctrl+R")),
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.refresh_repo_async(true, cx)),
+                        ),
+                    ),
             );
 
         // Flatten review tree rows
@@ -13905,6 +14505,592 @@ impl JetDiffApp {
             .child(toolbar)
             .child(tree_area)
             .child(footer)
+            .into_any_element()
+    }
+
+    fn render_snapshot_review_sidebar_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let entity = cx.entity().clone();
+        let Some(snap) = self.review_snapshot.as_ref() else {
+            return div().flex_1().into_any_element();
+        };
+
+        let time_label = snap.time_label.clone();
+
+        let view_switch = div()
+            .h(px(26.0))
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(if theme.is_dark {
+                theme.editor_bg
+            } else {
+                gpui::rgb(0xe8ebf2).into()
+            })
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                icon_button(
+                    "snap-rev-mode-tree",
+                    icons::TREE,
+                    self.tree_view_mode,
+                    "Tree View",
+                    None,
+                    &theme,
+                )
+                .h(px(20.0))
+                .w(px(24.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tree_view_mode = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(
+                    "snap-rev-mode-list",
+                    icons::LIST,
+                    !self.tree_view_mode,
+                    "Flat List",
+                    None,
+                    &theme,
+                )
+                .h(px(20.0))
+                .w(px(24.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tree_view_mode = false;
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let toolbar = div()
+            .h(px(metrics::SUB_TOOLBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.toolbar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(view_switch)
+                    .child(
+                        icon_button(
+                            "snap-rev-expand",
+                            icons::EXPAND_ALL,
+                            false,
+                            "Expand All Folders",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.collapsed_dirs.clear();
+                                this.collapsed_repos.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "snap-rev-collapse",
+                            icons::COLLAPSE_ALL,
+                            false,
+                            "Collapse All Folders",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(s) = &this.review_snapshot {
+                                    for (rel, tree) in &s.repo_trees_ui {
+                                        let mut keys = Vec::new();
+                                        collect_dir_keys(tree, &mut keys);
+                                        for k in keys {
+                                            this.collapsed_dirs.insert(make_file_key(rel, &k));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        icon_button(
+                            "snap-rev-repin",
+                            icons::PIN,
+                            true,
+                            "Pin Current Working Tree as New Baseline",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.capture_review_snapshot_async(
+                                    SnapshotOrigin::ManualPin,
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "snap-rev-refresh",
+                            icons::REFRESH,
+                            false,
+                            "Refresh Snapshot Diff",
+                            Some(crate::ui_helpers::platform_shortcut("⌘R", "Ctrl+R")),
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.refresh_repo_async(true, cx)),
+                        ),
+                    ),
+            );
+
+        enum SnapRow {
+            Repo {
+                rel_path: String,
+                name: String,
+                count: usize,
+                collapsed: bool,
+            },
+            Dir {
+                name: String,
+                full_path: String,
+                file_count: usize,
+                depth: usize,
+                collapsed: bool,
+            },
+            File {
+                file_key: String,
+                display_name: String,
+                file: ChangedFile,
+                depth: usize,
+            },
+        }
+
+        fn flatten_snap_nodes(
+            repo_rel: &str,
+            nodes: &[FileTreeNode],
+            depth: usize,
+            collapsed: &HashSet<String>,
+            out: &mut Vec<SnapRow>,
+        ) {
+            for node in nodes {
+                match node {
+                    FileTreeNode::Directory {
+                        name,
+                        full_path,
+                        children,
+                        file_count,
+                    } => {
+                        let dir_key = make_file_key(repo_rel, full_path);
+                        let is_col = collapsed.contains(&dir_key);
+                        out.push(SnapRow::Dir {
+                            name: name.clone(),
+                            full_path: dir_key,
+                            file_count: *file_count,
+                            depth,
+                            collapsed: is_col,
+                        });
+                        if !is_col {
+                            flatten_snap_nodes(repo_rel, children, depth + 1, collapsed, out);
+                        }
+                    }
+                    FileTreeNode::File { name, file } => {
+                        out.push(SnapRow::File {
+                            file_key: make_file_key(repo_rel, &file.path),
+                            display_name: name.clone(),
+                            file: file.clone(),
+                            depth,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut rows: Vec<SnapRow> = Vec::new();
+        let multi_repo_mode = self.sub_repos.len() > 1;
+        if !multi_repo_mode {
+            if self.tree_view_mode {
+                if let Some(tree) = snap.repo_trees_ui.get("") {
+                    flatten_snap_nodes("", tree, 0, &self.collapsed_dirs, &mut rows);
+                }
+            } else if let Some(files) = snap.repo_files.get("") {
+                for f in files {
+                    rows.push(SnapRow::File {
+                        file_key: f.path.clone(),
+                        display_name: f.path.clone(),
+                        file: f.clone(),
+                        depth: 0,
+                    });
+                }
+            }
+        } else {
+            for sr in &self.sub_repos {
+                let files = snap
+                    .repo_files
+                    .get(&sr.rel_path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if files.is_empty() {
+                    continue;
+                }
+                let is_col = self.collapsed_repos.contains(&sr.rel_path);
+                rows.push(SnapRow::Repo {
+                    rel_path: sr.rel_path.clone(),
+                    name: sr.name.clone(),
+                    count: files.len(),
+                    collapsed: is_col,
+                });
+                if !is_col {
+                    if self.tree_view_mode {
+                        if let Some(tree) = snap.repo_trees_ui.get(&sr.rel_path) {
+                            flatten_snap_nodes(
+                                &sr.rel_path,
+                                tree,
+                                1,
+                                &self.collapsed_dirs,
+                                &mut rows,
+                            );
+                        }
+                    } else {
+                        for f in files {
+                            rows.push(SnapRow::File {
+                                file_key: make_file_key(&sr.rel_path, &f.path),
+                                display_name: f.path.clone(),
+                                file: f.clone(),
+                                depth: 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut file_review_counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for c in &self.review_comments {
+            if c.status != ReviewStatus::Updated {
+                let entry = file_review_counts.entry(c.file_path.clone()).or_insert((0, 0));
+                entry.1 += 1;
+                if c.status == ReviewStatus::Pending {
+                    entry.0 += 1;
+                }
+            }
+        }
+        let file_review_counts = Arc::new(file_review_counts);
+        let selected_path = self.selected_file_path.clone();
+
+        let tree_area: AnyElement = if rows.is_empty() {
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(
+                    svg()
+                        .data(icons::PIN)
+                        .size(px(18.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(format!("No changes since {time_label}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child("New edits from you or your AI agent will appear here automatically."),
+                )
+                .into_any_element()
+        } else {
+            let rows_arc = Arc::new(rows);
+            let row_count = rows_arc.len();
+            let list = uniform_list("snapshot-review-tree-list", row_count, move |range, _, _| {
+                range
+                    .map(|idx| match &rows_arc[idx] {
+                        SnapRow::Repo {
+                            rel_path,
+                            name,
+                            count,
+                            collapsed,
+                        } => {
+                            let rp = rel_path.clone();
+                            let e_repo = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let r = rp.clone();
+                                            e_repo.update(cx, |this, cx| {
+                                                if !this.collapsed_repos.remove(&r) {
+                                                    this.collapsed_repos.insert(r);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tree_chevron(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(count.to_string()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        SnapRow::Dir {
+                            name,
+                            full_path,
+                            file_count,
+                            depth,
+                            collapsed,
+                        } => {
+                            let indent = 6.0 + *depth as f32 * 13.0;
+                            let dir_key = full_path.clone();
+                            let e_dir = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let dk = dir_key.clone();
+                                            e_dir.update(cx, |this, cx| {
+                                                if !this.collapsed_dirs.remove(&dk) {
+                                                    this.collapsed_dirs.insert(dk);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tree_chevron(*collapsed, &theme))
+                                        .child(folder_icon(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_secondary)
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(file_count.to_string()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        SnapRow::File {
+                            file_key,
+                            display_name,
+                            file,
+                            depth,
+                        } => {
+                            let indent = 6.0 + *depth as f32 * 13.0 + 10.0;
+                            let is_sel = selected_path.as_deref() == Some(file_key.as_str());
+                            let status_color = file_status_color(file.status, &theme);
+                            let key_sel = file_key.clone();
+                            let e_sel = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_sel {
+                                            theme.list_selected
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if is_sel {
+                                                theme.list_selected
+                                            } else {
+                                                theme.list_hover
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let ks = key_sel.clone();
+                                            e_sel.update(cx, |this, cx| {
+                                                this.select_commit_file_key(ks, cx);
+                                            });
+                                        })
+                                        .child(file_type_icon(&file.path, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(13.0))
+                                                .text_color(if is_sel {
+                                                    theme.text_bright
+                                                } else {
+                                                    status_color
+                                                })
+                                                .child(display_name.clone()),
+                                        )
+                                        .when_some(
+                                            file_review_counts.get(file_key.as_str()).copied(),
+                                            |el, (pending_n, active_n)| {
+                                                let has_pending = pending_n > 0;
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(4.5))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(if has_pending {
+                                                            theme.border_focus.opacity(0.18)
+                                                        } else {
+                                                            theme.surface_elevated
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(2.5))
+                                                        .child(
+                                                            svg()
+                                                                .data(icons::SPARKLES)
+                                                                .size(px(10.5))
+                                                                .text_color(if has_pending {
+                                                                    theme.border_focus
+                                                                } else {
+                                                                    theme.text_muted
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if has_pending {
+                                                                    theme.border_focus
+                                                                } else {
+                                                                    theme.text_muted
+                                                                })
+                                                                .child(active_n.to_string()),
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(status_color)
+                                                .child(file.status.short_label()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .collect()
+            })
+            .track_scroll(&self.file_tree_scroll)
+            .size_full();
+
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .py(px(4.0))
+                .child(list)
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(tree_area)
             .into_any_element()
     }
 
@@ -14816,6 +16002,14 @@ impl JetDiffApp {
         if self.review_loaded_branch.as_ref() == Some(&key) {
             return;
         }
+        // Clear any pinned incremental snapshot when switching branches in the same repo.
+        if self.review_loaded_branch.is_some() && self.review_snapshot.is_some() {
+            self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+            self.review_snapshot = None;
+            if self.changes_scope == ChangesScope::Snapshot {
+                self.changes_scope = ChangesScope::Working;
+            }
+        }
         self.review_comments = load_reviews(&root, &branch);
         self.review_loaded_branch = Some(key);
         self.review_draft = None;
@@ -15082,11 +16276,19 @@ impl JetDiffApp {
         self.persist_reviews();
 
         let noun = if count == 1 { "note" } else { "notes" };
+        let banner_prefix = format!("Copied {count} AI review {noun}");
         self.status_banner = Some(StatusBanner {
             is_error: false,
-            message: format!("Copied {count} AI review {noun} to clipboard"),
+            message: format!("{banner_prefix} to clipboard"),
         });
-        cx.notify();
+        // Automatically pin a baseline snapshot so subsequent AI agent edits can be reviewed
+        // incrementally via the `Since <HH:MM>` scope pill.
+        self.capture_review_snapshot_async(
+            SnapshotOrigin::CopiedNotes,
+            false,
+            Some(banner_prefix),
+            cx,
+        );
     }
 
     fn jump_to_review_comment(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -15096,6 +16298,27 @@ impl JetDiffApp {
         self.active_view = ActiveView::Commit;
         self.sidebar_tab = CommitSidebarTab::Changes;
         self.review_popover_open = false;
+
+        // If the target file isn't present in the currently active scope (e.g. Snapshot mode only
+        // shows post-snapshot deltas), switch to the scope containing the file so its diff loads.
+        let active_keys = self.ordered_commit_file_keys();
+        if !active_keys.iter().any(|k| k == &comment.file_path) {
+            if self
+                .all_changed_file_keys()
+                .iter()
+                .any(|k| k == &comment.file_path)
+            {
+                self.changes_scope = ChangesScope::Working;
+                self.changes_scope_user_pinned = true;
+            } else if self
+                .branch_review_files
+                .iter()
+                .any(|f| f.path == comment.file_path)
+            {
+                self.changes_scope = ChangesScope::BranchReview;
+                self.changes_scope_user_pinned = true;
+            }
+        }
 
         let target_line = comment.anchor.start_line();
         if self.selected_file_path.as_deref() != Some(comment.file_path.as_str()) {
