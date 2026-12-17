@@ -2,6 +2,38 @@
 
 All notable changes to **Gitty** are documented in this file (English & 简体中文).
 
+## [v0.1.0]
+
+### English
+#### New Features
+- **JetBrains-Style 3-Way Merge Conflict Resolver**: Clicking any conflicted file (`!`) or the sidebar `Resolve` banner opens a synchronized 3-column merge view (`Local | Result | Incoming`) with directional gutter controls (`»`, `«`, `×`) and syntax highlighting.
+  - One-click toolbar icons let you apply all non-conflicting changes (`»|«`), all non-conflicting left (`»`) or right (`«`) changes, step between conflicts with `F7` / `⇧F7`, or inspect the raw conflict diff (`◫`).
+  - Clicking `»` then `«` (or `«` then `»`) on a conflict combines both sides in click order; `✦` in the top toolbar resolves remaining conflicts concurrently via your configured AI backend.
+  - The center `Result` pane is always directly editable in-place (caret placement, drag selection, CJK/IME input, and unified `⌘Z` / `⌘⇧Z` undo/redo across both typing and gutter actions), and both `Local` and `Incoming` panes support drag-select and `⌘C` copy.
+  - Full coverage for Delete/Modify conflicts (`Accept Deletion`), Binary file conflicts (`Keep Local` / `Keep Incoming`), and auto-advancing to the next conflicted file on `Apply`.
+- **Incremental Baseline Snapshot Review (`Pin` / Diff Since Last Copy)**: Pin the current working tree at any time to review only newly introduced changes since your last AI review round.
+  - Automatically captures a lightweight Git tree snapshot when clicking `Copy` in `AI Review Notes`, or manually via the `Pin` icon in the sidebar toolbar.
+  - Switch seamlessly between `Uncommitted`, `All vs <base>`, and `Since HH:MM` in the scope bar (with `×` to clear), and revert individual hunks back to the pinned snapshot with one click.
+- **Post-Upgrade Release Notes Modal**: After upgrading Gitty, a clean bilingual release notes popup highlights what is new on first launch; click the version badge (`v0.1.0`) in the top-right titlebar anytime to reopen it.
+
+#### Improvements
+- **Expanded Merge State Detection**: Sidebar conflict banners and `Abort Merge` now handle merge, rebase, cherry-pick, and squash conflict states reliably.
+
+### 简体中文
+#### 新增功能
+- **JetBrains 风格三栏合并冲突解决器（3-Way Merge）**：在左侧文件树点击任意冲突文件（`!`）或侧栏 `Resolve` 按钮，即可进入 `Local | Result | Incoming` 同步三栏合并视图，支持两侧方向箭头（`»`、`«`、`×`）与完整语法高亮。
+  - 顶部极简图标栏提供一键应用全部非冲突改动（`»|«`）、仅应用左侧（`»`）或右侧（`«`）非冲突改动、`F7` / `⇧F7` 冲突跳转，以及 `◫` 切换查看原始冲突 Diff。
+  - 冲突区块支持按点击顺序叠加保留双方改动（先点 `»` 再点 `«` 为左+右，反之右+左）；点击顶部 `✦` 可并发调用已配置的 AI 一次性解决剩余冲突。
+  - 中间 `Result` 栏常驻支持原地直接编辑（点击定位光标、拖选、中英文 IME 输入法，且与侧边按钮/AI 操作共用统一 `⌘Z` / `⌘⇧Z` 撤销重做栈）；左右参考栏均支持拖选、双击选词、三击选行与 `⌘C` 复制。
+  - 完整支持删除/修改冲突（`Accept Deletion`）、二进制文件冲突（二选一保留）以及点击 `Apply` 保存暂存后自动跳转下一个冲突文件。
+- **「本轮改动」增量回审（`Pin` / 基线快照对比）**：可随时锚定当前工作区基线，只看 AI 或你新一轮新增的改动，告别在海量未提交文件中反复找变化。
+  - 在 `AI Review Notes` 点击 `Copy` 时自动拍下轻量级 Git Tree 快照，也可点击左侧工具栏 `Pin` 图钉图标手动打点。
+  - 在顶部范围栏一键切换 `Uncommitted` / `vs <base>` / `Since HH:MM`（右侧 `×` 可随时清除快照），并支持单 Hunk 一键回滚至快照基线。
+- **升级后更新日志弹窗**：升级新版本首次打开时自动展示本次更新的双语功能亮点，平时点击右上角版本号（`v0.1.0`）也可随时查看。
+
+#### 体验优化
+- **冲突状态检测增强**：侧边栏冲突横幅与 `Abort Merge` 现已全面适配 Merge、Rebase、Cherry-pick 与 Squash 冲突场景。
+
 ## [v0.0.9]
 
 ### English
