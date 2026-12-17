@@ -104,6 +104,8 @@ pub const TAG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 
 pub const CHERRY_PICK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.2" cy="11.2" r="2.2"/><circle cx="11" cy="10.4" r="2.2"/><path d="M5.6 9C6.2 6.2 7.8 4.4 9.8 2.8"/><path d="M10.6 8.2C10.3 6.2 9.8 4.6 9.8 2.8"/><path d="M9.8 2.8c1.5.1 2.7.8 3.4 1.8"/></svg>"##;
 
+pub const SPINNER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8" cy="8" r="5.5" stroke-opacity="0.22"/><path d="M8 2.5A5.5 5.5 0 0 1 13.5 8"/></svg>"##;
+
 // ─── File Tree Folder & File-Type Icons (16x16 JetBrains style) ──────────────
 
 pub const FOLDER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3.1l1.4 1.5h5.1A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8z"/></svg>"##;

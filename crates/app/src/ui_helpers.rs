@@ -1,8 +1,10 @@
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Div, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
-    SharedString, Stateful, TextRun, Window, div, prelude::*, px, svg,
+    Animation, AnimationExt, AnyElement, Context, Div, ElementId, Font, FontFallbacks,
+    FontFeatures, FontStyle, FontWeight, Hsla, SharedString, Stateful, TextRun, Transformation,
+    Window, div, percentage, prelude::*, px, svg,
 };
 use jetdiff_diff_engine::WordHighlight;
 use jetdiff_git_core::{CheckState, FileStatus, RefKind};
@@ -45,6 +47,21 @@ pub const fn platform_shortcut(macos: &'static str, other: &'static str) -> &'st
     } else {
         other
     }
+}
+
+/// Smooth rotating loading spinner SVG for in-progress buttons and states.
+pub fn spinner_icon(id: impl Into<ElementId>, size: f32, color: Hsla) -> AnyElement {
+    svg()
+        .data(jetdiff_theme::icons::SPINNER)
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(850)).repeat(),
+            |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
 }
 
 pub fn file_status_color(status: FileStatus, theme: &JetBrainsDarkTheme) -> Hsla {

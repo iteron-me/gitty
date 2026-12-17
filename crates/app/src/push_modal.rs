@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::ScrollHandle;
@@ -15,12 +16,12 @@ pub(crate) struct PushRepoItem {
     pub inspect_error: Option<String>,
     pub selected_remote: Option<String>,
     pub target_branch: String,
-    pub set_upstream: bool,
-    pub set_upstream_user_overridden: bool,
     pub checked: bool,
 }
 
 pub(crate) struct PushModalState {
+    pub modal_gen: u64,
+    pub initial_loading: bool,
     pub repos: Vec<PushRepoItem>,
     pub active_index: usize,
     pub pushing: bool,
@@ -35,19 +36,7 @@ pub(crate) struct PushOutcomeSummary {
     pub local_branch: String,
     pub remote: String,
     pub target_branch: String,
-    pub set_upstream: bool,
-}
-
-/// Default `-u` (`--set-upstream`) checkbox state:
-/// - Automatically checked (`true`) when the current branch has **no upstream yet**.
-/// - Unchecked (`false`) when an upstream already exists (so pushing to a different remote/branch
-///   does not silently overwrite tracking, and pushing to the already-tracked target needs no `-u`).
-pub(crate) fn default_set_upstream(
-    plan: &PushTargetInfo,
-    _selected_remote: Option<&str>,
-    _target_branch: &str,
-) -> bool {
-    plan.upstream_remote.is_none()
+    pub upstream_linked_newly: bool,
 }
 
 /// Returns `true` when the currently selected remote + target branch matches the branch's
@@ -62,6 +51,61 @@ pub(crate) fn matches_existing_upstream(
         && plan.upstream_remote.is_some()
         && plan.upstream_remote.as_deref() == selected_remote
         && plan.upstream_branch.as_deref() == Some(trimmed)
+}
+
+/// Returns `true` when a repository has unpushed commits or is on an unpublished local branch
+/// that should be shown in the Push dialog.
+pub(crate) fn repo_has_pending_push(plan: &PushTargetInfo) -> bool {
+    !plan.is_detached
+        && (!plan.commits.is_empty()
+            || (plan.upstream_remote.is_none()
+                && !plan.target_exists_on_remote
+                && !plan.remotes.is_empty()))
+}
+
+/// Filter inspected repositories down to only those with pending commits / unpublished branches
+/// (or explicitly requested via `preferred_rels`, e.g. from `Commit & Push`).
+/// Falls back to keeping only the root repository when every repository is already up to date.
+pub(crate) fn filter_push_repos(
+    items: Vec<PushRepoItem>,
+    preferred_rels: Option<&HashSet<String>>,
+) -> Vec<PushRepoItem> {
+    if items.len() <= 1 {
+        return items;
+    }
+
+    let mut filtered: Vec<PushRepoItem> = items
+        .iter()
+        .filter(|item| {
+            let is_preferred = preferred_rels.is_some_and(|set| set.contains(&item.repo_rel));
+            let has_pending = item.plan.as_ref().is_some_and(repo_has_pending_push);
+            is_preferred || has_pending
+        })
+        .cloned()
+        .collect();
+
+    if filtered.is_empty() {
+        if let Some(root) = items.into_iter().find(|item| item.is_root) {
+            return vec![root];
+        }
+        return Vec::new();
+    }
+
+    let has_preferred = preferred_rels.is_some_and(|set| {
+        filtered
+            .iter()
+            .any(|item| set.contains(&item.repo_rel))
+    });
+    let only_one = filtered.len() == 1;
+    for item in &mut filtered {
+        item.checked = if only_one || !has_preferred {
+            true
+        } else {
+            preferred_rels.is_some_and(|set| set.contains(&item.repo_rel))
+        };
+    }
+
+    filtered
 }
 
 /// Validate whether a single repository entry is ready to be pushed.
@@ -103,7 +147,7 @@ pub(crate) fn format_push_success_banner(outcomes: &[PushOutcomeSummary]) -> Str
     }
     if outcomes.len() == 1 {
         let o = &outcomes[0];
-        let upstream_note = if o.set_upstream {
+        let upstream_note = if o.upstream_linked_newly {
             " (upstream set)"
         } else {
             ""
@@ -122,13 +166,7 @@ pub(crate) fn format_push_success_banner(outcomes: &[PushOutcomeSummary]) -> Str
     } else {
         let parts: Vec<String> = outcomes
             .iter()
-            .map(|o| {
-                if o.set_upstream {
-                    format!("{}: {}/{} (-u)", o.repo_name, o.remote, o.target_branch)
-                } else {
-                    format!("{}: {}/{}", o.repo_name, o.remote, o.target_branch)
-                }
-            })
+            .map(|o| format!("{}: {}/{}", o.repo_name, o.remote, o.target_branch))
             .collect();
         format!("Pushed {} repos ({})", outcomes.len(), parts.join(", "))
     }
@@ -137,8 +175,22 @@ pub(crate) fn format_push_success_banner(outcomes: &[PushOutcomeSummary]) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jetdiff_git_core::PushCommitSummary;
 
-    fn sample_plan(upstream_remote: Option<&str>, upstream_branch: Option<&str>) -> PushTargetInfo {
+    fn sample_plan(
+        upstream_remote: Option<&str>,
+        upstream_branch: Option<&str>,
+        commits_count: usize,
+    ) -> PushTargetInfo {
+        let commits = (0..commits_count)
+            .map(|i| PushCommitSummary {
+                hash: format!("deadbeef{i:032}"),
+                short_hash: format!("deadb{i:02}"),
+                subject: format!("commit {i}"),
+                author: "Tester".to_string(),
+                relative_time: "1m ago".to_string(),
+            })
+            .collect();
         PushTargetInfo {
             local_branch: "feat/push".to_string(),
             is_detached: false,
@@ -148,45 +200,83 @@ mod tests {
             selected_remote: Some("origin".to_string()),
             target_branch: "feat/push".to_string(),
             target_exists_on_remote: upstream_remote.is_some(),
-            commits: Vec::new(),
+            commits,
         }
     }
 
-    fn sample_item(plan: Option<PushTargetInfo>) -> PushRepoItem {
+    fn sample_item(
+        repo_rel: &str,
+        repo_name: &str,
+        is_root: bool,
+        plan: Option<PushTargetInfo>,
+    ) -> PushRepoItem {
         let selected_remote = plan.as_ref().and_then(|p| p.selected_remote.clone());
         let target_branch = plan
             .as_ref()
             .map(|p| p.target_branch.clone())
             .unwrap_or_default();
         PushRepoItem {
-            repo_rel: String::new(),
-            repo_name: "gitty".to_string(),
-            repo_root: PathBuf::from("/tmp/gitty"),
-            is_root: true,
+            repo_rel: repo_rel.to_string(),
+            repo_name: repo_name.to_string(),
+            repo_root: PathBuf::from(format!("/tmp/{repo_name}")),
+            is_root,
             loading: false,
             inspect_gen: 1,
             plan,
             inspect_error: None,
             selected_remote,
             target_branch,
-            set_upstream: true,
-            set_upstream_user_overridden: false,
             checked: true,
         }
     }
 
     #[test]
-    fn test_default_set_upstream_auto_checked_only_without_upstream() {
-        let no_up = sample_plan(None, None);
-        assert!(default_set_upstream(&no_up, Some("origin"), "feat/push"));
+    fn test_filter_push_repos_hides_unchanged_subrepos() {
+        let clean_sub = sample_item(
+            "libs/clean",
+            "clean",
+            false,
+            Some(sample_plan(Some("origin"), Some("main"), 0)),
+        );
+        let mut detached_sub_plan = sample_plan(None, None, 0);
+        detached_sub_plan.is_detached = true;
+        let detached_sub = sample_item("libs/detached", "detached", false, Some(detached_sub_plan));
+        let dirty_sub = sample_item(
+            "libs/dirty",
+            "dirty",
+            false,
+            Some(sample_plan(Some("origin"), Some("main"), 2)),
+        );
+        let root_new_branch = sample_item("", "root", true, Some(sample_plan(None, None, 1)));
 
-        let has_up = sample_plan(Some("origin"), Some("feat/push"));
-        assert!(!default_set_upstream(&has_up, Some("origin"), "feat/push"));
-        assert!(!default_set_upstream(
-            &has_up,
-            Some("upstream"),
-            "other-branch"
-        ));
+        let filtered = filter_push_repos(
+            vec![
+                clean_sub.clone(),
+                detached_sub.clone(),
+                dirty_sub,
+                root_new_branch,
+            ],
+            None,
+        );
+        let names: Vec<&str> = filtered.iter().map(|r| r.repo_name.as_str()).collect();
+        assert_eq!(names, vec!["dirty", "root"]);
+        assert!(filtered.iter().all(|r| r.checked));
+
+        // When all repos are up to date, fall back to only the root repo.
+        let clean_root = sample_item(
+            "",
+            "root",
+            true,
+            Some(sample_plan(Some("origin"), Some("main"), 0)),
+        );
+        let fallback = filter_push_repos(vec![clean_sub, detached_sub, clean_root], None);
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].is_root);
+    }
+
+    #[test]
+    fn test_matches_existing_upstream_checks_remote_and_branch() {
+        let has_up = sample_plan(Some("origin"), Some("feat/push"), 1);
         assert!(matches_existing_upstream(
             &has_up,
             Some("origin"),
@@ -197,28 +287,33 @@ mod tests {
             Some("upstream"),
             "feat/push"
         ));
+        assert!(!matches_existing_upstream(
+            &has_up,
+            Some("origin"),
+            "other"
+        ));
     }
 
     #[test]
     fn test_validate_repo_push_readiness_edge_cases() {
-        let mut detached_plan = sample_plan(None, None);
+        let mut detached_plan = sample_plan(None, None, 0);
         detached_plan.is_detached = true;
         assert!(
-            validate_repo_push_readiness(&sample_item(Some(detached_plan)))
+            validate_repo_push_readiness(&sample_item("", "gitty", true, Some(detached_plan)))
                 .unwrap_err()
                 .contains("detached")
         );
 
-        let mut no_remote_plan = sample_plan(None, None);
+        let mut no_remote_plan = sample_plan(None, None, 0);
         no_remote_plan.remotes.clear();
         no_remote_plan.selected_remote = None;
         assert!(
-            validate_repo_push_readiness(&sample_item(Some(no_remote_plan)))
+            validate_repo_push_readiness(&sample_item("", "gitty", true, Some(no_remote_plan)))
                 .unwrap_err()
                 .contains("No Git remote")
         );
 
-        let mut empty_target = sample_item(Some(sample_plan(None, None)));
+        let mut empty_target = sample_item("", "gitty", true, Some(sample_plan(None, None, 1)));
         empty_target.target_branch = "   ".to_string();
         assert!(
             validate_repo_push_readiness(&empty_target)
@@ -226,11 +321,11 @@ mod tests {
                 .contains("empty")
         );
 
-        let mut bad_target = sample_item(Some(sample_plan(None, None)));
+        let mut bad_target = sample_item("", "gitty", true, Some(sample_plan(None, None, 1)));
         bad_target.target_branch = "feat..bad".to_string();
         assert!(validate_repo_push_readiness(&bad_target).is_err());
 
-        let valid = sample_item(Some(sample_plan(None, None)));
+        let valid = sample_item("", "gitty", true, Some(sample_plan(None, None, 1)));
         assert!(validate_repo_push_readiness(&valid).is_ok());
     }
 
@@ -242,7 +337,7 @@ mod tests {
             local_branch: "feat/x".to_string(),
             remote: "origin".to_string(),
             target_branch: "feat/x".to_string(),
-            set_upstream: true,
+            upstream_linked_newly: true,
         }]);
         assert_eq!(single_u, "Pushed feat/x → origin/feat/x (upstream set)");
 
@@ -252,7 +347,7 @@ mod tests {
             local_branch: "local".to_string(),
             remote: "origin".to_string(),
             target_branch: "custom".to_string(),
-            set_upstream: false,
+            upstream_linked_newly: false,
         }]);
         assert_eq!(single_renamed, "Pushed local → origin:custom");
 
@@ -263,7 +358,7 @@ mod tests {
                 local_branch: "main".to_string(),
                 remote: "origin".to_string(),
                 target_branch: "main".to_string(),
-                set_upstream: true,
+                upstream_linked_newly: true,
             },
             PushOutcomeSummary {
                 repo_rel: String::new(),
@@ -271,9 +366,9 @@ mod tests {
                 local_branch: "main".to_string(),
                 remote: "origin".to_string(),
                 target_branch: "main".to_string(),
-                set_upstream: false,
+                upstream_linked_newly: false,
             },
         ]);
-        assert_eq!(multi, "Pushed 2 repos (sub: origin/main (-u), root: origin/main)");
+        assert_eq!(multi, "Pushed 2 repos (sub: origin/main, root: origin/main)");
     }
 }

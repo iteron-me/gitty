@@ -68,7 +68,7 @@ use crate::merge_pane::{
     LoadedMerge3, MergeCaret, MergePaneCallbacks, MergePaneProps, render_merge_pane,
 };
 use crate::push_modal::{
-    PushModalState, PushOutcomeSummary, PushRepoItem, default_set_upstream,
+    PushModalState, PushOutcomeSummary, PushRepoItem, filter_push_repos,
     format_push_success_banner, matches_existing_upstream, validate_repo_push_readiness,
 };
 use crate::release_notes::{
@@ -608,6 +608,7 @@ pub struct JetDiffApp {
     commit_input: Entity<TextInput>,
     amend_checked: bool,
     committing: bool,
+    committing_push: bool,
     status_banner: Option<StatusBanner>,
 
     // AI Commit Message Generator & Settings
@@ -890,21 +891,63 @@ impl JetDiffApp {
         subscriptions.push(cx.subscribe_in(
             &log_modal_primary_input,
             window,
-            |this, _, event: &TextInputEvent, window, cx| {
-                if matches!(event, TextInputEvent::Submit) {
-                    this.execute_log_commit_modal(window, cx);
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => this.execute_log_commit_modal(window, cx),
+                TextInputEvent::Escape => {
+                    if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
+                        this.log_commit_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
                 }
+                TextInputEvent::Changed => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
             &log_modal_secondary_input,
             window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => this.execute_log_commit_modal(window, cx),
+                TextInputEvent::Escape => {
+                    if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
+                        this.log_commit_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Changed => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &wt_merge_message_input,
+            window,
             |this, _, event: &TextInputEvent, window, cx| {
-                if matches!(event, TextInputEvent::Submit) {
-                    this.execute_log_commit_modal(window, cx);
+                if matches!(event, TextInputEvent::Escape) {
+                    this.wt_merge_modal = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
                 }
             },
         ));
+        for ai_input in [
+            &ai_cli_model_input,
+            &ai_api_url_input,
+            &ai_api_key_input,
+            &ai_api_model_input,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                ai_input,
+                window,
+                |this, _, event: &TextInputEvent, window, cx| {
+                    if matches!(event, TextInputEvent::Escape) {
+                        this.ai_settings_open = false;
+                        this.ai_generate_after_save = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         subscriptions.push(cx.subscribe_in(
             &push_target_input,
             window,
@@ -1007,21 +1050,31 @@ impl JetDiffApp {
         subscriptions.push(cx.subscribe_in(
             &log_author_input,
             window,
-            |_this, _, event: &TextInputEvent, _window, cx| {
-                if matches!(event, TextInputEvent::Changed) {
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => cx.notify(),
+                TextInputEvent::Escape => {
+                    this.log_open_filter_menu = None;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
+                TextInputEvent::Submit => {}
             },
         ));
 
         subscriptions.push(cx.subscribe_in(
             &log_query_input,
             window,
-            |this, _, event: &TextInputEvent, _window, cx| match event {
+            |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed | TextInputEvent::Submit => {
                     this.load_log_async(cx);
                 }
-                _ => {}
+                TextInputEvent::Escape => {
+                    if this.log_open_filter_menu.is_some() {
+                        this.log_open_filter_menu = None;
+                    }
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
             },
         ));
 
@@ -1210,6 +1263,7 @@ impl JetDiffApp {
             commit_input,
             amend_checked: false,
             committing: false,
+            committing_push: false,
             status_banner: None,
             ai_config,
             ai_detected: DetectedAiBackends::default(),
@@ -3404,7 +3458,7 @@ impl JetDiffApp {
         }
     }
 
-    fn trigger_commit(&mut self, push_after: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_commit(&mut self, push_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.committing {
             return;
         }
@@ -3413,6 +3467,8 @@ impl JetDiffApp {
         };
         let message = self.commit_input.read(cx).text().to_string();
         if message.trim().is_empty() {
+            let fh = self.commit_input.focus_handle(cx);
+            window.focus(&fh, cx);
             self.status_banner = Some(StatusBanner {
                 is_error: true,
                 message: "Please enter a commit message.".to_string(),
@@ -3484,9 +3540,14 @@ impl JetDiffApp {
 
         let amend = self.amend_checked;
         self.committing = true;
+        self.committing_push = push_after;
         self.status_banner = Some(StatusBanner {
             is_error: false,
-            message: "Committing…".to_string(),
+            message: if amend {
+                "Amending commit…".to_string()
+            } else {
+                "Committing…".to_string()
+            },
         });
         cx.notify();
 
@@ -3540,6 +3601,7 @@ impl JetDiffApp {
 
             let _ = this.update(cx, |app, cx| {
                 app.committing = false;
+                app.committing_push = false;
                 if let Some(ed) = &mut app.code_editor {
                     ed.mark_saved();
                 }
@@ -10199,7 +10261,22 @@ impl JetDiffApp {
                             .child(self.render_ai_commit_trigger(cx)),
                     ),
             )
-            .child(
+            .child({
+                let is_committing = self.committing;
+                let commit_busy = is_committing && !self.committing_push;
+                let commit_push_busy = is_committing && self.committing_push;
+                let commit_label = if commit_busy {
+                    if self.amend_checked {
+                        "Amending…"
+                    } else {
+                        "Committing…"
+                    }
+                } else if self.amend_checked {
+                    "Amend"
+                } else {
+                    "Commit"
+                };
+
                 div()
                     .w_full()
                     .flex()
@@ -10213,8 +10290,13 @@ impl JetDiffApp {
                             .px(px(10.0))
                             .rounded(px(8.0))
                             .bg(theme.button_primary)
-                            .hover(|s| s.bg(theme.button_primary_hover))
-                            .cursor_pointer()
+                            .when(!is_committing, |el| {
+                                el.hover(|s| s.bg(theme.button_primary_hover))
+                                    .active(|s| s.opacity(0.84))
+                                    .cursor_pointer()
+                            })
+                            .when(commit_busy, |el| el.opacity(0.88))
+                            .when(commit_push_busy, |el| el.opacity(0.5))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -10222,6 +10304,7 @@ impl JetDiffApp {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(gpui::white())
+                            .whitespace_nowrap()
                             .tooltip(|_, cx| {
                                 cx.new(|_| {
                                     crate::ui_helpers::GittyTooltip::new(
@@ -10237,17 +10320,26 @@ impl JetDiffApp {
                                     this.trigger_commit(false, window, cx);
                                 }),
                             )
-                            .child(if self.amend_checked { "Amend" } else { "Commit" })
-                            .child(
-                                div()
-                                    .px(px(4.5))
-                                    .py(px(0.5))
-                                    .rounded(px(4.0))
-                                    .bg(gpui::rgba(0xffffff24))
-                                    .text_size(px(10.0))
-                                    .text_color(gpui::rgba(0xffffffdc))
-                                    .child(commit_shortcut),
-                            ),
+                            .when(commit_busy, |el| {
+                                el.child(crate::ui_helpers::spinner_icon(
+                                    "commit-btn-spinner",
+                                    13.0,
+                                    gpui::white(),
+                                ))
+                            })
+                            .child(commit_label)
+                            .when(!is_committing, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.5))
+                                        .py(px(0.5))
+                                        .rounded(px(4.0))
+                                        .bg(gpui::rgba(0xffffff24))
+                                        .text_size(px(10.0))
+                                        .text_color(gpui::rgba(0xffffffdc))
+                                        .child(commit_shortcut),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -10256,18 +10348,34 @@ impl JetDiffApp {
                             .h(px(31.0))
                             .px(px(10.0))
                             .rounded(px(8.0))
-                            .bg(theme.button_bg)
+                            .bg(if commit_push_busy {
+                                theme.list_selected
+                            } else {
+                                theme.button_bg
+                            })
                             .border_1()
-                            .border_color(theme.border_strong)
-                            .hover(|s| s.bg(theme.button_hover))
-                            .cursor_pointer()
+                            .border_color(if commit_push_busy {
+                                theme.border_focus.opacity(0.75)
+                            } else {
+                                theme.border_strong
+                            })
+                            .when(!is_committing, |el| {
+                                el.hover(|s| s.bg(theme.button_hover))
+                                    .active(|s| s.bg(theme.list_selected))
+                                    .cursor_pointer()
+                            })
+                            .when(commit_busy, |el| el.opacity(0.5))
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(5.0))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
+                            .text_color(if commit_push_busy {
+                                theme.text_bright
+                            } else {
+                                theme.text_primary
+                            })
                             .whitespace_nowrap()
                             .tooltip(|_, cx| {
                                 cx.new(|_| {
@@ -10284,15 +10392,26 @@ impl JetDiffApp {
                                     this.trigger_commit(true, window, cx);
                                 }),
                             )
-                            .child(
+                            .child(if commit_push_busy {
+                                crate::ui_helpers::spinner_icon(
+                                    "commit-push-btn-spinner",
+                                    13.0,
+                                    theme.git_added,
+                                )
+                            } else {
                                 svg()
                                     .data(icons::PUSH)
                                     .size(px(13.0))
-                                    .text_color(theme.git_added),
-                            )
-                            .child("Commit & Push"),
-                    ),
-            );
+                                    .text_color(theme.git_added)
+                                    .into_any_element()
+                            })
+                            .child(if commit_push_busy {
+                                "Committing…"
+                            } else {
+                                "Commit & Push"
+                            }),
+                    )
+            });
 
         let mut sidebar = div()
             .w(px(self.sidebar_width))
@@ -10860,6 +10979,12 @@ impl JetDiffApp {
         if self.active_view != ActiveView::Commit
             || self.sidebar_tab != CommitSidebarTab::Changes
             || self.push_modal.is_some()
+            || self.confirm_modal.is_some()
+            || self.log_commit_modal.is_some()
+            || self.wt_merge_modal.is_some()
+            || self.release_notes_modal.is_some()
+            || self.ai_settings_open
+            || self.stash_dialog_open
         {
             return;
         }
@@ -17372,44 +17497,10 @@ impl JetDiffApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(14.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_bright)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("log-commit-modal-close")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(theme.list_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
-                                        this.log_commit_modal = None;
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .data(icons::CLOSE)
-                                    .size(px(12.0))
-                                    .text_color(theme.text_muted),
-                            ),
-                    ),
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_bright)
+                    .child(title),
             )
             .child(commit_summary)
             .child(body_el);
@@ -17526,6 +17617,9 @@ impl JetDiffApp {
     // ─── JetBrains-style Push Commits Confirmation Dialog ────────────────────
 
     fn open_push_modal(&mut self, preferred_rels: Option<Vec<String>>, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PUSH_MODAL_GEN: AtomicU64 = AtomicU64::new(1);
+
         let Some(root) = self.repo_root.clone() else {
             return;
         };
@@ -17541,8 +17635,8 @@ impl JetDiffApp {
         self.diff_line_menu = None;
         self.editor_picker_open = false;
 
-        // Build target repository list in bottom-up order (sub-repos first, root repo last).
-        let mut sub_repos: Vec<SubRepoInfo> = if self.sub_repos.len() > 1 {
+        // Build candidate repository list in bottom-up order (sub-repos first, root repo last).
+        let sub_repos: Vec<SubRepoInfo> = if self.sub_repos.len() > 1 {
             let mut list = self.sub_repos.clone();
             list.sort_by(|a, b| {
                 a.is_root
@@ -17577,68 +17671,130 @@ impl JetDiffApp {
             return;
         }
 
-        let is_multi = sub_repos.len() > 1;
-        let has_any_ahead = sub_repos.iter().any(|r| r.ahead > 0);
-        let preferred_set: Option<HashSet<&str>> = preferred_rels
-            .as_ref()
-            .map(|rels| rels.iter().map(String::as_str).collect());
-
-        let mut repos: Vec<PushRepoItem> = sub_repos
-            .drain(..)
-            .map(|sr| {
-                let checked = if !is_multi {
-                    true
-                } else if let Some(pref) = &preferred_set {
-                    pref.contains(sr.rel_path.as_str())
-                } else if has_any_ahead {
-                    sr.ahead > 0
-                } else {
-                    sr.is_root
-                };
-                PushRepoItem {
-                    repo_rel: sr.rel_path,
-                    repo_name: sr.name,
-                    repo_root: sr.root,
-                    is_root: sr.is_root,
-                    loading: true,
-                    inspect_gen: 0,
-                    plan: None,
-                    inspect_error: None,
-                    selected_remote: None,
-                    target_branch: String::new(),
-                    set_upstream: false,
-                    set_upstream_user_overridden: false,
-                    checked,
-                }
-            })
-            .collect();
-
-        // Ensure at least one repo is checked in multi-repo mode.
-        if is_multi && !repos.iter().any(|r| r.checked) {
-            if let Some(root_item) = repos.iter_mut().find(|r| r.is_root) {
-                root_item.checked = true;
-            } else if let Some(first) = repos.first_mut() {
-                first.checked = true;
-            }
-        }
-
-        let active_index = repos.iter().position(|r| r.checked).unwrap_or(0);
-        let repo_count = repos.len();
-
+        let modal_gen = PUSH_MODAL_GEN.fetch_add(1, Ordering::Relaxed);
         self.push_target_input
             .update(cx, |inp, cx| inp.set_text(String::new(), cx));
+
+        if sub_repos.len() == 1 {
+            let sr = sub_repos.into_iter().next().unwrap();
+            let repos = vec![PushRepoItem {
+                repo_rel: sr.rel_path,
+                repo_name: sr.name,
+                repo_root: sr.root,
+                is_root: sr.is_root,
+                loading: true,
+                inspect_gen: 0,
+                plan: None,
+                inspect_error: None,
+                selected_remote: None,
+                target_branch: String::new(),
+                checked: true,
+            }];
+            self.push_modal = Some(PushModalState {
+                modal_gen,
+                initial_loading: false,
+                repos,
+                active_index: 0,
+                pushing: false,
+                error: None,
+                commits_scroll: ScrollHandle::new(),
+            });
+            cx.notify();
+            self.inspect_push_repo_async(0, false, true, cx);
+            return;
+        }
+
+        // Multi-repo workspace: inspect all repos in parallel first so unchanged sub-repos
+        // never appear in the Push dialog.
         self.push_modal = Some(PushModalState {
-            repos,
-            active_index,
+            modal_gen,
+            initial_loading: true,
+            repos: Vec::new(),
+            active_index: 0,
             pushing: false,
             error: None,
             commits_scroll: ScrollHandle::new(),
         });
         cx.notify();
 
-        for idx in 0..repo_count {
-            self.inspect_push_repo_async(idx, false, true, cx);
-        }
+        let preferred_set: Option<HashSet<String>> =
+            preferred_rels.map(|rels| rels.into_iter().collect());
+
+        cx.spawn(async move |this, cx| {
+            let filtered = cx
+                .background_executor()
+                .spawn(async move {
+                    let inspected: Vec<PushRepoItem> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = sub_repos
+                            .into_iter()
+                            .map(|sr| {
+                                scope.spawn(move || {
+                                    let res = inspect_push_plan(&sr.root, None, None);
+                                    match res {
+                                        Ok(plan) => PushRepoItem {
+                                            repo_rel: sr.rel_path,
+                                            repo_name: sr.name,
+                                            repo_root: sr.root,
+                                            is_root: sr.is_root,
+                                            loading: false,
+                                            inspect_gen: 1,
+                                            selected_remote: plan.selected_remote.clone(),
+                                            target_branch: plan.target_branch.clone(),
+                                            plan: Some(plan),
+                                            inspect_error: None,
+                                            checked: true,
+                                        },
+                                        Err(err) => PushRepoItem {
+                                            repo_rel: sr.rel_path,
+                                            repo_name: sr.name,
+                                            repo_root: sr.root,
+                                            is_root: sr.is_root,
+                                            loading: false,
+                                            inspect_gen: 1,
+                                            plan: None,
+                                            inspect_error: Some(err.to_string()),
+                                            selected_remote: None,
+                                            target_branch: String::new(),
+                                            checked: true,
+                                        },
+                                    }
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect()
+                    });
+                    filter_push_repos(inspected, preferred_set.as_ref())
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let sync_input_text: Option<String> = {
+                    let Some(modal) = &mut app.push_modal else {
+                        return;
+                    };
+                    if modal.modal_gen != modal_gen {
+                        return;
+                    }
+                    let active_index = filtered.iter().position(|r| r.checked).unwrap_or(0);
+                    let target_text = filtered
+                        .get(active_index)
+                        .map(|r| r.target_branch.clone());
+                    modal.repos = filtered;
+                    modal.active_index = active_index;
+                    modal.initial_loading = false;
+                    target_text
+                };
+                if let Some(text) = sync_input_text {
+                    app.push_target_input
+                        .update(cx, |inp, cx| inp.set_text(text, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn inspect_push_repo_async(
@@ -17719,21 +17875,9 @@ impl JetDiffApp {
                             if sync_defaults {
                                 item.selected_remote = plan.selected_remote.clone();
                                 item.target_branch = plan.target_branch.clone();
-                                item.set_upstream = default_set_upstream(
-                                    &plan,
-                                    item.selected_remote.as_deref(),
-                                    &item.target_branch,
-                                );
-                                item.set_upstream_user_overridden = false;
                                 if modal.active_index == repo_idx {
                                     sync_input_text = Some(item.target_branch.clone());
                                 }
-                            } else if !item.set_upstream_user_overridden {
-                                item.set_upstream = default_set_upstream(
-                                    &plan,
-                                    item.selected_remote.as_deref(),
-                                    &item.target_branch,
-                                );
                             }
                             item.plan = Some(plan);
                         }
@@ -17770,15 +17914,6 @@ impl JetDiffApp {
             }
             item.target_branch = text;
             modal.error = None;
-            if let Some(plan) = &item.plan
-                && !item.set_upstream_user_overridden
-            {
-                item.set_upstream = default_set_upstream(
-                    plan,
-                    item.selected_remote.as_deref(),
-                    &item.target_branch,
-                );
-            }
             let trimmed = item.target_branch.trim().to_string();
             if trimmed.is_empty() || validate_push_ref_name("target branch", &trimmed).is_err() {
                 item.inspect_gen = item.inspect_gen.wrapping_add(1);
@@ -17821,13 +17956,6 @@ impl JetDiffApp {
             let next_remote = plan.remotes[(cur_pos + 1) % plan.remotes.len()].clone();
             item.selected_remote = Some(next_remote);
             modal.error = None;
-            if !item.set_upstream_user_overridden {
-                item.set_upstream = default_set_upstream(
-                    plan,
-                    item.selected_remote.as_deref(),
-                    &item.target_branch,
-                );
-            }
             idx
         };
         self.inspect_push_repo_async(active_idx, false, false, cx);
@@ -17859,14 +17987,14 @@ impl JetDiffApp {
             local_branch: String,
             remote: String,
             target_branch: String,
-            set_upstream: bool,
+            upstream_linked_newly: bool,
         }
 
         let jobs: Vec<PushJob> = {
             let Some(modal) = &mut self.push_modal else {
                 return;
             };
-            if modal.pushing {
+            if modal.pushing || modal.initial_loading {
                 return;
             }
             let is_multi = modal.repos.len() > 1;
@@ -17877,8 +18005,10 @@ impl JetDiffApp {
                     .enumerate()
                     .filter_map(|(i, r)| r.checked.then_some(i))
                     .collect()
-            } else {
+            } else if !modal.repos.is_empty() {
                 vec![0]
+            } else {
+                Vec::new()
             };
 
             if target_indices.is_empty() {
@@ -17908,6 +18038,9 @@ impl JetDiffApp {
                 let Some(remote) = item.selected_remote.clone() else {
                     return;
                 };
+                let target_branch = item.target_branch.trim().to_string();
+                let upstream_linked_newly =
+                    !matches_existing_upstream(plan, Some(remote.as_str()), &target_branch);
                 out.push(PushJob {
                     idx,
                     repo_rel: item.repo_rel.clone(),
@@ -17915,8 +18048,8 @@ impl JetDiffApp {
                     repo_root: item.repo_root.clone(),
                     local_branch: plan.local_branch.clone(),
                     remote,
-                    target_branch: item.target_branch.trim().to_string(),
-                    set_upstream: item.set_upstream,
+                    target_branch,
+                    upstream_linked_newly,
                 });
             }
             modal.pushing = true;
@@ -17940,7 +18073,7 @@ impl JetDiffApp {
                             &job.local_branch,
                             &job.remote,
                             &job.target_branch,
-                            job.set_upstream,
+                            true,
                         ) {
                             Ok(_) => {
                                 succeeded_indices.push(job.idx);
@@ -17950,7 +18083,7 @@ impl JetDiffApp {
                                     local_branch: job.local_branch,
                                     remote: job.remote,
                                     target_branch: job.target_branch,
-                                    set_upstream: job.set_upstream,
+                                    upstream_linked_newly: job.upstream_linked_newly,
                                 });
                             }
                             Err(err) => {
@@ -18036,8 +18169,116 @@ impl JetDiffApp {
 
     fn render_push_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.push_modal.as_ref()?;
-        let active = modal.repos.get(modal.active_index)?;
         let theme = self.theme;
+        if modal.initial_loading {
+            let loading_card = div()
+                .id("push-modal-card")
+                .w(px(520.0))
+                .p(px(18.0))
+                .rounded(px(10.0))
+                .bg(theme.surface_elevated)
+                .border_1()
+                .border_color(theme.border_strong)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg()
+                                .data(icons::PUSH)
+                                .size(px(15.0))
+                                .text_color(theme.git_added),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_bright)
+                                .child("Push Commits"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(26.0))
+                        .rounded(px(7.0))
+                        .bg(theme.panel_bg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(crate::ui_helpers::spinner_icon(
+                            "push-modal-init-spinner",
+                            14.0,
+                            theme.border_focus,
+                        ))
+                        .child("Checking repositories for unpushed commits…"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("push-modal-cancel")
+                                .h(px(30.0))
+                                .px(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(theme.button_bg)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(|s| s.bg(theme.button_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.push_modal = None;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Cancel"),
+                        ),
+                );
+            return Some(
+                div()
+                    .id("push-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x00000080))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.push_modal = None;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(loading_card)
+                    .into_any_element(),
+            );
+        }
+        let active = modal.repos.get(modal.active_index)?;
         let is_multi = modal.repos.len() > 1;
         let pushing = modal.pushing;
 
@@ -18350,14 +18591,6 @@ impl JetDiffApp {
             "0 new commits".to_string()
         };
 
-        let upstream_hint = match active.plan.as_ref() {
-            Some(plan) => match (&plan.upstream_remote, &plan.upstream_branch) {
-                (Some(r), Some(b)) => format!("Upstream: {r}/{b}"),
-                _ => "No upstream configured".to_string(),
-            },
-            None => String::new(),
-        };
-
         let commits_list_content: AnyElement = if let Some(plan) = &active.plan
             && !plan.commits.is_empty()
         {
@@ -18466,34 +18699,20 @@ impl JetDiffApp {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_primary)
-                                    .child(commits_header_left),
-                            )
-                            .when(active.loading && active.plan.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("Refreshing…"),
-                                )
-                            }),
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(commits_header_left),
                     )
-                    .when(!upstream_hint.is_empty(), |el| {
+                    .when(active.loading && active.plan.is_some(), |el| {
                         el.child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(theme.text_muted)
-                                .child(upstream_hint),
+                                .child("Refreshing…"),
                         )
                     }),
             )
@@ -18508,110 +18727,10 @@ impl JetDiffApp {
                     .child(commits_list_content),
             );
 
-        // Upstream (-u) checkbox row
-        let upstream_row: Option<AnyElement> = if !is_detached
-            && let Some(remote) = active.selected_remote.as_deref()
-        {
-            let target_disp = if trimmed_target.is_empty() {
-                "<branch>"
-            } else {
-                trimmed_target
-            };
-            let check_state = if active.set_upstream {
-                CheckState::Checked
-            } else {
-                CheckState::Unchecked
-            };
-            let (label, sub_note) = match active.plan.as_ref() {
-                Some(plan) if plan.upstream_remote.is_none() => (
-                    format!("Set upstream (-u) to {remote}/{target_disp}"),
-                    Some("Auto-enabled for new branch".to_string()),
-                ),
-                Some(plan)
-                    if matches_existing_upstream(plan, Some(remote), &active.target_branch) =>
-                {
-                    (
-                        format!("Set upstream (-u) to {remote}/{target_disp}"),
-                        Some("Already tracking".to_string()),
-                    )
-                }
-                Some(plan) => {
-                    let prev = match (&plan.upstream_remote, &plan.upstream_branch) {
-                        (Some(ur), Some(ub)) => Some(format!("Currently {ur}/{ub}")),
-                        _ => None,
-                    };
-                    (
-                        format!("Update upstream (-u) to {remote}/{target_disp}"),
-                        prev,
-                    )
-                }
-                None => (
-                    format!("Set upstream (-u) to {remote}/{target_disp}"),
-                    None,
-                ),
-            };
-            Some(
-                div()
-                    .id("push-modal-set-upstream-toggle")
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .hover(|s| s.bg(theme.list_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(m) = &mut this.push_modal
-                                && !m.pushing
-                                && let Some(item) = m.repos.get_mut(m.active_index)
-                            {
-                                item.set_upstream = !item.set_upstream;
-                                item.set_upstream_user_overridden = true;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(checkbox_visual(check_state, &theme))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_primary)
-                                    .child(label),
-                            )
-                            .when_some(sub_note, |el, note| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child(note),
-                                )
-                            }),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
         let mut card = div()
             .id("push-modal-card")
-            .w(px(560.0))
-            .max_h(px(640.0))
+            .w(px(540.0))
+            .max_h(px(620.0))
             .p(px(18.0))
             .rounded(px(10.0))
             .bg(theme.surface_elevated)
@@ -18627,68 +18746,34 @@ impl JetDiffApp {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(8.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                svg()
-                                    .data(icons::PUSH)
-                                    .size(px(15.0))
-                                    .text_color(theme.git_added),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_bright)
-                                    .child("Push Commits"),
-                            )
-                            .when(!is_multi, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.5))
-                                        .bg(theme.panel_bg)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_secondary)
-                                        .child(active.repo_name.clone()),
-                                )
-                            }),
+                        svg()
+                            .data(icons::PUSH)
+                            .size(px(15.0))
+                            .text_color(theme.git_added),
                     )
                     .child(
                         div()
-                            .id("push-modal-close")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(theme.list_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
-                                        this.push_modal = None;
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .data(icons::CLOSE)
-                                    .size(px(12.0))
-                                    .text_color(theme.text_muted),
-                            ),
-                    ),
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_bright)
+                            .child("Push Commits"),
+                    )
+                    .when(!is_multi, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.5))
+                                .bg(theme.panel_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(active.repo_name.clone()),
+                        )
+                    }),
             );
 
         // Multi-repo tabs strip (only when multiple repos exist)
@@ -18814,10 +18899,6 @@ impl JetDiffApp {
 
         card = card.child(commits_section);
 
-        if let Some(up_row) = upstream_row {
-            card = card.child(up_row);
-        }
-
         if let Some(err) = &modal.error {
             card = card.child(
                 div()
@@ -18848,101 +18929,100 @@ impl JetDiffApp {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
+                .gap(px(8.0))
                 .mt(px(2.0))
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .child("Esc to cancel"),
+                        .id("push-modal-cancel")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(7.0))
+                        .bg(theme.button_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .when(!pushing, |el| {
+                            el.hover(|s| s.bg(theme.button_hover)).cursor_pointer()
+                        })
+                        .when(pushing, |el| el.opacity(0.5))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
+                                    this.push_modal = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child("Cancel"),
                 )
                 .child(
                     div()
+                        .id("push-modal-confirm")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(7.0))
+                        .bg(if can_push {
+                            theme.button_primary
+                        } else {
+                            theme.button_bg
+                        })
+                        .when(can_push, |el| {
+                            el.hover(|s| s.bg(theme.button_primary_hover))
+                                .active(|s| s.opacity(0.84))
+                                .cursor_pointer()
+                        })
+                        .when(!can_push, |el| {
+                            el.border_1()
+                                .border_color(theme.border)
+                                .opacity(if pushing { 0.85 } else { 0.55 })
+                        })
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("push-modal-cancel")
-                                .h(px(30.0))
-                                .px(px(14.0))
-                                .rounded(px(7.0))
-                                .bg(theme.button_bg)
-                                .border_1()
-                                .border_color(theme.border_strong)
-                                .when(!pushing, |el| {
-                                    el.hover(|s| s.bg(theme.button_hover)).cursor_pointer()
-                                })
-                                .when(pushing, |el| el.opacity(0.5))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_primary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        if !this.push_modal.as_ref().is_some_and(|m| m.pushing) {
-                                            this.push_modal = None;
-                                            window.focus(&this.focus_handle, cx);
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child("Cancel"),
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if can_push {
+                            gpui::white()
+                        } else if pushing {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if can_push {
+                                    this.execute_push_modal(cx);
+                                }
+                            }),
                         )
-                        .child(
-                            div()
-                                .id("push-modal-confirm")
-                                .h(px(30.0))
-                                .px(px(14.0))
-                                .rounded(px(7.0))
-                                .bg(if can_push {
-                                    theme.button_primary
-                                } else {
-                                    theme.button_bg
-                                })
-                                .when(can_push, |el| {
-                                    el.hover(|s| s.bg(theme.button_primary_hover))
-                                        .cursor_pointer()
-                                })
-                                .when(!can_push, |el| {
-                                    el.border_1()
-                                        .border_color(theme.border)
-                                        .opacity(0.55)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if can_push {
-                                    gpui::white()
-                                } else {
-                                    theme.text_muted
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if can_push {
-                                            this.execute_push_modal(cx);
-                                        }
-                                    }),
-                                )
-                                .child(push_label)
-                                .when(can_push, |el| {
-                                    el.child(
-                                        div()
-                                            .px(px(4.5))
-                                            .py(px(0.5))
-                                            .rounded(px(4.0))
-                                            .bg(gpui::rgba(0xffffff24))
-                                            .text_size(px(10.0))
-                                            .text_color(gpui::rgba(0xffffffdc))
-                                            .child(confirm_shortcut),
-                                    )
-                                }),
-                        ),
+                        .when(pushing, |el| {
+                            el.child(crate::ui_helpers::spinner_icon(
+                                "push-modal-btn-spinner",
+                                12.5,
+                                theme.border_focus,
+                            ))
+                        })
+                        .child(push_label)
+                        .when(can_push, |el| {
+                            el.child(
+                                div()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(gpui::rgba(0xffffff24))
+                                    .text_size(px(10.0))
+                                    .text_color(gpui::rgba(0xffffffdc))
+                                    .child(confirm_shortcut),
+                            )
+                        }),
                 ),
         );
 
@@ -20090,7 +20170,14 @@ impl Render for JetDiffApp {
                     } else {
                         window.focus(&this.focus_handle, cx);
                     }
-                } else if this.readonly_selection.is_some() || this.log_readonly_selection.is_some()
+                } else if this
+                    .readonly_selection
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty())
+                    || this
+                        .log_readonly_selection
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty())
                 {
                     this.readonly_selection = None;
                     this.log_readonly_selection = None;
@@ -20129,6 +20216,13 @@ impl Render for JetDiffApp {
                     window.focus(&this.focus_handle, cx);
                 } else if this.log_diff_maximized {
                     this.log_diff_maximized = false;
+                } else if this.active_view == ActiveView::Log && this.log_selected_file.is_some() {
+                    this.log_selected_file = None;
+                    this.log_diff_loaded = None;
+                    this.log_diff_maximized = false;
+                    this.log_auto_open_history_file = false;
+                    this.log_blame_lines = None;
+                    this.log_readonly_selection = None;
                 } else if this.diff_maximized {
                     this.diff_maximized = false;
                 }
@@ -20501,12 +20595,11 @@ impl JetDiffApp {
                         cx.stop_propagation();
                     }),
                 )
-                .child(
-                    svg()
-                        .data(icons::SPARKLES)
-                        .size(px(12.0))
-                        .text_color(theme.border_focus),
-                )
+                .child(crate::ui_helpers::spinner_icon(
+                    "ai-commit-spinner",
+                    12.0,
+                    theme.border_focus,
+                ))
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -21026,34 +21119,6 @@ impl JetDiffApp {
                                                 .child(
                                                     svg()
                                                         .data(icons::REFRESH)
-                                                        .size(px(12.5))
-                                                        .text_color(theme.text_muted),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ai-settings-close")
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded(px(5.0))
-                                                .hover(|s| s.bg(theme.button_hover))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.ai_settings_open = false;
-                                                        this.ai_generate_after_save = false;
-                                                        window.focus(&this.focus_handle, cx);
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child(
-                                                    svg()
-                                                        .data(icons::CLOSE)
                                                         .size(px(12.5))
                                                         .text_color(theme.text_muted),
                                                 ),
@@ -23047,33 +23112,6 @@ impl JetDiffApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_bright)
                                     .child(format!("Merge into {target_branch}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("wt-merge-close")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .hover(|s| s.bg(theme.button_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.wt_merge_modal = None;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .data(icons::CLOSE)
-                                    .size(px(12.0))
-                                    .text_color(theme.text_muted),
                             ),
                     ),
             )
