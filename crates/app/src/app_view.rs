@@ -29,6 +29,10 @@ use jetdiff_git_core::{
 use jetdiff_syntax::highlight_file;
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
 
+use crate::ai_commit::{
+    AiCommitConfig, AiProviderKind, CommitDiffTarget, CommitLanguage, DetectedAiBackends,
+    detect_ai_backends, generate_commit_message, load_ai_config, resolve_backend, save_ai_config,
+};
 use crate::code_editor::{
     CodeEditorBuffer, ReadOnlySelection, TextPos, snap_char_boundary, utf8_to_utf16, utf16_to_utf8,
     word_range_at,
@@ -362,6 +366,20 @@ pub struct JetDiffApp {
     committing: bool,
     status_banner: Option<StatusBanner>,
 
+    // AI Commit Message Generator & Settings
+    ai_config: AiCommitConfig,
+    ai_detected: DetectedAiBackends,
+    ai_generating: bool,
+    ai_commit_gen: u64,
+    ai_settings_open: bool,
+    ai_draft_provider: AiProviderKind,
+    ai_draft_language: CommitLanguage,
+    ai_cli_model_input: Entity<TextInput>,
+    ai_api_url_input: Entity<TextInput>,
+    ai_api_key_input: Entity<TextInput>,
+    ai_api_model_input: Entity<TextInput>,
+    ai_generate_after_save: bool,
+
     // Commit Diff State
     diff_loaded: Option<LoadedDiff>,
     diff_loading: bool,
@@ -495,6 +513,18 @@ impl JetDiffApp {
             TextInput::new("Write a review comment for your AI agent…", true, cx)
                 .with_borderless(true)
         });
+        let ai_config = load_ai_config();
+        let ai_draft_provider = ai_config.provider;
+        let ai_draft_language = ai_config.language;
+        let ai_cli_model_input =
+            cx.new(|cx| TextInput::new("Optional (leave blank to use CLI default)", false, cx));
+        let ai_api_url_input = cx.new(|cx| {
+            TextInput::new("https://api.openai.com/v1 or http://127.0.0.1:11434/v1", false, cx)
+        });
+        let ai_api_key_input =
+            cx.new(|cx| TextInput::new("sk-... (optional for local Ollama)", false, cx));
+        let ai_api_model_input =
+            cx.new(|cx| TextInput::new("gpt-4o-mini / deepseek-chat / qwen2.5-coder", false, cx));
 
         let (saved_theme_pref, saved_recent_repos, saved_window_geometry) = load_gitty_config();
         let theme_pref = opts.initial_theme.unwrap_or(saved_theme_pref);
@@ -766,6 +796,18 @@ impl JetDiffApp {
             amend_checked: false,
             committing: false,
             status_banner: None,
+            ai_config,
+            ai_detected: DetectedAiBackends::default(),
+            ai_generating: false,
+            ai_commit_gen: 0,
+            ai_settings_open: false,
+            ai_draft_provider,
+            ai_draft_language,
+            ai_cli_model_input,
+            ai_api_url_input,
+            ai_api_key_input,
+            ai_api_model_input,
+            ai_generate_after_save: false,
             diff_loaded: None,
             diff_loading: false,
             diff_mode: DiffViewMode::SideBySide,
@@ -862,6 +904,9 @@ impl JetDiffApp {
             initial_compare_top_two: opts.compare_top_two,
             _subscriptions: subscriptions,
         };
+
+        // Detect installed local AI CLIs & env keys in background (zero startup block)
+        app.refresh_ai_detection_async(cx);
 
         // Start lightweight background poll loop for IPC & file watcher notifications (zero UI block)
         let watcher_rx_shared = app.watcher_rx.clone();
@@ -3524,6 +3569,10 @@ impl JetDiffApp {
             return;
         }
 
+        if self.forward_text_input_drag_move(ev, cx) {
+            return;
+        }
+
         if !left_down {
             let mut cleared = false;
             if let Some(ed) = &mut self.code_editor
@@ -3542,6 +3591,9 @@ impl JetDiffApp {
                 && sel.dragging
             {
                 sel.dragging = false;
+                cleared = true;
+            }
+            if self.finish_text_input_drags(cx) {
                 cleared = true;
             }
             if cleared {
@@ -3852,17 +3904,49 @@ impl JetDiffApp {
         }
     }
 
-    fn handle_undo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. Focused UI TextInput (Commit message / Search / Log filters)
-        for input in [
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 14] {
+        [
             &self.commit_input,
+            &self.review_input,
             &self.stash_message_input,
             &self.diff_search_input,
             &self.log_search_input,
             &self.log_author_input,
             &self.log_query_input,
             &self.log_path_input,
-        ] {
+            &self.branch_filter_input,
+            &self.branch_new_input,
+            &self.ai_cli_model_input,
+            &self.ai_api_url_input,
+            &self.ai_api_key_input,
+            &self.ai_api_model_input,
+        ]
+    }
+
+    fn forward_text_input_drag_move(&self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        for input in self.all_text_inputs() {
+            if input.read(cx).is_dragging() {
+                input.update(cx, |inp, cx| inp.handle_window_mouse_move(ev, cx));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_text_input_drags(&self, cx: &mut Context<Self>) -> bool {
+        let mut ended = false;
+        for input in self.all_text_inputs() {
+            if input.read(cx).is_dragging() {
+                input.update(cx, |inp, cx| inp.handle_window_mouse_up(cx));
+                ended = true;
+            }
+        }
+        ended
+    }
+
+    fn handle_undo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Focused UI TextInput (Commit message / Review / Search / Log filters / Modals)
+        for input in self.all_text_inputs() {
             if input.focus_handle(cx).is_focused(window) {
                 input.update(cx, |inp, cx| {
                     inp.undo(cx);
@@ -3886,15 +3970,7 @@ impl JetDiffApp {
     }
 
     fn handle_redo_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in [
-            &self.commit_input,
-            &self.stash_message_input,
-            &self.diff_search_input,
-            &self.log_search_input,
-            &self.log_author_input,
-            &self.log_query_input,
-            &self.log_path_input,
-        ] {
+        for input in self.all_text_inputs() {
             if input.focus_handle(cx).is_focused(window) {
                 input.update(cx, |inp, cx| {
                     inp.redo(cx);
@@ -7237,7 +7313,6 @@ impl JetDiffApp {
                                         .rounded(px(6.0))
                                         .bg(theme.toolbar_bg)
                                         .hover(|s| s.bg(theme.list_hover))
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(5.0))
@@ -7323,7 +7398,6 @@ impl JetDiffApp {
                                         .px(px(6.0))
                                         .rounded(px(6.0))
                                         .hover(|s| s.bg(theme.list_hover))
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(5.0))
@@ -7392,7 +7466,6 @@ impl JetDiffApp {
                                         .pr(px(8.0))
                                         .rounded(px(6.0))
                                         .hover(|s| s.bg(theme.list_hover))
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
@@ -7484,7 +7557,6 @@ impl JetDiffApp {
                                                 theme.list_hover
                                             })
                                         })
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
@@ -7816,9 +7888,16 @@ impl JetDiffApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child(commit_scope_summary),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(commit_scope_summary),
+                            )
+                            .child(self.render_ai_commit_trigger(cx)),
                     ),
             )
             .child(
@@ -8092,7 +8171,6 @@ impl JetDiffApp {
                             theme.list_hover
                         })
                     })
-                    .cursor_pointer()
                     .flex()
                     .items_start()
                     .gap(px(5.0))
@@ -8203,7 +8281,6 @@ impl JetDiffApp {
                                                 theme.list_hover
                                             })
                                         })
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
@@ -11163,6 +11240,9 @@ impl Render for JetDiffApp {
                         sel.dragging = false;
                         changed = true;
                     }
+                    if this.finish_text_input_drags(cx) {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -11195,7 +11275,9 @@ impl Render for JetDiffApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExecuteCommit, window, cx| {
-                if this.review_draft.is_some()
+                if this.ai_settings_open {
+                    this.save_ai_settings(window, cx);
+                } else if this.review_draft.is_some()
                     && this.review_input.focus_handle(cx).is_focused(window)
                 {
                     this.save_review_draft(window, cx);
@@ -11227,6 +11309,10 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
                 if this.confirm_modal.is_some() {
                     this.confirm_modal = None;
+                } else if this.ai_settings_open {
+                    this.ai_settings_open = false;
+                    this.ai_generate_after_save = false;
+                    window.focus(&this.focus_handle, cx);
                 } else if this.stash_dialog_open {
                     this.stash_dialog_open = false;
                     window.focus(&this.focus_handle, cx);
@@ -11345,6 +11431,9 @@ impl Render for JetDiffApp {
         if let Some(stash_modal) = self.render_stash_modal(cx) {
             root = root.child(stash_modal);
         }
+        if let Some(ai_modal) = self.render_ai_settings_modal(cx) {
+            root = root.child(ai_modal);
+        }
         if let Some(toast) = self.render_floating_toast(cx) {
             root = root.child(toast);
         }
@@ -11354,6 +11443,923 @@ impl Render for JetDiffApp {
 }
 
 impl JetDiffApp {
+    // ─── AI Commit Message Generator & Settings ──────────────────────────────
+
+    fn refresh_ai_detection_async(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { detect_ai_backends() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.ai_detected = detected;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_ai_settings(&mut self, generate_after_save: bool, cx: &mut Context<Self>) {
+        self.ai_draft_provider = self.ai_config.provider;
+        self.ai_draft_language = self.ai_config.language;
+        let cli_model = self.ai_config.cli_model.clone();
+        let api_url = self.ai_config.api_base_url.clone();
+        let api_key = self.ai_config.api_key.clone();
+        let api_model = self.ai_config.api_model.clone();
+        self.ai_cli_model_input
+            .update(cx, |i, cx| i.set_text(cli_model, cx));
+        self.ai_api_url_input
+            .update(cx, |i, cx| i.set_text(api_url, cx));
+        self.ai_api_key_input
+            .update(cx, |i, cx| i.set_text(api_key, cx));
+        self.ai_api_model_input
+            .update(cx, |i, cx| i.set_text(api_model, cx));
+        self.ai_generate_after_save = generate_after_save;
+        self.ai_settings_open = true;
+        self.refresh_ai_detection_async(cx);
+        cx.notify();
+    }
+
+    fn save_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_cfg = AiCommitConfig {
+            provider: self.ai_draft_provider,
+            language: self.ai_draft_language,
+            cli_model: self.ai_cli_model_input.read(cx).text().trim().to_string(),
+            api_base_url: self.ai_api_url_input.read(cx).text().trim().to_string(),
+            api_key: self.ai_api_key_input.read(cx).text().trim().to_string(),
+            api_model: self.ai_api_model_input.read(cx).text().trim().to_string(),
+        };
+        if let Err(err) = save_ai_config(&next_cfg) {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: format!("Failed to save AI settings: {err}"),
+            });
+            cx.notify();
+            return;
+        }
+        self.ai_config = next_cfg;
+        self.ai_settings_open = false;
+        let should_generate = self.ai_generate_after_save;
+        self.ai_generate_after_save = false;
+        window.focus(&self.focus_handle, cx);
+        if should_generate && resolve_backend(&self.ai_config, &self.ai_detected).is_some() {
+            self.trigger_ai_commit_message(window, cx);
+        } else {
+            let active_label = resolve_backend(&self.ai_config, &self.ai_detected)
+                .map(|b| b.display_name())
+                .unwrap_or_else(|| self.ai_config.provider.short_label().to_string());
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: format!("AI Commit provider saved: {active_label}"),
+            });
+            cx.notify();
+        }
+    }
+
+    fn collect_checked_commit_diff_targets(&self) -> Vec<CommitDiffTarget> {
+        let mut targets = Vec::new();
+        if self.sub_repos.len() <= 1 {
+            let Some(root) = self.repo_root.clone() else {
+                return targets;
+            };
+            for key in self.ordered_commit_file_keys() {
+                if !self.checked_files.contains(&key) {
+                    continue;
+                }
+                if let Some(file) = self.changed_files.iter().find(|f| f.path == key) {
+                    targets.push(CommitDiffTarget {
+                        repo_root: root.clone(),
+                        repo_label: None,
+                        file: file.clone(),
+                        selected_hunks: self.partial_hunk_selections.get(&key).cloned(),
+                    });
+                }
+            }
+        } else {
+            for key in self.ordered_commit_file_keys() {
+                if !self.checked_files.contains(&key) {
+                    continue;
+                }
+                let (repo_rel, rel_path) = split_file_key(&key);
+                let Some(repo_root) = self.repo_root_for_rel(repo_rel) else {
+                    continue;
+                };
+                let repo_label = self
+                    .sub_repos
+                    .iter()
+                    .find(|sr| sr.rel_path == repo_rel)
+                    .filter(|sr| !sr.is_root)
+                    .map(|sr| sr.name.clone());
+                let file_opt = self
+                    .sub_repo_files
+                    .get(repo_rel)
+                    .and_then(|list| list.iter().find(|f| f.path == rel_path));
+                if let Some(file) = file_opt {
+                    targets.push(CommitDiffTarget {
+                        repo_root,
+                        repo_label,
+                        file: file.clone(),
+                        selected_hunks: self.partial_hunk_selections.get(&key).cloned(),
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    fn trigger_ai_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_generating {
+            // Clicking again cancels the in-flight generation cleanly
+            self.ai_commit_gen = self.ai_commit_gen.wrapping_add(1);
+            self.ai_generating = false;
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: "Cancelled AI commit generation".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        let Some(primary_root) = self.repo_root.clone() else {
+            return;
+        };
+        let targets = self.collect_checked_commit_diff_targets();
+        if targets.is_empty() {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: "Check at least one file to generate a commit message".to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        if resolve_backend(&self.ai_config, &self.ai_detected).is_none() {
+            self.open_ai_settings(true, cx);
+            return;
+        }
+
+        self.save_inline_edits(cx);
+        self.ai_commit_gen = self.ai_commit_gen.wrapping_add(1);
+        let epoch = self.ai_commit_gen;
+        self.ai_generating = true;
+        let config = self.ai_config.clone();
+        let detected = self.ai_detected.clone();
+        let style_root = targets
+            .first()
+            .map(|t| t.repo_root.clone())
+            .unwrap_or(primary_root);
+        let _ = window;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    generate_commit_message(&style_root, &targets, &config, &detected)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.ai_commit_gen != epoch {
+                    return;
+                }
+                app.ai_generating = false;
+                match res {
+                    Ok((msg, backend_name)) => {
+                        app.commit_input.update(cx, |i, cx| i.set_text(msg, cx));
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Generated commit message via {backend_name}"),
+                        });
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_ai_commit_trigger(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let resolved = resolve_backend(&self.ai_config, &self.ai_detected);
+        let generating = self.ai_generating;
+        let tip_detail = if generating {
+            "Click to cancel".to_string()
+        } else if let Some(ref b) = resolved {
+            format!("Using {} · right-click for settings", b.display_name())
+        } else {
+            "No AI configured · click to set up".to_string()
+        };
+
+        if generating {
+            return div()
+                .id("btn-ai-commit-cancel")
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(6.0))
+                .bg(theme.list_selected)
+                .border_1()
+                .border_color(theme.border_focus.opacity(0.65))
+                .hover(|s| s.bg(theme.button_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .tooltip(move |_, cx| {
+                    let d = tip_detail.clone();
+                    cx.new(move |_| {
+                        crate::ui_helpers::GittyTooltip::with_detail(
+                            "Generating Commit Message…".to_string(),
+                            d,
+                        )
+                    })
+                    .into()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.trigger_ai_commit_message(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    svg()
+                        .data(icons::SPARKLES)
+                        .size(px(12.0))
+                        .text_color(theme.border_focus),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_bright)
+                        .child("AI…"),
+                )
+                .into_any_element();
+        }
+
+        let icon_color = if resolved.is_some() {
+            theme.border_focus
+        } else {
+            theme.text_muted
+        };
+
+        div()
+            .h(px(22.0))
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.button_bg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .flex()
+            .items_center()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .id("btn-ai-commit-gen")
+                    .h_full()
+                    .px(px(5.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme.button_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .tooltip(move |_, cx| {
+                        let d = tip_detail.clone();
+                        cx.new(move |_| {
+                            crate::ui_helpers::GittyTooltip::with_detail(
+                                "Generate Commit Message (AI)".to_string(),
+                                d,
+                            )
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.trigger_ai_commit_message(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_ai_settings(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(svg().data(icons::SPARKLES).size(px(12.0)).text_color(icon_color))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child("AI"),
+                    ),
+            )
+            .child(div().w(px(1.0)).h(px(10.0)).bg(theme.border))
+            .child(
+                div()
+                    .id("btn-ai-commit-settings")
+                    .h_full()
+                    .px(px(3.5))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme.button_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::ui_helpers::GittyTooltip::new("AI Commit Settings", None)
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_ai_settings(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::CHEVRON_DOWN)
+                            .size(px(10.5))
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_ai_settings_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.ai_settings_open {
+            return None;
+        }
+        let theme = self.theme;
+        let preview_cfg = AiCommitConfig {
+            provider: self.ai_draft_provider,
+            language: self.ai_draft_language,
+            cli_model: self.ai_cli_model_input.read(cx).text().trim().to_string(),
+            api_base_url: self.ai_api_url_input.read(cx).text().trim().to_string(),
+            api_key: self.ai_api_key_input.read(cx).text().trim().to_string(),
+            api_model: self.ai_api_model_input.read(cx).text().trim().to_string(),
+        };
+        let resolved_preview = resolve_backend(&preview_cfg, &self.ai_detected);
+
+        let provider_pills_meta: [(AiProviderKind, &'static str, Option<bool>); 5] = [
+            (AiProviderKind::Auto, "Auto", None),
+            (
+                AiProviderKind::ClaudeCli,
+                "Claude",
+                Some(self.ai_detected.claude_cli.is_some()),
+            ),
+            (
+                AiProviderKind::CodexCli,
+                "Codex",
+                Some(self.ai_detected.codex_cli.is_some()),
+            ),
+            (
+                AiProviderKind::GeminiCli,
+                "Gemini",
+                Some(self.ai_detected.gemini_cli.is_some()),
+            ),
+            (
+                AiProviderKind::CustomApi,
+                "API",
+                Some(preview_cfg.has_custom_api_configured()),
+            ),
+        ];
+
+        let mut provider_row = div()
+            .w_full()
+            .p(px(2.5))
+            .rounded(px(7.0))
+            .bg(theme.editor_bg)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0));
+        for (kind, label, status_dot) in provider_pills_meta {
+            let selected = self.ai_draft_provider == kind;
+            let mut pill = div()
+                .id(SharedString::from(format!("ai-prov-{label}")))
+                .flex_1()
+                .h(px(25.0))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    theme.list_selected
+                } else {
+                    gpui::transparent_black()
+                })
+                .border_1()
+                .border_color(if selected {
+                    theme.border_focus.opacity(0.75)
+                } else {
+                    gpui::transparent_black()
+                })
+                .hover(|s| {
+                    s.bg(if selected {
+                        theme.list_selected
+                    } else {
+                        theme.button_hover
+                    })
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.ai_draft_provider = kind;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                );
+
+            if let Some(ok) = status_dot {
+                pill = pill.child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(if ok {
+                            theme.git_added
+                        } else {
+                            theme.text_muted.opacity(0.45)
+                        }),
+                );
+            }
+            pill = pill.child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child(label),
+            );
+            provider_row = provider_row.child(pill);
+        }
+
+        let mut config_section = div().flex().flex_col().gap(px(8.0));
+        if self.ai_draft_provider == AiProviderKind::CustomApi {
+            let preset_btn = |id: &'static str,
+                              label: &'static str,
+                              url: &'static str,
+                              model: &'static str,
+                              cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .h(px(19.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(theme.button_bg)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .hover(|s| s.bg(theme.button_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.0))
+                    .text_color(theme.text_secondary)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.ai_api_url_input
+                                .update(cx, |i, cx| i.set_text(url.to_string(), cx));
+                            this.ai_api_model_input
+                                .update(cx, |i, cx| i.set_text(model.to_string(), cx));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label)
+            };
+
+            config_section = config_section
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("Base URL"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(preset_btn(
+                                            "ai-preset-openai",
+                                            "OpenAI",
+                                            "https://api.openai.com/v1",
+                                            "gpt-4o-mini",
+                                            cx,
+                                        ))
+                                        .child(preset_btn(
+                                            "ai-preset-deepseek",
+                                            "DeepSeek",
+                                            "https://api.deepseek.com/v1",
+                                            "deepseek-chat",
+                                            cx,
+                                        ))
+                                        .child(preset_btn(
+                                            "ai-preset-ollama",
+                                            "Ollama",
+                                            "http://127.0.0.1:11434/v1",
+                                            "qwen2.5-coder:7b",
+                                            cx,
+                                        )),
+                                ),
+                        )
+                        .child(self.ai_api_url_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("Model"),
+                                )
+                                .child(self.ai_api_model_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("API Key"),
+                                )
+                                .child(self.ai_api_key_input.clone()),
+                        ),
+                );
+        } else {
+            config_section = config_section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(58.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child("Model"),
+                    )
+                    .child(div().flex_1().child(self.ai_cli_model_input.clone())),
+            );
+        }
+
+        let mut lang_pills = div()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.editor_bg)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0));
+        for lang in CommitLanguage::ALL {
+            let active = self.ai_draft_language == lang;
+            let short_lbl = match lang {
+                CommitLanguage::Auto => "Auto",
+                CommitLanguage::Chinese => "中文",
+                CommitLanguage::English => "EN",
+            };
+            lang_pills = lang_pills.child(
+                div()
+                    .id(SharedString::from(format!("ai-lang-{short_lbl}")))
+                    .h(px(21.0))
+                    .px(px(9.0))
+                    .rounded(px(4.5))
+                    .bg(if active {
+                        theme.list_selected
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        s.bg(if active {
+                            theme.list_selected
+                        } else {
+                            theme.button_hover
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.ai_draft_language = lang;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(short_lbl),
+            );
+        }
+
+        let (footer_status, footer_ok) = match &resolved_preview {
+            Some(b) => (b.display_name(), true),
+            None => ("Not configured".to_string(), false),
+        };
+
+        Some(
+            div()
+                .id("ai-settings-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000072))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.ai_settings_open = false;
+                        this.ai_generate_after_save = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("ai-settings-card")
+                        .w(px(396.0))
+                        .p(px(15.0))
+                        .rounded(px(10.0))
+                        .bg(theme.panel_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow_lg()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .gap(px(11.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            svg()
+                                                .data(icons::SPARKLES)
+                                                .size(px(14.0))
+                                                .text_color(theme.border_focus),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_bright)
+                                                .child("AI Commit"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("ai-rescan-btn")
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(theme.button_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .tooltip(|_, cx| {
+                                                    cx.new(|_| {
+                                                        crate::ui_helpers::GittyTooltip::new(
+                                                            "Re-scan local CLIs",
+                                                            None,
+                                                        )
+                                                    })
+                                                    .into()
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.refresh_ai_detection_async(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .data(icons::REFRESH)
+                                                        .size(px(12.5))
+                                                        .text_color(theme.text_muted),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ai-settings-close")
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(5.0))
+                                                .hover(|s| s.bg(theme.button_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.ai_settings_open = false;
+                                                        this.ai_generate_after_save = false;
+                                                        window.focus(&this.focus_handle, cx);
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .data(icons::CLOSE)
+                                                        .size(px(12.5))
+                                                        .text_color(theme.text_muted),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(provider_row)
+                        .child(config_section)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child("Language"),
+                                )
+                                .child(lang_pills),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(theme.border))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(if footer_ok {
+                                                    theme.git_added
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(if footer_ok {
+                                                    theme.text_secondary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(footer_status),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("ai-cancel-btn")
+                                                .h(px(26.0))
+                                                .px(px(10.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.button_bg)
+                                                .border_1()
+                                                .border_color(theme.border_strong)
+                                                .hover(|s| s.bg(theme.button_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_primary)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.ai_settings_open = false;
+                                                        this.ai_generate_after_save = false;
+                                                        window.focus(&this.focus_handle, cx);
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ai-save-btn")
+                                                .h(px(26.0))
+                                                .px(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.button_primary)
+                                                .hover(|s| s.bg(theme.button_primary_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(gpui::white())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.save_ai_settings(window, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(if self.ai_generate_after_save {
+                                                    "Save & Generate"
+                                                } else {
+                                                    "Save"
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     // ─── Inline Code Review Comments (Phase 1) ───────────────────────────────
 
     fn current_review_branch(&self) -> String {

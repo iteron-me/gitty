@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod ai_commit;
 mod app_view;
 mod code_editor;
 mod diff_pane;

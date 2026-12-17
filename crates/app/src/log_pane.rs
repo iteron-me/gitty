@@ -1041,7 +1041,6 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                         theme.list_hover
                     })
                 })
-                .cursor_pointer()
                 .flex()
                 .items_center()
                 .text_size(px(12.0))
@@ -1178,7 +1177,6 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                                 theme.list_hover
                             })
                         })
-                        .cursor_pointer()
                         .pr(px(10.0))
                         .flex()
                         .items_center()
@@ -1379,7 +1377,6 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                             .pl(px(indent))
                             .pr(px(8.0))
                             .hover(|s| s.bg(theme.list_hover))
-                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -1432,7 +1429,6 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                                     theme.list_hover
                                 })
                             })
-                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -1594,7 +1590,6 @@ fn branch_item(
                 theme.list_hover
             })
         })
-        .cursor_pointer()
         .flex()
         .items_center()
         .gap(px(6.0))

@@ -1,12 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight, HighlightStyle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString,
-    StyledText, TextRun, UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, size,
+    EventEmitter, FocusHandle, Focusable, HighlightStyle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString,
+    StyledText, TextLayout, UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY};
 
@@ -29,9 +29,10 @@ struct InputSnapshot {
     selection_anchor: Option<usize>,
 }
 
-/// Native GPUI text input for Commit Message, Search, and Log filters.
-/// Supports macOS Chinese/CJK IME, click-to-caret, mouse drag selection, double-click word select,
-/// Option+Left/Right word jumps, Copy/Cut/Paste, and full Undo/Redo (`Cmd+Z` / `Cmd+Shift+Z`).
+/// Native GPUI single-line & multi-line text input for Commit Message, AI Review Notes, Search, and Log filters.
+/// Powered by GPUI `TextLayout` for exact wrapped-line click/drag hit-testing, crisp GPU caret rendering,
+/// Up/Down vertical cursor navigation with preferred X column, macOS CJK IME, smooth vertical scrolling,
+/// edge auto-scroll during drag-selection, double/triple-click selection, and full Undo/Redo.
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -43,7 +44,10 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     font_size: f32,
     dragging: bool,
-    text_origin_x: Rc<Cell<f32>>,
+    preferred_x: Option<Pixels>,
+    last_layout: Rc<RefCell<Option<TextLayout>>>,
+    scroll_handle: ScrollHandle,
+    pending_scroll_to_caret: Rc<Cell<bool>>,
     undo_stack: Vec<InputSnapshot>,
     redo_stack: Vec<InputSnapshot>,
 }
@@ -73,7 +77,10 @@ impl TextInput {
             marked_range: None,
             font_size: 12.5,
             dragging: false,
-            text_origin_x: Rc::new(Cell::new(0.0)),
+            preferred_x: None,
+            last_layout: Rc::new(RefCell::new(None)),
+            scroll_handle: ScrollHandle::new(),
+            pending_scroll_to_caret: Rc::new(Cell::new(false)),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -88,13 +95,20 @@ impl TextInput {
         &self.content
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         self.content = value.into();
         self.cursor = self.content.len();
         self.selection_anchor = None;
         self.marked_range = None;
+        self.preferred_x = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.pending_scroll_to_caret.set(false);
         cx.notify();
     }
 
@@ -105,6 +119,9 @@ impl TextInput {
             self.cursor = 0;
             self.selection_anchor = None;
             self.marked_range = None;
+            self.preferred_x = None;
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            self.pending_scroll_to_caret.set(false);
             cx.emit(TextInputEvent::Changed);
             cx.notify();
         }
@@ -140,6 +157,8 @@ impl TextInput {
             .selection_anchor
             .map(|a| snap_char_boundary(&self.content, a));
         self.marked_range = None;
+        self.preferred_x = None;
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
         true
@@ -163,6 +182,8 @@ impl TextInput {
             .selection_anchor
             .map(|a| snap_char_boundary(&self.content, a));
         self.marked_range = None;
+        self.preferred_x = None;
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
         true
@@ -184,9 +205,14 @@ impl TextInput {
         a.min(b)..a.max(b)
     }
 
+    fn current_line_bounds(&self, idx: usize) -> Range<usize> {
+        line_bounds_at(&self.content, idx)
+    }
+
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.push_undo();
         self.marked_range = None;
+        self.preferred_x = None;
         let clean: String = if self.multiline {
             text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
@@ -196,12 +222,14 @@ impl TextInput {
         self.content.replace_range(range.clone(), &clean);
         self.cursor = range.start + clean.len();
         self.selection_anchor = None;
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 
     fn delete_backward(&mut self, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.preferred_x = None;
         let range = self.selected_range();
         if !range.is_empty() {
             self.push_undo();
@@ -216,6 +244,7 @@ impl TextInput {
         } else {
             return;
         }
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
@@ -231,15 +260,18 @@ impl TextInput {
         }
         self.push_undo();
         self.marked_range = None;
+        self.preferred_x = None;
         let prev = prev_word_boundary(&self.content, self.cursor);
         self.content.replace_range(prev..self.cursor, "");
         self.cursor = prev;
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 
     fn delete_forward(&mut self, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.preferred_x = None;
         let range = self.selected_range();
         if !range.is_empty() {
             self.push_undo();
@@ -253,43 +285,108 @@ impl TextInput {
         } else {
             return;
         }
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 
-    fn ui_font() -> Font {
-        Font {
-            family: SharedString::from(UI_FONT_FAMILY),
-            features: Default::default(),
-            fallbacks: None,
-            weight: FontWeight::NORMAL,
-            style: FontStyle::Normal,
+    /// Map a window-space point to the closest valid UTF-8 byte index in `self.content`,
+    /// handling single-line text, explicit `\n` newlines, soft line wrapping, CJK, and scroll offset.
+    fn closest_index_for_point(&self, pos: Point<Pixels>) -> usize {
+        if self.content.is_empty() {
+            return 0;
         }
-    }
+        let guard = self.last_layout.borrow();
+        let Some(layout) = guard.as_ref() else {
+            return self.content.len();
+        };
+        if layout.len() != self.content.len() {
+            return self.content.len();
+        }
+        let bounds = layout.bounds();
+        if pos.y < bounds.top() {
+            return 0;
+        }
+        let line_height = layout.line_height();
+        let mut line_origin = bounds.origin;
+        let mut line_start_ix = 0usize;
 
-    fn index_for_window_x(&self, window: &Window, window_x: gpui::Pixels) -> usize {
-        if self.content.is_empty() || self.multiline {
-            // For multiline commit box, approximate or place at end if multi-line
-            if self.content.contains('\n') {
-                return self.content.len();
+        for line in layout.line_layouts() {
+            let line_h = line.size(line_height).height;
+            let line_bottom = line_origin.y + line_h;
+            if pos.y >= line_bottom {
+                line_origin.y = line_bottom;
+                line_start_ix += line.len() + 1;
+            } else {
+                let mut local = pos - line_origin;
+                // Keep local.y strictly inside [0, line_h) so GPUI's wrapped_line_ix division never overflows
+                let max_y = (line_h - px(0.01)).max(px(0.0));
+                local.y = local.y.max(px(0.0)).min(max_y);
+                let within = match line.closest_index_for_position(local, line_height) {
+                    Ok(i) | Err(i) => i,
+                };
+                return snap_char_boundary(
+                    &self.content,
+                    (line_start_ix + within).min(self.content.len()),
+                );
             }
         }
-        let local_x = (f32::from(window_x) - self.text_origin_x.get()).max(0.0);
-        let run = TextRun {
-            len: self.content.len(),
-            font: Self::ui_font(),
-            color: gpui::white(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        self.content.len()
+    }
+
+    fn ensure_caret_visible(&self) {
+        self.pending_scroll_to_caret.set(true);
+        let guard = self.last_layout.borrow();
+        let Some(layout) = guard.as_ref().filter(|l| l.len() == self.content.len()) else {
+            return;
         };
-        let shaped = window.text_system().shape_line(
-            SharedString::from(self.content.clone()),
-            px(self.font_size),
-            &[run],
-            None,
+        let cur = snap_char_boundary(&self.content, self.cursor);
+        let Some(caret_pos) = layout.position_for_index(cur) else {
+            return;
+        };
+        scroll_caret_into_viewport(
+            &self.scroll_handle,
+            caret_pos,
+            layout.line_height(),
+            self.multiline,
         );
-        snap_char_boundary(&self.content, shaped.closest_index_for_x(px(local_x)))
+    }
+
+    fn move_vertical(&mut self, down: bool, shift: bool, cx: &mut Context<Self>) {
+        if !self.multiline {
+            return;
+        }
+        let next_idx = {
+            let guard = self.last_layout.borrow();
+            if let Some(layout) = guard.as_ref().filter(|l| l.len() == self.content.len()) {
+                let lh = layout.line_height();
+                let cur = snap_char_boundary(&self.content, self.cursor);
+                if let Some(cur_pos) = layout.position_for_index(cur) {
+                    let target_x = self.preferred_x.unwrap_or(cur_pos.x);
+                    self.preferred_x = Some(target_x);
+                    let target_y = if down {
+                        cur_pos.y + lh * 1.5
+                    } else {
+                        cur_pos.y - lh * 0.5
+                    };
+                    drop(guard);
+                    self.closest_index_for_point(point(target_x, target_y))
+                } else {
+                    cur
+                }
+            } else {
+                self.cursor
+            }
+        };
+
+        self.selection_anchor = if shift {
+            self.selection_anchor.or(Some(self.cursor))
+        } else {
+            None
+        };
+        self.cursor = next_idx;
+        self.ensure_caret_visible();
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -308,6 +405,7 @@ impl TextInput {
                 "a" => {
                     self.selection_anchor = Some(0);
                     self.cursor = self.content.len();
+                    self.preferred_x = None;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -327,12 +425,14 @@ impl TextInput {
                     if !r.is_empty() {
                         self.push_undo();
                         self.marked_range = None;
+                        self.preferred_x = None;
                         cx.write_to_clipboard(ClipboardItem::new_string(
                             self.content[r.clone()].to_string(),
                         ));
                         self.content.replace_range(r.clone(), "");
                         self.cursor = r.start;
                         self.selection_anchor = None;
+                        self.pending_scroll_to_caret.set(true);
                         cx.emit(TextInputEvent::Changed);
                         cx.notify();
                     }
@@ -353,6 +453,11 @@ impl TextInput {
                     cx.stop_propagation();
                     return;
                 }
+                "y" => {
+                    self.redo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 "z" => {
                     self.undo(cx);
                     cx.stop_propagation();
@@ -364,7 +469,13 @@ impl TextInput {
                     } else {
                         None
                     };
-                    self.cursor = 0;
+                    self.cursor = if self.multiline {
+                        self.current_line_bounds(self.cursor).start
+                    } else {
+                        0
+                    };
+                    self.preferred_x = None;
+                    self.ensure_caret_visible();
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -375,19 +486,64 @@ impl TextInput {
                     } else {
                         None
                     };
+                    self.cursor = if self.multiline {
+                        self.current_line_bounds(self.cursor).end
+                    } else {
+                        self.content.len()
+                    };
+                    self.preferred_x = None;
+                    self.ensure_caret_visible();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    self.selection_anchor = if mods.shift {
+                        self.selection_anchor.or(Some(self.cursor))
+                    } else {
+                        None
+                    };
+                    self.cursor = 0;
+                    self.preferred_x = None;
+                    if self.multiline {
+                        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.selection_anchor = if mods.shift {
+                        self.selection_anchor.or(Some(self.cursor))
+                    } else {
+                        None
+                    };
                     self.cursor = self.content.len();
+                    self.preferred_x = None;
+                    self.ensure_caret_visible();
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
                 "backspace" => {
-                    if self.cursor > 0 {
-                        self.push_undo();
-                        self.content.replace_range(0..self.cursor, "");
-                        self.cursor = 0;
-                        self.selection_anchor = None;
-                        cx.emit(TextInputEvent::Changed);
-                        cx.notify();
+                    if !self.selected_range().is_empty() {
+                        self.delete_backward(cx);
+                    } else {
+                        let target_start = if self.multiline {
+                            self.current_line_bounds(self.cursor).start
+                        } else {
+                            0
+                        };
+                        if self.cursor > target_start {
+                            self.push_undo();
+                            self.content.replace_range(target_start..self.cursor, "");
+                            self.cursor = target_start;
+                            self.selection_anchor = None;
+                            self.preferred_x = None;
+                            self.pending_scroll_to_caret.set(true);
+                            cx.emit(TextInputEvent::Changed);
+                            cx.notify();
+                        }
                     }
                     cx.stop_propagation();
                     return;
@@ -422,7 +578,16 @@ impl TextInput {
                 }
                 cx.stop_propagation();
             }
+            "up" if self.multiline => {
+                self.move_vertical(false, mods.shift, cx);
+                cx.stop_propagation();
+            }
+            "down" if self.multiline => {
+                self.move_vertical(true, mods.shift, cx);
+                cx.stop_propagation();
+            }
             "left" => {
+                self.preferred_x = None;
                 if !mods.shift && !self.selected_range().is_empty() {
                     self.cursor = self.selected_range().start;
                     self.selection_anchor = None;
@@ -440,10 +605,12 @@ impl TextInput {
                         prev_char_boundary(&self.content, self.cursor)
                     };
                 }
+                self.ensure_caret_visible();
                 cx.notify();
                 cx.stop_propagation();
             }
             "right" => {
+                self.preferred_x = None;
                 if !mods.shift && !self.selected_range().is_empty() {
                     self.cursor = self.selected_range().end;
                     self.selection_anchor = None;
@@ -461,26 +628,39 @@ impl TextInput {
                         next_char_boundary(&self.content, self.cursor)
                     };
                 }
+                self.ensure_caret_visible();
                 cx.notify();
                 cx.stop_propagation();
             }
             "home" => {
+                self.preferred_x = None;
                 self.selection_anchor = if mods.shift {
                     self.selection_anchor.or(Some(self.cursor))
                 } else {
                     None
                 };
-                self.cursor = 0;
+                self.cursor = if self.multiline {
+                    self.current_line_bounds(self.cursor).start
+                } else {
+                    0
+                };
+                self.ensure_caret_visible();
                 cx.notify();
                 cx.stop_propagation();
             }
             "end" => {
+                self.preferred_x = None;
                 self.selection_anchor = if mods.shift {
                     self.selection_anchor.or(Some(self.cursor))
                 } else {
                     None
                 };
-                self.cursor = self.content.len();
+                self.cursor = if self.multiline {
+                    self.current_line_bounds(self.cursor).end
+                } else {
+                    self.content.len()
+                };
+                self.ensure_caret_visible();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -503,10 +683,17 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        let idx = self.index_for_window_x(window, event.position.x);
+        self.preferred_x = None;
+        let idx = self.closest_index_for_point(event.position);
         if event.click_count >= 3 {
-            self.selection_anchor = Some(0);
-            self.cursor = self.content.len();
+            if self.multiline {
+                let line_r = self.current_line_bounds(idx);
+                self.selection_anchor = Some(line_r.start);
+                self.cursor = line_r.end;
+            } else {
+                self.selection_anchor = Some(0);
+                self.cursor = self.content.len();
+            }
             self.dragging = false;
         } else if event.click_count == 2 {
             let r = word_range_at(&self.content, idx);
@@ -528,27 +715,58 @@ impl TextInput {
         cx.stop_propagation();
     }
 
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn handle_window_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.dragging {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
-            self.dragging = false;
+            self.handle_window_mouse_up(cx);
             return;
         }
-        let idx = self.index_for_window_x(window, event.position.x);
+        self.preferred_x = None;
+
+        // Gentle auto-scroll when dragging past viewport edges (vertical for multiline, horizontal for single-line)
+        let vp = self.scroll_handle.bounds();
+        if self.multiline {
+            if vp.size.height > px(0.0) {
+                let cur_offset = self.scroll_handle.offset();
+                let max_y: f32 = self.scroll_handle.max_offset().y.into();
+                if event.position.y < vp.top() {
+                    let overshoot: f32 = (vp.top() - event.position.y).into();
+                    let delta = (overshoot * 0.35).clamp(4.0, 22.0);
+                    let next_y = (f32::from(cur_offset.y) + delta).min(0.0);
+                    self.scroll_handle.set_offset(point(cur_offset.x, px(next_y)));
+                } else if event.position.y > vp.bottom() {
+                    let overshoot: f32 = (event.position.y - vp.bottom()).into();
+                    let delta = (overshoot * 0.35).clamp(4.0, 22.0);
+                    let next_y = (f32::from(cur_offset.y) - delta).max(-max_y.max(0.0));
+                    self.scroll_handle.set_offset(point(cur_offset.x, px(next_y)));
+                }
+            }
+        } else if vp.size.width > px(0.0) {
+            let cur_offset = self.scroll_handle.offset();
+            let max_x: f32 = self.scroll_handle.max_offset().x.into();
+            if event.position.x < vp.left() {
+                let overshoot: f32 = (vp.left() - event.position.x).into();
+                let delta = (overshoot * 0.35).clamp(4.0, 22.0);
+                let next_x = (f32::from(cur_offset.x) + delta).min(0.0);
+                self.scroll_handle.set_offset(point(px(next_x), cur_offset.y));
+            } else if event.position.x > vp.right() {
+                let overshoot: f32 = (event.position.x - vp.right()).into();
+                let delta = (overshoot * 0.35).clamp(4.0, 22.0);
+                let next_x = (f32::from(cur_offset.x) - delta).max(-max_x.max(0.0));
+                self.scroll_handle.set_offset(point(px(next_x), cur_offset.y));
+            }
+        }
+
+        let idx = self.closest_index_for_point(event.position);
         if idx != self.cursor {
             self.cursor = idx;
             cx.notify();
         }
     }
 
-    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn handle_window_mouse_up(&mut self, cx: &mut Context<Self>) {
         if self.dragging {
             self.dragging = false;
             if self.selection_anchor == Some(self.cursor) {
@@ -556,6 +774,19 @@ impl TextInput {
             }
             cx.notify();
         }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_window_mouse_move(event, cx);
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_window_mouse_up(cx);
     }
 }
 
@@ -610,6 +841,7 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         self.push_undo();
+        self.preferred_x = None;
         let marked = self.marked_range.take();
         let range = if let Some(r16) = range_utf16 {
             let s = utf16_to_utf8(&self.content, r16.start);
@@ -628,6 +860,7 @@ impl EntityInputHandler for TextInput {
         self.content.replace_range(range.clone(), &clean);
         self.cursor = range.start + clean.len();
         self.selection_anchor = None;
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
@@ -643,6 +876,7 @@ impl EntityInputHandler for TextInput {
         if self.marked_range.is_none() {
             self.push_undo();
         }
+        self.preferred_x = None;
         let range = if let Some(r16) = range_utf16 {
             let s = utf16_to_utf8(&self.content, r16.start);
             let e = utf16_to_utf8(&self.content, r16.end);
@@ -665,27 +899,36 @@ impl EntityInputHandler for TextInput {
             self.cursor = range.start + new_text.len();
         }
         self.selection_anchor = None;
+        self.pending_scroll_to_caret.set(true);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
-        bounds: Bounds<gpui::Pixels>,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
-    ) -> Option<Bounds<gpui::Pixels>> {
+    ) -> Option<Bounds<Pixels>> {
+        let idx = snap_char_boundary(&self.content, utf16_to_utf8(&self.content, range_utf16.start));
+        let guard = self.last_layout.borrow();
+        if let Some(layout) = guard.as_ref().filter(|l| l.len() == self.content.len())
+            && let Some(pos) = layout.position_for_index(idx)
+        {
+            return Some(Bounds::new(pos, size(px(2.0), layout.line_height())));
+        }
         Some(bounds)
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<gpui::Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(utf8_to_utf16(&self.content, self.cursor))
+        let idx = self.closest_index_for_point(point);
+        Some(utf8_to_utf16(&self.content, idx))
     }
 }
 
@@ -700,56 +943,20 @@ impl Render for TextInput {
         };
 
         let sel = self.selected_range();
-        let origin_x_cell = self.text_origin_x.clone();
         let fh_for_ime = self.focus_handle.clone();
         let entity_for_ime = cx.entity().clone();
-        let show_single_line_caret = focused && !self.multiline;
-        let content_for_caret = self.content.clone();
         let cursor_for_caret = snap_char_boundary(&self.content, self.cursor);
-        let font_size = self.font_size;
         let caret_color = theme.code_caret;
-
-        let overlay_canvas = canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds, (), window, cx| {
-                origin_x_cell.set(f32::from(bounds.origin.x));
-                window.handle_input(
-                    &fh_for_ime,
-                    ElementInputHandler::new(bounds, entity_for_ime.clone()),
-                    cx,
-                );
-                if show_single_line_caret {
-                    let caret_x = if content_for_caret.is_empty() {
-                        px(0.0)
-                    } else {
-                        let run = TextRun {
-                            len: content_for_caret.len(),
-                            font: Self::ui_font(),
-                            color: gpui::white(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let shaped = window.text_system().shape_line(
-                            SharedString::from(content_for_caret.clone()),
-                            px(font_size),
-                            &[run],
-                            None,
-                        );
-                        shaped.x_for_index(cursor_for_caret)
-                    };
-                    let caret_bounds = Bounds::new(
-                        point(bounds.origin.x + caret_x, bounds.origin.y + px(3.0)),
-                        size(px(1.5), (bounds.size.height - px(6.0)).max(px(12.0))),
-                    );
-                    window.paint_quad(fill(caret_bounds, caret_color));
-                }
-            },
-        )
-        .absolute()
-        .inset_0();
+        let last_layout_cell = self.last_layout.clone();
+        let is_multiline = self.multiline;
+        let scroll_for_paint = self.scroll_handle.clone();
+        let pending_scroll_for_paint = self.pending_scroll_to_caret.clone();
 
         let mut container = div()
+            .id(SharedString::from(format!(
+                "text-input-{}",
+                cx.entity_id().as_u64()
+            )))
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -759,8 +966,7 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .font_family(UI_FONT_FAMILY)
-            .text_size(px(self.font_size))
-            .overflow_hidden();
+            .text_size(px(self.font_size));
 
         if self.borderless {
             container = container.px(px(10.0));
@@ -775,94 +981,248 @@ impl Render for TextInput {
 
         if self.multiline {
             container = container
-                .min_h(px(66.0))
-                .max_h(px(124.0))
+                .min_h(px(72.0))
+                .max_h(px(152.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_handle)
                 .py(px(8.0))
                 .line_height(px(18.0));
         } else {
             container = container
                 .h(px(26.0))
+                .overflow_x_scroll()
+                .track_scroll(&self.scroll_handle)
                 .flex()
                 .items_center()
                 .whitespace_nowrap();
         }
 
         let inner_content = if self.content.is_empty() {
+            let empty_canvas = canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, (), window, cx| {
+                    *last_layout_cell.borrow_mut() = None;
+                    window.handle_input(
+                        &fh_for_ime,
+                        ElementInputHandler::new(bounds, entity_for_ime.clone()),
+                        cx,
+                    );
+                    if focused {
+                        let caret_h = if is_multiline {
+                            px(15.0)
+                        } else {
+                            (bounds.size.height - px(6.0)).max(px(12.0))
+                        };
+                        let caret_y = if is_multiline {
+                            bounds.origin.y + px(1.5)
+                        } else {
+                            bounds.origin.y + ((bounds.size.height - caret_h) * 0.5).max(px(1.0))
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(point(bounds.origin.x, caret_y), size(px(1.5), caret_h)),
+                            caret_color,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0();
+
             let mut ph = div()
                 .relative()
                 .w_full()
-                .h_full()
                 .flex()
                 .text_color(theme.text_muted);
             if self.multiline {
-                ph = ph.items_start();
+                ph = ph.min_h(px(18.0)).items_start();
             } else {
-                ph = ph.items_center();
+                ph = ph.h_full().items_center();
             }
-            ph.child(if self.multiline && focused {
-                format!("│{}", self.placeholder)
-            } else {
-                self.placeholder.to_string()
-            })
-            .child(overlay_canvas)
-            .into_any_element()
-        } else if self.multiline {
-            let c = snap_char_boundary(&self.content, self.cursor);
-            let txt = if focused {
-                format!("{}│{}", &self.content[..c], &self.content[c..])
-            } else {
-                self.content.clone()
-            };
-            let styled = if !sel.is_empty() && focused {
-                let mut highlights = Vec::new();
-                // Offset accounts for optional caret char in multiline fallback
-                let hi_start = sel.start;
-                let hi_end = sel.end.min(txt.len());
-                if hi_start < hi_end && txt.is_char_boundary(hi_start) && txt.is_char_boundary(hi_end)
-                {
-                    highlights.push((
-                        hi_start..hi_end,
-                        HighlightStyle {
-                            background_color: Some(theme.code_selection_bg),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                StyledText::new(txt).with_highlights(highlights)
-            } else {
-                StyledText::new(txt)
-            };
-            div()
-                .relative()
-                .w_full()
-                .text_color(theme.text_primary)
-                .child(styled)
-                .child(overlay_canvas)
+            ph.child(self.placeholder.to_string())
+                .child(empty_canvas)
                 .into_any_element()
         } else {
-            let styled = if !sel.is_empty() && focused {
-                StyledText::new(self.content.clone()).with_highlights(vec![(
+            let mut highlights = Vec::new();
+            if !sel.is_empty() && focused {
+                highlights.push((
                     sel,
                     HighlightStyle {
                         background_color: Some(theme.code_selection_bg),
                         ..Default::default()
                     },
-                )])
-            } else {
+                ));
+            }
+            if let Some(ref mr) = self.marked_range
+                && !mr.is_empty()
+            {
+                let norm = self.normalize_range(mr.clone());
+                if !norm.is_empty() {
+                    highlights.push((
+                        norm,
+                        HighlightStyle {
+                            underline: Some(gpui::UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(theme.text_primary),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+
+            let styled = if highlights.is_empty() {
                 StyledText::new(self.content.clone())
+            } else {
+                StyledText::new(self.content.clone()).with_highlights(highlights)
             };
-            div()
+            let styled_layout = styled.layout().clone();
+
+            let text_overlay_canvas = canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, (), window, cx| {
+                    *last_layout_cell.borrow_mut() = Some(styled_layout.clone());
+                    window.handle_input(
+                        &fh_for_ime,
+                        ElementInputHandler::new(bounds, entity_for_ime.clone()),
+                        cx,
+                    );
+                    if focused {
+                        let lh = styled_layout.line_height();
+                        let text_bounds = styled_layout.bounds();
+                        let caret_pos = styled_layout
+                            .position_for_index(cursor_for_caret)
+                            .unwrap_or_else(|| {
+                                point(
+                                    text_bounds.origin.x,
+                                    (text_bounds.bottom() - lh).max(text_bounds.top()),
+                                )
+                            });
+                        if pending_scroll_for_paint.replace(false)
+                            && scroll_caret_into_viewport(
+                                &scroll_for_paint,
+                                caret_pos,
+                                lh,
+                                is_multiline,
+                            )
+                        {
+                            window.refresh();
+                        }
+                        let caret_h = (lh - px(3.0)).max(px(12.0));
+                        let caret_y = caret_pos.y + ((lh - caret_h) * 0.5).max(px(0.5));
+                        window.paint_quad(fill(
+                            Bounds::new(point(caret_pos.x, caret_y), size(px(1.5), caret_h)),
+                            caret_color,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0();
+
+            let mut wrap = div()
                 .relative()
                 .w_full()
-                .h_full()
-                .flex()
-                .items_center()
-                .text_color(theme.text_primary)
-                .child(styled)
-                .child(overlay_canvas)
+                .min_w_0()
+                .text_color(theme.text_primary);
+            if !self.multiline {
+                wrap = wrap.h_full().flex().items_center();
+            }
+            wrap.child(styled)
+                .child(text_overlay_canvas)
                 .into_any_element()
         };
 
         container.child(inner_content)
+    }
+}
+
+fn line_bounds_at(content: &str, idx: usize) -> Range<usize> {
+    let pos = snap_char_boundary(content, idx);
+    let start = content[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = content[pos..]
+        .find('\n')
+        .map(|i| pos + i)
+        .unwrap_or(content.len());
+    start..end
+}
+
+fn scroll_caret_into_viewport(
+    scroll_handle: &ScrollHandle,
+    caret_pos: Point<Pixels>,
+    line_height: Pixels,
+    multiline: bool,
+) -> bool {
+    let vp = scroll_handle.bounds();
+    if multiline {
+        if vp.size.height <= px(0.0) {
+            return false;
+        }
+        let cur_offset = scroll_handle.offset();
+        let max_y: f32 = scroll_handle.max_offset().y.into();
+        let pad = px(6.0);
+        let top_limit = vp.top() + pad;
+        let bot_limit = vp.bottom() - pad;
+
+        let next_y = if caret_pos.y < top_limit {
+            let delta: f32 = (top_limit - caret_pos.y).into();
+            (f32::from(cur_offset.y) + delta).min(0.0)
+        } else if caret_pos.y + line_height > bot_limit {
+            let delta: f32 = (caret_pos.y + line_height - bot_limit).into();
+            (f32::from(cur_offset.y) - delta).max(-max_y.max(0.0))
+        } else {
+            return false;
+        };
+
+        if (next_y - f32::from(cur_offset.y)).abs() > 0.5 {
+            scroll_handle.set_offset(point(cur_offset.x, px(next_y)));
+            return true;
+        }
+        false
+    } else {
+        if vp.size.width <= px(0.0) {
+            return false;
+        }
+        let cur_offset = scroll_handle.offset();
+        let max_x: f32 = scroll_handle.max_offset().x.into();
+        let left_limit = vp.left() + px(4.0);
+        let right_limit = vp.right() - px(6.0);
+
+        let next_x = if caret_pos.x < left_limit {
+            let delta: f32 = (left_limit - caret_pos.x).into();
+            (f32::from(cur_offset.x) + delta).min(0.0)
+        } else if caret_pos.x > right_limit {
+            let delta: f32 = (caret_pos.x - right_limit).into();
+            (f32::from(cur_offset.x) - delta).max(-max_x.max(0.0))
+        } else {
+            return false;
+        };
+
+        if (next_x - f32::from(cur_offset.x)).abs() > 0.5 {
+            scroll_handle.set_offset(point(px(next_x), cur_offset.y));
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_line_bounds_handle_ascii_cjk_and_trailing_newline() {
+        let s = "feat: 优化输入框\n支持多行拖动选择\n";
+        let first_end = "feat: 优化输入框".len();
+        assert_eq!(line_bounds_at(s, 0), 0..first_end);
+        assert_eq!(line_bounds_at(s, first_end), 0..first_end);
+
+        let second_start = first_end + 1;
+        let second_end = second_start + "支持多行拖动选择".len();
+        assert_eq!(line_bounds_at(s, second_start), second_start..second_end);
+        assert_eq!(line_bounds_at(s, second_end), second_start..second_end);
+
+        // Trailing empty line after final '\n'
+        assert_eq!(line_bounds_at(s, s.len()), s.len()..s.len());
     }
 }
