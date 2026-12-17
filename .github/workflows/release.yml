@@ -103,6 +103,10 @@ jobs:
     needs: [meta, build-macos-dmg, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -112,26 +116,18 @@ jobs:
       - name: List release assets
         run: ls -lh release-assets
 
+      - name: Build release notes
+        run: |
+          python3 scripts/generate_release_notes.py "${{ needs.meta.outputs.tag }}" "${{ github.repository }}" > release_body.md
+          cat release_body.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: Gitty ${{ needs.meta.outputs.tag }}
           prerelease: ${{ contains(needs.meta.outputs.tag, '-') }}
-          generate_release_notes: true
-          body: |
-            ## Installation
-
-            ### macOS (Apple Silicon)
-            1. Download `Gitty-${{ needs.meta.outputs.tag }}-macos-arm64.dmg` and drag **Gitty.app** into **Applications**.
-            2. Since this build is ad-hoc signed, if macOS Gatekeeper blocks the first launch, run:
-               ```bash
-               xattr -cr /Applications/Gitty.app
-               ```
-            3. **CLI (`gitty .`)**: Click the `>_` icon in Gitty's top-right bar to install the `gitty` command.
-
-            ### Windows (x64)
-            1. Download and run `Gitty-${{ needs.meta.outputs.tag }}-windows-x64-setup.exe` (adds `gitty` CLI to `PATH` automatically), or extract `Gitty-${{ needs.meta.outputs.tag }}-windows-x64-portable.zip`.
-            2. Requires [Git for Windows](https://git-scm.com/download/win) on `PATH`.
+          generate_release_notes: false
+          body_path: release_body.md
           files: |
             release-assets/*

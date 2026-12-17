@@ -31,15 +31,13 @@ Whenever the user asks to release a version (for example: **"发布 v0.1.0 版�
    - Confirm repo-local git identity is `iteron-me` / `iteron.me@gmail.com` and `origin` is `git@github-iteron-me:iteron-me/gitty.git`.
    - Confirm `TAG` does not already exist locally (`git tag -l "$TAG"`) or on remote (`git ls-remote --tags origin "refs/tags/$TAG"`).
    - Fetch/sync with `origin/main` (`git fetch origin --tags`) to avoid non-fast-forward push failures.
-3. **Execute release** (preferred: run `./scripts/release.sh <VERSION>`, which automates steps 3a–3d):
-   - **3a. Version bump**: Update `[workspace.package] version = "<VERSION>"` in root `Cargo.toml` (all workspace crates inherit `version.workspace = true`, and `scripts/bundle_macos.sh` reads `CFBundleShortVersionString` dynamically from `Cargo.toml` / `VERSION`).
-   - **3b. Quality gate**: Run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (also refreshes `Cargo.lock`). Abort on any warning or test failure.
-   - **3c. Release commit & annotated tag**:
-     - If `Cargo.toml` / `Cargo.lock` changed, commit with `chore(release): <TAG>`.
-     - Create annotated tag: `git tag -a <TAG> -m "Release <TAG>"`.
-   - **3d. Push**:
-     - `git push origin main`
-     - `git push origin <TAG>`
+3. **Execute release**:
+   - **3a. Update `CHANGELOG.md`**: Add a concise `## [<TAG>]` section at the top of `CHANGELOG.md` summarizing the new features, improvements, and fixes since the previous tag, and commit it (`docs(changelog): add <TAG> release notes`) before cutting the release. (`.github/workflows/release.yml` automatically extracts `## [<TAG>]` into the GitHub Release description, and falls back to listing Git commits since the previous tag if omitted.)
+   - **3b. Run `./scripts/release.sh <VERSION>`** (automates version bump, quality gate, commit/tag, and push):
+     - **Version bump**: Updates `[workspace.package] version = "<VERSION>"` in root `Cargo.toml` (all workspace crates inherit `version.workspace = true`, and `scripts/bundle_macos.sh` reads `CFBundleShortVersionString` dynamically from `Cargo.toml` / `VERSION`).
+     - **Quality gate**: Runs `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (also refreshes `Cargo.lock`). Aborts on any warning or test failure.
+     - **Release commit & annotated tag**: Commits `Cargo.toml` / `Cargo.lock` with `chore(release): <TAG>` and creates annotated tag `git tag -a <TAG> -m "Release <TAG>"`.
+     - **Push**: `git push origin main` and `git push origin <TAG>`.
 4. **CI & Release Verification**:
    - Pushing `v*` automatically triggers `.github/workflows/release.yml` on GitHub Actions (`macos-15` + `windows-latest`), which runs `cargo test --workspace`, packages `Gitty-<TAG>-macos-arm64.dmg`, `Gitty-<TAG>-windows-x64-setup.exe`, `Gitty-<TAG>-windows-x64-portable.zip` + `.sha256`, and publishes them to the GitHub Release.
    - Report the pushed commit SHA, tag name, and direct links:
