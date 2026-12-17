@@ -100,6 +100,10 @@ pub const MERGE_APPLY_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg
 
 pub const MERGE_NON_CONFLICTING: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 4.6L3.8 8 1 11.4"/><path d="M4.5 4.6L7.3 8l-2.8 3.4"/><path d="M10 2.6v10.8"/><path d="M15.5 4.6L12.7 8l2.8 3.4"/><path d="M19 4.6L16.2 8 19 11.4"/></svg>"##;
 
+pub const TAG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 8.2V3.6a1 1 0 0 1 1-1h4.6l5.4 5.4a1.1 1.1 0 0 1 0 1.6l-4 4a1.1 1.1 0 0 1-1.6 0z"/><circle cx="5.8" cy="5.8" r="1.1" fill="currentColor" stroke="none"/></svg>"##;
+
+pub const CHERRY_PICK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.2" cy="11.2" r="2.2"/><circle cx="11" cy="10.4" r="2.2"/><path d="M5.6 9C6.2 6.2 7.8 4.4 9.8 2.8"/><path d="M10.6 8.2C10.3 6.2 9.8 4.6 9.8 2.8"/><path d="M9.8 2.8c1.5.1 2.7.8 3.4 1.8"/></svg>"##;
+
 // ─── File Tree Folder & File-Type Icons (16x16 JetBrains style) ──────────────
 
 pub const FOLDER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3.1l1.4 1.5h5.1A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8z"/></svg>"##;

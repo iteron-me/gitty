@@ -37,6 +37,12 @@ fn git_cmd(repo_root: &Path, read_only: bool) -> Command {
     cmd.args(["-c", "core.quotepath=false"]);
     if read_only {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    } else {
+        // Never hang waiting for an interactive terminal editor or credential prompt.
+        cmd.env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null());
     }
     cmd
 }
@@ -806,11 +812,12 @@ fn read_git_path_text(repo_root: &Path, name: &str) -> Option<String> {
     fs::read_to_string(resolved).ok()
 }
 
-/// Returns true when `repo_root` has an active merge/rebase/cherry-pick or unmerged conflict.
+/// Returns true when `repo_root` has an active merge/rebase/cherry-pick/revert or unmerged conflict.
 pub fn is_merge_in_progress(repo_root: &Path) -> bool {
     if git_path_exists(repo_root, "MERGE_HEAD")
         || git_path_exists(repo_root, "REBASE_HEAD")
         || git_path_exists(repo_root, "CHERRY_PICK_HEAD")
+        || git_path_exists(repo_root, "REVERT_HEAD")
     {
         return true;
     }
@@ -833,8 +840,8 @@ fn detect_incoming_merge_label(repo_root: &Path) -> String {
             }
         }
     }
-    // 2. Try describing MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD
-    for head_ref in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"] {
+    // 2. Try describing MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD
+    for head_ref in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
         if git_path_exists(repo_root, head_ref) {
             if let Ok(name) = run_git_string(
                 repo_root,
@@ -942,7 +949,7 @@ pub fn resolve_conflict_side(repo_root: &Path, rel_path: &str, use_ours: bool) -
     Ok(())
 }
 
-/// Abort an in-progress merge, rebase, cherry-pick, or squash-merge conflict cleanly.
+/// Abort an in-progress merge, rebase, cherry-pick, revert, or squash-merge conflict cleanly.
 pub fn abort_merge(repo_root: &Path) -> Result<()> {
     if git_path_exists(repo_root, "MERGE_HEAD") {
         run_git_string(repo_root, &["merge", "--abort"], false)?;
@@ -950,6 +957,8 @@ pub fn abort_merge(repo_root: &Path) -> Result<()> {
         run_git_string(repo_root, &["rebase", "--abort"], false)?;
     } else if git_path_exists(repo_root, "CHERRY_PICK_HEAD") {
         run_git_string(repo_root, &["cherry-pick", "--abort"], false)?;
+    } else if git_path_exists(repo_root, "REVERT_HEAD") {
+        run_git_string(repo_root, &["revert", "--abort"], false)?;
     } else {
         run_git_string(repo_root, &["reset", "--merge"], false)?;
         if let Ok(squash_msg) =
@@ -1790,6 +1799,324 @@ pub fn create_and_checkout_branch(repo_root: &Path, new_branch: &str) -> Result<
         bail!("invalid branch name: '{name}'");
     }
     run_git_bytes(repo_root, &["checkout", "-b", name], false)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl GitResetMode {
+    pub fn git_flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "Soft",
+            Self::Mixed => "Mixed",
+            Self::Hard => "Hard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitOpOutcome {
+    Clean,
+    Conflicts(Vec<String>),
+}
+
+fn is_merge_commit(repo_root: &Path, hash: &str) -> bool {
+    let second_parent = format!("{hash}^2");
+    git_cmd(repo_root, true)
+        .args(["rev-parse", "--verify", "--quiet", &second_parent])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Cherry-pick a single commit onto the current branch.
+/// Returns `GitOpOutcome::Conflicts(paths)` when conflicts occur so the UI can open 3-Way Merge.
+pub fn cherry_pick_commit(repo_root: &Path, hash: &str) -> Result<GitOpOutcome> {
+    validate_rev(hash)?;
+    let args: Vec<&str> = if is_merge_commit(repo_root, hash) {
+        vec!["cherry-pick", "-m", "1", hash]
+    } else {
+        vec!["cherry-pick", hash]
+    };
+    let out = git_cmd(repo_root, false)
+        .args(&args)
+        .output()
+        .context("failed to run git cherry-pick")?;
+    if out.status.success() {
+        return Ok(GitOpOutcome::Clean);
+    }
+    let conflicts = unmerged_conflict_files(repo_root);
+    if !conflicts.is_empty() {
+        return Ok(GitOpOutcome::Conflicts(conflicts));
+    }
+    // Empty cherry-pick leaves CHERRY_PICK_HEAD with 0 conflicts — abort cleanly and report clearly.
+    if git_path_exists(repo_root, "CHERRY_PICK_HEAD") {
+        let _ = run_git_string(repo_root, &["cherry-pick", "--abort"], false);
+        bail!("Nothing to cherry-pick — changes are already present on this branch.");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    bail!("{}", if !stderr.is_empty() { stderr } else { stdout });
+}
+
+/// Revert a single commit on the current branch (`git revert --no-edit`).
+/// Returns `GitOpOutcome::Conflicts(paths)` when conflicts occur so the UI can open 3-Way Merge.
+pub fn revert_commit(repo_root: &Path, hash: &str) -> Result<GitOpOutcome> {
+    validate_rev(hash)?;
+    let args: Vec<&str> = if is_merge_commit(repo_root, hash) {
+        vec!["revert", "--no-edit", "-m", "1", hash]
+    } else {
+        vec!["revert", "--no-edit", hash]
+    };
+    let out = git_cmd(repo_root, false)
+        .args(&args)
+        .output()
+        .context("failed to run git revert")?;
+    if out.status.success() {
+        return Ok(GitOpOutcome::Clean);
+    }
+    let conflicts = unmerged_conflict_files(repo_root);
+    if !conflicts.is_empty() {
+        return Ok(GitOpOutcome::Conflicts(conflicts));
+    }
+    // Empty revert (e.g., commit is not on current branch or already reverted) leaves REVERT_HEAD
+    // with 0 conflicts — abort cleanly so the repo never stays stuck in reverting state.
+    if git_path_exists(repo_root, "REVERT_HEAD") {
+        let _ = run_git_string(repo_root, &["revert", "--abort"], false);
+        bail!("Nothing to revert — commit changes are not present on this branch.");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    bail!("{}", if !stderr.is_empty() { stderr } else { stdout });
+}
+
+/// Reset current branch HEAD to `hash` with `--soft`, `--mixed`, or `--hard`.
+pub fn reset_branch_to_commit(repo_root: &Path, hash: &str, mode: GitResetMode) -> Result<()> {
+    validate_rev(hash)?;
+    run_git_string(repo_root, &["reset", mode.git_flag(), hash], false)?;
+    Ok(())
+}
+
+/// Create a new branch starting at `commit_hash` (optionally checking it out immediately).
+pub fn create_branch_at_commit(
+    repo_root: &Path,
+    new_branch: &str,
+    commit_hash: &str,
+    checkout: bool,
+) -> Result<()> {
+    let name = new_branch.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid branch name: '{name}'");
+    }
+    validate_rev(commit_hash)?;
+    if checkout {
+        run_git_bytes(repo_root, &["checkout", "-b", name, commit_hash], false)?;
+    } else {
+        run_git_bytes(repo_root, &["branch", name, commit_hash], false)?;
+    }
+    Ok(())
+}
+
+/// Create a lightweight or annotated tag on `commit_hash`.
+pub fn create_tag_at_commit(
+    repo_root: &Path,
+    tag_name: &str,
+    commit_hash: &str,
+    message: Option<&str>,
+) -> Result<()> {
+    let name = tag_name.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid tag name: '{name}'");
+    }
+    validate_rev(commit_hash)?;
+    let msg = message.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(m) = msg {
+        run_git_bytes(repo_root, &["tag", "-a", name, "-m", m, commit_hash], false)?;
+    } else {
+        run_git_bytes(repo_root, &["tag", name, commit_hash], false)?;
+    }
+    Ok(())
+}
+
+/// Read the full commit message (subject + body) for a specific commit hash.
+pub fn full_commit_message(repo_root: &Path, hash: &str) -> Result<String> {
+    validate_rev(hash)?;
+    let raw = run_git_string(repo_root, &["log", "-1", "--format=%B", hash], true)?;
+    Ok(raw.trim_end().to_string())
+}
+
+/// Resolve the preferred remote name for pushing/deleting refs (`origin` if configured,
+/// otherwise the first remote).
+fn preferred_remote_name(repo_root: &Path, branch_hint: Option<&str>) -> Result<String> {
+    if let Some(br) = branch_hint {
+        let key = format!("branch.{br}.remote");
+        if let Ok(r) = run_git_string(repo_root, &["config", "--get", &key], true) {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('-') {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    let remotes_raw = run_git_string(repo_root, &["remote"], true)?;
+    let remotes: Vec<&str> = remotes_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if remotes.contains(&"origin") {
+        return Ok("origin".to_string());
+    }
+    remotes
+        .first()
+        .map(|s| (*s).to_string())
+        .ok_or_else(|| anyhow!("No Git remote configured for this repository"))
+}
+
+/// Push a specific local branch to its remote and set upstream (`git push -u <remote> <branch>`).
+pub fn push_branch(repo_root: &Path, branch: &str) -> Result<String> {
+    let name = branch.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid branch name: '{name}'");
+    }
+    let remote = preferred_remote_name(repo_root, Some(name))?;
+    let refspec = format!("refs/heads/{name}:refs/heads/{name}");
+    run_git_bytes(repo_root, &["push", "-u", &remote, &refspec], false)?;
+    Ok(remote)
+}
+
+/// Rename a local branch (`git branch -m <old> <new>`).
+pub fn rename_branch(repo_root: &Path, old_branch: &str, new_branch: &str) -> Result<()> {
+    let old = old_branch.trim();
+    let new = new_branch.trim();
+    if old.is_empty() || old.starts_with('-') || old.contains(char::is_whitespace) {
+        bail!("invalid branch name: '{old}'");
+    }
+    if new.is_empty() || new.starts_with('-') || new.contains(char::is_whitespace) {
+        bail!("invalid branch name: '{new}'");
+    }
+    run_git_bytes(repo_root, &["branch", "-m", old, new], false)?;
+    Ok(())
+}
+
+/// Delete a local branch (`git branch -d` or `-D` when `force = true`).
+pub fn delete_local_branch(repo_root: &Path, branch: &str, force: bool) -> Result<()> {
+    let name = branch.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid branch name: '{name}'");
+    }
+    let flag = if force { "-D" } else { "-d" };
+    run_git_bytes(repo_root, &["branch", flag, name], false)?;
+    Ok(())
+}
+
+/// Delete a remote-tracking branch on its remote (e.g. `origin/feat/foo` -> `git push origin --delete feat/foo`).
+pub fn delete_remote_branch(repo_root: &Path, remote_branch: &str) -> Result<(String, String)> {
+    let trimmed = remote_branch.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(char::is_whitespace) {
+        bail!("invalid remote branch: '{trimmed}'");
+    }
+    let (remote, branch) = trimmed
+        .split_once('/')
+        .ok_or_else(|| anyhow!("remote branch must include remote prefix: '{trimmed}'"))?;
+    if remote.is_empty() || branch.is_empty() || branch.starts_with('-') {
+        bail!("invalid remote branch: '{trimmed}'");
+    }
+    run_git_bytes(repo_root, &["push", remote, "--delete", branch], false)?;
+    Ok((remote.to_string(), branch.to_string()))
+}
+
+/// Push a single tag to the default remote (`git push <remote> refs/tags/<tag>`).
+pub fn push_tag(repo_root: &Path, tag_name: &str) -> Result<String> {
+    let name = tag_name.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid tag name: '{name}'");
+    }
+    let remote = preferred_remote_name(repo_root, None)?;
+    let refspec = format!("refs/tags/{name}");
+    run_git_bytes(repo_root, &["push", &remote, &refspec], false)?;
+    Ok(remote)
+}
+
+/// Delete a local tag (`git tag -d <tag>`).
+pub fn delete_local_tag(repo_root: &Path, tag_name: &str) -> Result<()> {
+    let name = tag_name.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid tag name: '{name}'");
+    }
+    run_git_bytes(repo_root, &["tag", "-d", name], false)?;
+    Ok(())
+}
+
+/// Delete a tag on the default remote (`git push <remote> --delete refs/tags/<tag>`).
+pub fn delete_remote_tag(repo_root: &Path, tag_name: &str) -> Result<String> {
+    let name = tag_name.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        bail!("invalid tag name: '{name}'");
+    }
+    let remote = preferred_remote_name(repo_root, None)?;
+    let refspec = format!("refs/tags/{name}");
+    run_git_bytes(repo_root, &["push", &remote, "--delete", &refspec], false)?;
+    Ok(remote)
+}
+
+/// Merge a branch/ref into the current HEAD.
+/// Returns `GitOpOutcome::Conflicts(files)` when conflicts occur so the UI opens 3-Way Merge.
+pub fn merge_ref_into_head(repo_root: &Path, target_ref: &str) -> Result<GitOpOutcome> {
+    validate_rev(target_ref)?;
+    let out = git_cmd(repo_root, false)
+        .args(["merge", target_ref])
+        .output()
+        .context("failed to run git merge")?;
+    if out.status.success() {
+        return Ok(GitOpOutcome::Clean);
+    }
+    let conflicts = unmerged_conflict_files(repo_root);
+    if !conflicts.is_empty() || git_path_exists(repo_root, "MERGE_HEAD") {
+        return Ok(GitOpOutcome::Conflicts(conflicts));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    bail!("{}", if !stderr.is_empty() { stderr } else { stdout });
+}
+
+/// Rebase current HEAD onto `onto_ref`.
+/// Returns `GitOpOutcome::Conflicts(files)` when conflicts occur so the UI opens 3-Way Merge.
+pub fn rebase_head_onto(repo_root: &Path, onto_ref: &str) -> Result<GitOpOutcome> {
+    validate_rev(onto_ref)?;
+    let out = git_cmd(repo_root, false)
+        .args(["rebase", onto_ref])
+        .output()
+        .context("failed to run git rebase")?;
+    if out.status.success() {
+        return Ok(GitOpOutcome::Clean);
+    }
+    let conflicts = unmerged_conflict_files(repo_root);
+    if !conflicts.is_empty() || git_path_exists(repo_root, "REBASE_HEAD") {
+        return Ok(GitOpOutcome::Conflicts(conflicts));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    bail!("{}", if !stderr.is_empty() { stderr } else { stdout });
+}
+
+/// Restore a single file from a historical commit into the current working tree & index
+/// (`git checkout <hash> -- <path>`).
+pub fn restore_file_from_commit(repo_root: &Path, hash: &str, rel_path: &str) -> Result<()> {
+    validate_rev(hash)?;
+    let _ = safe_repo_join(repo_root, rel_path)?;
+    run_git_bytes(repo_root, &["checkout", hash, "--", rel_path], false)?;
     Ok(())
 }
 
@@ -3646,5 +3973,207 @@ fn three() { println!(\"3-NEW\"); }
         // Staged blob in the Git index must hold normalized LF content even under core.autocrlf=true
         let staged = run_git_string(root, &["show", ":config.toml"], true).unwrap();
         assert_eq!(staged, "port = 8080\ntimeout = 15\n");
+    }
+
+    #[test]
+    fn test_log_commit_operations_cherry_pick_revert_reset_branch_tag() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+
+        fs::write(root.join("app.txt"), "line1\nline2\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(
+            root,
+            &["commit", "-m", "initial commit\n\ndetailed body line"],
+            false,
+        )
+        .unwrap();
+        let c1 = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        assert_eq!(
+            full_commit_message(root, &c1).unwrap(),
+            "initial commit\n\ndetailed body line"
+        );
+
+        // Create a side branch with 2 commits: 1 clean cherry-pickable, 1 conflicting
+        run_git_string(root, &["checkout", "-b", "feat/side"], false).unwrap();
+        fs::write(root.join("extra.txt"), "from side\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "add extra.txt"], false).unwrap();
+        let c_clean = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        fs::write(root.join("app.txt"), "side change\nline2\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "side edits app.txt"], false).unwrap();
+        let c_conflict = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Return to main and make a conflicting edit on app.txt
+        run_git_string(root, &["checkout", "main"], false).unwrap();
+        fs::write(root.join("app.txt"), "main change\nline2\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "main edits app.txt"], false).unwrap();
+        let c_main = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // 1. Clean cherry-pick
+        assert_eq!(
+            cherry_pick_commit(root, &c_clean).unwrap(),
+            GitOpOutcome::Clean
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("extra.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "from side\n"
+        );
+
+        // 2. Conflicting cherry-pick -> Conflicts + abort_merge recovers cleanly
+        let cp_res = cherry_pick_commit(root, &c_conflict).unwrap();
+        assert!(matches!(cp_res, GitOpOutcome::Conflicts(ref files) if files.contains(&"app.txt".to_string())));
+        assert!(is_merge_in_progress(root));
+        abort_merge(root).unwrap();
+        assert!(!is_merge_in_progress(root));
+
+        // 3. Clean revert of cherry-picked extra.txt commit
+        let picked_head = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            revert_commit(root, &picked_head).unwrap(),
+            GitOpOutcome::Clean
+        );
+        assert!(!root.join("extra.txt").exists());
+
+        // 3b. Empty/no-op revert (reverting a commit not on main) must return Err & leave repo clean!
+        assert!(revert_commit(root, &c_clean).is_err());
+        assert!(!is_merge_in_progress(root));
+
+        // 3c. Conflicting revert must return Conflicts & abort_merge recovers cleanly!
+        let rev_conflict = revert_commit(root, &c1).unwrap();
+        assert!(matches!(rev_conflict, GitOpOutcome::Conflicts(ref files) if files.contains(&"app.txt".to_string())));
+        assert!(is_merge_in_progress(root));
+        abort_merge(root).unwrap();
+        assert!(!is_merge_in_progress(root));
+
+        // 4. Create branch at historical commit (without checkout, then with checkout)
+        create_branch_at_commit(root, "hist/no-co", &c1, false).unwrap();
+        let branches = list_branches(root).unwrap();
+        assert!(branches.local.contains(&"hist/no-co".to_string()));
+        assert_eq!(branches.current.as_deref(), Some("main"));
+
+        // 5. Create lightweight and annotated tags
+        create_tag_at_commit(root, "v0.1-light", &c1, None).unwrap();
+        create_tag_at_commit(root, "v0.1-ann", &c_main, Some("Release v0.1")).unwrap();
+        let branches2 = list_branches(root).unwrap();
+        assert!(branches2.tags.contains(&"v0.1-light".to_string()));
+        assert!(branches2.tags.contains(&"v0.1-ann".to_string()));
+
+        // 6. Reset Soft -> Mixed -> Hard
+        reset_branch_to_commit(root, &c_main, GitResetMode::Soft).unwrap();
+        assert_eq!(
+            run_git_string(root, &["rev-parse", "HEAD"], true)
+                .unwrap()
+                .trim(),
+            c_main
+        );
+        reset_branch_to_commit(root, &c1, GitResetMode::Hard).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("app.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "line1\nline2\n"
+        );
+    }
+
+    #[test]
+    fn test_branch_tag_push_rename_delete_merge_rebase_and_restore_file() {
+        let bare = TempDir::new().unwrap();
+        run_git_string(bare.path(), &["init", "--bare"], false).unwrap();
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        run_git_string(
+            root,
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+
+        fs::write(root.join("main.txt"), "v1\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "init"], false).unwrap();
+        let c1 = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Push main to bare origin
+        assert_eq!(push_branch(root, "main").unwrap(), "origin");
+
+        // Create feature branch, push, rename, merge, delete local & remote
+        create_branch_at_commit(root, "feat/old", &c1, true).unwrap();
+        fs::write(root.join("feat.txt"), "hello\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "feat work"], false).unwrap();
+        assert_eq!(push_branch(root, "feat/old").unwrap(), "origin");
+
+        rename_branch(root, "feat/old", "feat/new").unwrap();
+        let br = list_branches(root).unwrap();
+        assert!(br.local.contains(&"feat/new".to_string()));
+        assert!(!br.local.contains(&"feat/old".to_string()));
+        assert!(br.remote.contains(&"origin/feat/old".to_string()));
+
+        // Delete old remote branch
+        let (rem, rem_br) = delete_remote_branch(root, "origin/feat/old").unwrap();
+        assert_eq!(rem, "origin");
+        assert_eq!(rem_br, "feat/old");
+
+        // Merge feat/new into main & delete local feat/new
+        checkout_branch(root, "main").unwrap();
+        assert_eq!(
+            merge_ref_into_head(root, "feat/new").unwrap(),
+            GitOpOutcome::Clean
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("feat.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "hello\n"
+        );
+        delete_local_branch(root, "feat/new", false).unwrap();
+
+        // Push & delete tag locally and on remote
+        create_tag_at_commit(root, "v1.0.0", &c1, Some("Release 1.0")).unwrap();
+        assert_eq!(push_tag(root, "v1.0.0").unwrap(), "origin");
+        let remote_tags = run_git_string(bare.path(), &["tag", "-l"], true).unwrap();
+        assert!(remote_tags.lines().any(|l| l.trim() == "v1.0.0"));
+
+        assert_eq!(delete_remote_tag(root, "v1.0.0").unwrap(), "origin");
+        let remote_tags_after = run_git_string(bare.path(), &["tag", "-l"], true).unwrap();
+        assert!(!remote_tags_after.lines().any(|l| l.trim() == "v1.0.0"));
+        delete_local_tag(root, "v1.0.0").unwrap();
+
+        // Modify main.txt, commit, then restore main.txt from c1
+        fs::write(root.join("main.txt"), "v2\n").unwrap();
+        run_git_string(root, &["commit", "-am", "v2"], false).unwrap();
+        restore_file_from_commit(root, &c1, "main.txt").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("main.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v1\n"
+        );
     }
 }

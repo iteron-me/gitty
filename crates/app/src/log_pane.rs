@@ -2,9 +2,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, PathBuilder, ScrollHandle,
-    SharedString, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px,
-    uniform_list,
+    AnyElement, App, Entity, FontStyle, FontWeight, MouseButton, PathBuilder, Pixels, Point,
+    ScrollHandle, SharedString, UniformListScrollHandle, Window, canvas, div, point, prelude::*,
+    px, uniform_list,
 };
 use jetdiff_git_core::{
     AuthorInfo, BranchList, ChangedFile, CommitEntry, FileTreeNode, GraphRow, SubRepoInfo,
@@ -23,6 +23,13 @@ pub enum LogFilterMenu {
     User,
     Date,
     Paths,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogRefKind {
+    Local,
+    Remote,
+    Tag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +85,13 @@ pub type LogActionCb = Arc<dyn Fn(&mut Window, &mut App)>;
 pub type BranchSelectCb = Arc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 /// `(idx, cmd_held, shift_held, window, cx)`
 pub type CommitClickCb = Arc<dyn Fn(usize, bool, bool, &mut Window, &mut App)>;
+/// `(idx, position, window, cx)`
+pub type CommitContextMenuCb = Arc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App)>;
+/// `(kind, name, is_head, position, window, cx)`
+pub type RefContextMenuCb =
+    Arc<dyn Fn(LogRefKind, String, bool, Point<Pixels>, &mut Window, &mut App)>;
+/// `(file, position, window, cx)`
+pub type LogFileContextMenuCb = Arc<dyn Fn(ChangedFile, Point<Pixels>, &mut Window, &mut App)>;
 pub type DirToggleCb = Arc<dyn Fn(String, &mut Window, &mut App)>;
 pub type FileSelectCb = Arc<dyn Fn(ChangedFile, &mut Window, &mut App)>;
 pub type MenuToggleCb = Arc<dyn Fn(Option<LogFilterMenu>, &mut Window, &mut App)>;
@@ -87,6 +101,7 @@ pub type DateSelectCb = Arc<dyn Fn(DateRangePreset, &mut Window, &mut App)>;
 pub struct LogCallbacks {
     pub on_toggle_branches: LogActionCb,
     pub on_select_branch: BranchSelectCb,
+    pub on_ref_context_menu: RefContextMenuCb,
     pub on_select_log_repo: StringSelectCb,
     pub on_toggle_author: StringSelectCb,
     pub on_clear_authors: LogActionCb,
@@ -96,9 +111,13 @@ pub struct LogCallbacks {
     pub on_toggle_filter_menu: MenuToggleCb,
     pub on_clear_filters: LogActionCb,
     pub on_click_commit: CommitClickCb,
+    pub on_commit_context_menu: CommitContextMenuCb,
+    pub on_copy_commit_hash: StringSelectCb,
+    pub on_load_more: LogActionCb,
     pub on_clear_selection: LogActionCb,
     pub on_toggle_log_dir: DirToggleCb,
     pub on_select_log_file: FileSelectCb,
+    pub on_log_file_context_menu: LogFileContextMenuCb,
 }
 
 pub struct LogRenderProps<'a> {
@@ -126,7 +145,9 @@ pub struct LogRenderProps<'a> {
     pub open_filter_menu: Option<LogFilterMenu>,
     pub commits: &'a Arc<Vec<CommitEntry>>,
     pub loading: bool,
+    pub can_load_more: bool,
     pub selected_commit_indices: &'a [usize],
+    pub selected_commit_full_message: Option<&'a str>,
     pub scroll_handle: &'a UniformListScrollHandle,
     pub branches_scroll: &'a ScrollHandle,
     pub files_scroll: &'a UniformListScrollHandle,
@@ -1063,41 +1084,89 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
 
         // Local
         if !props.branches.local.is_empty() {
-            list = list.child(section_header("LOCAL", &theme));
+            list = list.child(section_header(
+                format!("LOCAL ({})", props.branches.local.len()),
+                &theme,
+            ));
             for b in &props.branches.local {
                 let active = props.selected_branch == Some(b.as_str());
                 let is_head = props.branches.current.as_deref() == Some(b.as_str());
                 let cb = callbacks.on_select_branch.clone();
+                let rcb = callbacks.on_ref_context_menu.clone();
                 let b_owned = b.clone();
-                list = list.child(branch_item(b, active, is_head, theme.git_modified, &theme, move |w, cx| {
-                    cb(Some(b_owned.clone()), w, cx);
-                }));
+                let b_ctx = b.clone();
+                list = list.child(branch_item(
+                    "local",
+                    b,
+                    active,
+                    is_head,
+                    theme.git_modified,
+                    &theme,
+                    move |w, cx| {
+                        cb(Some(b_owned.clone()), w, cx);
+                    },
+                    move |pos, w, cx| {
+                        rcb(LogRefKind::Local, b_ctx.clone(), is_head, pos, w, cx);
+                    },
+                ));
             }
         }
 
         // Remote
         if !props.branches.remote.is_empty() {
-            list = list.child(section_header("REMOTE", &theme));
-            for b in props.branches.remote.iter().take(24) {
+            list = list.child(section_header(
+                format!("REMOTE ({})", props.branches.remote.len()),
+                &theme,
+            ));
+            for b in &props.branches.remote {
                 let active = props.selected_branch == Some(b.as_str());
                 let cb = callbacks.on_select_branch.clone();
+                let rcb = callbacks.on_ref_context_menu.clone();
                 let b_owned = b.clone();
-                list = list.child(branch_item(b, active, false, theme.badge_remote_fg, &theme, move |w, cx| {
-                    cb(Some(b_owned.clone()), w, cx);
-                }));
+                let b_ctx = b.clone();
+                list = list.child(branch_item(
+                    "remote",
+                    b,
+                    active,
+                    false,
+                    theme.badge_remote_fg,
+                    &theme,
+                    move |w, cx| {
+                        cb(Some(b_owned.clone()), w, cx);
+                    },
+                    move |pos, w, cx| {
+                        rcb(LogRefKind::Remote, b_ctx.clone(), false, pos, w, cx);
+                    },
+                ));
             }
         }
 
         // Tags
         if !props.branches.tags.is_empty() {
-            list = list.child(section_header("TAGS", &theme));
-            for t in props.branches.tags.iter().take(16) {
+            list = list.child(section_header(
+                format!("TAGS ({})", props.branches.tags.len()),
+                &theme,
+            ));
+            for t in &props.branches.tags {
                 let active = props.selected_branch == Some(t.as_str());
                 let cb = callbacks.on_select_branch.clone();
+                let rcb = callbacks.on_ref_context_menu.clone();
                 let t_owned = t.clone();
-                list = list.child(branch_item(t, active, false, theme.badge_tag_fg, &theme, move |w, cx| {
-                    cb(Some(t_owned.clone()), w, cx);
-                }));
+                let t_ctx = t.clone();
+                list = list.child(branch_item(
+                    "tag",
+                    t,
+                    active,
+                    false,
+                    theme.badge_tag_fg,
+                    &theme,
+                    move |w, cx| {
+                        cb(Some(t_owned.clone()), w, cx);
+                    },
+                    move |pos, w, cx| {
+                        rcb(LogRefKind::Tag, t_ctx.clone(), false, pos, w, cx);
+                    },
+                ));
             }
         }
 
@@ -1110,8 +1179,12 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
     let commits_arc = props.commits.clone();
     let selected_set: HashSet<usize> = props.selected_commit_indices.iter().copied().collect();
     let on_click_commit = callbacks.on_click_commit.clone();
+    let on_ctx_commit = callbacks.on_commit_context_menu.clone();
+    let on_load_more = callbacks.on_load_more.clone();
     let row_h = metrics::LOG_ROW_HEIGHT;
     let commit_count = commits_arc.len();
+    let total_list_rows = commit_count + usize::from(props.can_load_more);
+    let loading_more = props.loading;
 
     let graph_list: AnyElement = if props.loading && commit_count == 0 {
         div()
@@ -1136,12 +1209,40 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
             .child("No matching commits")
             .into_any_element()
     } else {
-        uniform_list("log-commit-list", commit_count, move |range, _window, _cx| {
+        uniform_list("log-commit-list", total_list_rows, move |range, _window, _cx| {
             range
                 .map(|idx| {
+                    if idx >= commit_count {
+                        let more_cb = on_load_more.clone();
+                        return div()
+                            .id("log-load-more-row")
+                            .h(px(row_h))
+                            .w_full()
+                            .bg(theme.editor_bg)
+                            .hover(|s| s.bg(theme.list_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.border_focus)
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                if !loading_more {
+                                    more_cb(window, cx);
+                                }
+                            })
+                            .child(if loading_more {
+                                "Loading more commits…"
+                            } else {
+                                "Load older commits…"
+                            })
+                            .into_any_element();
+                    }
                     let c = &commits_arc[idx];
                     let is_selected = selected_set.contains(&idx);
                     let click_cb = on_click_commit.clone();
+                    let ctx_cb = on_ctx_commit.clone();
 
                     let mut badges_row = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
                     for r in c.refs.iter().take(3) {
@@ -1187,6 +1288,10 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                             let cmd = ev.modifiers.platform || ev.modifiers.control;
                             let shift = ev.modifiers.shift;
                             click_cb(idx, cmd, shift, window, cx);
+                        })
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            ctx_cb(idx, ev.position, window, cx);
+                            cx.stop_propagation();
                         })
                         .child(render_graph_cell(c.graph.clone(), row_h, row_bg, theme))
                         .child(badges_row)
@@ -1303,16 +1408,42 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
         }
         [idx] => {
             if let Some(c) = props.commits.get(*idx) {
+                let copy_cb = callbacks.on_copy_commit_hash.clone();
+                let full_hash = c.hash.clone();
+                let body_text = props.selected_commit_full_message.and_then(|full| {
+                    let trimmed = full.trim();
+                    let rest = trimmed
+                        .split_once('\n')
+                        .map(|(_, r)| r.trim())
+                        .unwrap_or("");
+                    (!rest.is_empty()).then(|| rest.to_string())
+                });
                 detail_header = detail_header
                     .child(
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_bright)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
                             .child(c.subject.clone()),
                     )
+                    .when_some(body_text, |el, body| {
+                        el.child(
+                            div()
+                                .id("log-commit-body-scroll")
+                                .w_full()
+                                .max_h(px(74.0))
+                                .overflow_y_scroll()
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded(px(4.5))
+                                .bg(theme.editor_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .child(body),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -1322,8 +1453,27 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                             .text_color(theme.text_muted)
                             .child(
                                 div()
+                                    .id("log-detail-copy-hash")
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.5))
+                                    .hover(|s| s.bg(theme.list_hover))
+                                    .cursor_pointer()
                                     .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
                                     .text_color(theme.badge_branch_fg)
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| {
+                                            crate::ui_helpers::GittyTooltip::new(
+                                                "Copy Commit Hash",
+                                                None,
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        copy_cb(full_hash.clone(), window, cx);
+                                        cx.stop_propagation();
+                                    })
                                     .child(c.short_hash.clone()),
                             )
                             .child(c.author_name.clone())
@@ -1354,6 +1504,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
     let selected_log_owned = props.selected_log_file.map(str::to_string);
     let on_toggle_dir = callbacks.on_toggle_log_dir.clone();
     let on_select_file = callbacks.on_select_log_file.clone();
+    let on_file_ctx = callbacks.on_log_file_context_menu.clone();
 
     let files_list_el = uniform_list(
         "log-files-uniform-list",
@@ -1410,7 +1561,9 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                         let indent = 8.0 + *depth as f32 * 14.0 + 12.0;
                         let is_selected = selected_log_owned.as_deref() == Some(file.path.as_str());
                         let file_clone = file.clone();
+                        let file_ctx = file.clone();
                         let sel_cb = on_select_file.clone();
+                        let fctx_cb = on_file_ctx.clone();
                         let status_color = file_status_color(file.status, &theme);
                         div()
                             .h(px(metrics::TREE_ROW_HEIGHT))
@@ -1436,6 +1589,10 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                             .overflow_hidden()
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 sel_cb(file_clone.clone(), window, cx);
+                            })
+                            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                fctx_cb(file_ctx.clone(), ev.position, window, cx);
+                                cx.stop_propagation();
                             })
                             .child(file_type_icon(&file.path, &theme))
                             .child(
@@ -1551,7 +1708,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
     root.into_any_element()
 }
 
-fn section_header(title: &'static str, theme: &JetBrainsDarkTheme) -> AnyElement {
+fn section_header(title: String, theme: &JetBrainsDarkTheme) -> AnyElement {
     div()
         .flex_shrink_0()
         .mt(px(8.0))
@@ -1564,16 +1721,19 @@ fn section_header(title: &'static str, theme: &JetBrainsDarkTheme) -> AnyElement
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn branch_item(
+    kind_prefix: &'static str,
     name: &str,
     active: bool,
     is_head: bool,
     dot_color: gpui::Hsla,
     theme: &JetBrainsDarkTheme,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_right_click: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
-        .id(SharedString::from(format!("log-branch-{name}")))
+        .id(SharedString::from(format!("log-ref-{kind_prefix}-{name}")))
         .h(px(25.0))
         .flex_shrink_0()
         .px(px(10.0))
@@ -1596,6 +1756,10 @@ fn branch_item(
         .gap(px(6.0))
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| on_click(window, cx))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            on_right_click(ev.position, window, cx);
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .w(px(6.0))

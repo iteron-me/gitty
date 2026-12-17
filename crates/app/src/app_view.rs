@@ -16,20 +16,25 @@ use gpui::{
 use jetdiff_diff_engine::{ConflictResolution, DiffOptions, SideRow, compute_diff};
 use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
-    FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
-    WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy, abort_merge, add_file_to_git,
-    build_file_tree, canonicalize_clean, capture_working_tree_snapshot, checkout_branch,
-    checkout_remote_branch, collect_dir_keys, collect_node_paths, commit_partial,
-    compute_group_check_state, create_and_checkout_branch, default_worktree_merge_message,
-    delete_file_from_repo, discover_repo_root, discover_sub_repos, fetch, file_patch_text,
-    git_blame, git_common_dir, git_log, is_merge_in_progress, last_commit_message, list_authors,
-    list_branches, list_stashes, list_top_level_dirs, list_tracked_files, list_worktrees,
-    merge_worktree_into_base, multi_commit_changed_files, prune_worktrees, pull, push,
+    FileTreeNode, GitOpOutcome, GitResetMode, LogFilter, MultiCommitFile, PartialFileCommit,
+    RepoInfo, StashEntry, SubRepoInfo, WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy,
+    abort_merge, add_file_to_git, build_file_tree, canonicalize_clean,
+    capture_working_tree_snapshot, checkout_branch, checkout_remote_branch, cherry_pick_commit,
+    collect_dir_keys, collect_node_paths, commit_partial, compute_group_check_state,
+    create_and_checkout_branch, create_branch_at_commit, create_tag_at_commit,
+    default_worktree_merge_message, delete_file_from_repo, delete_local_branch, delete_local_tag,
+    delete_remote_branch, delete_remote_tag, discover_repo_root, discover_sub_repos, fetch,
+    file_patch_text, full_commit_message, git_blame, git_common_dir, git_log, is_merge_in_progress,
+    last_commit_message, list_authors, list_branches, list_stashes, list_top_level_dirs,
+    list_tracked_files, list_worktrees, merge_ref_into_head, merge_worktree_into_base,
+    multi_commit_changed_files, prune_worktrees, pull, push, push_branch, push_tag,
     read_commit_diff_contents, read_merge_stages, read_stash_file_contents,
-    read_working_diff_contents, read_working_diff_contents_against, remove_worktree, repo_info,
-    resolve_conflict_delete, resolve_conflict_file, resolve_conflict_side, revert_hunk_on_disk, rollback_file,
-    stash_apply, stash_changed_files, stash_drop, stash_pop, stash_push, status, status_vs_base,
-    status_vs_snapshot, strip_windows_verbatim_prefix, write_working_file_on_disk,
+    read_working_diff_contents, read_working_diff_contents_against, rebase_head_onto,
+    remove_worktree, rename_branch, repo_info, reset_branch_to_commit, resolve_conflict_delete,
+    resolve_conflict_file, resolve_conflict_side, restore_file_from_commit, revert_commit,
+    revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
+    stash_push, status, status_vs_base, status_vs_snapshot, strip_windows_verbatim_prefix,
+    write_working_file_on_disk,
 };
 use jetdiff_syntax::{highlight_file, is_fast_inline_highlight};
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
@@ -49,8 +54,8 @@ use crate::diff_pane::{
     side_by_side_display_row_for_line,
 };
 use crate::log_pane::{
-    DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, extract_tracked_dirs,
-    filter_repo_paths, render_log_view,
+    DateRangePreset, LogCallbacks, LogFilterMenu, LogRefKind, LogRenderProps,
+    extract_tracked_dirs, filter_repo_paths, render_log_view,
 };
 use crate::merge_pane::{
     LoadedMerge3, MergeCaret, MergePaneCallbacks, MergePaneProps, render_merge_pane,
@@ -296,6 +301,30 @@ enum ConfirmAction {
         stash_ref: String,
         message: String,
     },
+    DeleteLocalBranch {
+        repo_root: PathBuf,
+        branch: String,
+        force: bool,
+    },
+    DeleteRemoteBranch {
+        repo_root: PathBuf,
+        remote_branch: String,
+    },
+    DeleteLocalTag {
+        repo_root: PathBuf,
+        tag: String,
+    },
+    DeleteRemoteTag {
+        repo_root: PathBuf,
+        tag: String,
+    },
+    RestoreFileFromCommit {
+        repo_root: PathBuf,
+        repo_rel: String,
+        hash: String,
+        short_hash: String,
+        path: String,
+    },
     RevertHunk {
         repo_root: PathBuf,
         file_key: String,
@@ -377,6 +406,53 @@ struct ContextMenuState {
     repo_root: PathBuf,
     file: ChangedFile,
     position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+struct LogCommitMenuState {
+    repo_root: PathBuf,
+    repo_rel: String,
+    commit: CommitEntry,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+enum LogCommitModalKind {
+    Reset { mode: GitResetMode },
+    NewBranch { checkout: bool },
+    RenameBranch { old_name: String },
+    CreateTag,
+}
+
+#[derive(Debug, Clone)]
+struct LogRefMenuState {
+    repo_root: PathBuf,
+    repo_rel: String,
+    kind: LogRefKind,
+    name: String,
+    is_head: bool,
+    current_branch: Option<String>,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+struct LogFileMenuState {
+    repo_root: PathBuf,
+    repo_rel: String,
+    commit_hash: String,
+    commit_short: String,
+    file: ChangedFile,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+struct LogCommitModal {
+    repo_root: PathBuf,
+    repo_rel: String,
+    commit: CommitEntry,
+    kind: LogCommitModalKind,
+    running: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -578,8 +654,10 @@ pub struct JetDiffApp {
     /// When filtering by a single file, auto-open & keep locked on that file's Diff across commits.
     log_auto_open_history_file: bool,
     log_commits: Arc<Vec<CommitEntry>>,
+    log_limit: usize,
     log_loading: bool,
     log_selected_indices: Vec<usize>,
+    log_selected_full_message: Option<String>,
     log_last_clicked_idx: Option<usize>,
     log_scroll: UniformListScrollHandle,
     log_branches_scroll: ScrollHandle,
@@ -605,6 +683,12 @@ pub struct JetDiffApp {
     // Overlays
     confirm_modal: Option<ConfirmAction>,
     context_menu: Option<ContextMenuState>,
+    log_commit_menu: Option<LogCommitMenuState>,
+    log_ref_menu: Option<LogRefMenuState>,
+    log_file_menu: Option<LogFileMenuState>,
+    log_commit_modal: Option<LogCommitModal>,
+    log_modal_primary_input: Entity<TextInput>,
+    log_modal_secondary_input: Entity<TextInput>,
 
     // Async generation counters (prevent stale background updates)
     open_gen: u64,
@@ -671,6 +755,9 @@ impl JetDiffApp {
             cx.new(|cx| TextInput::new("sk-... (optional for local Ollama)", false, cx));
         let ai_api_model_input =
             cx.new(|cx| TextInput::new("gpt-4o-mini / deepseek-chat / qwen2.5-coder", false, cx));
+        let log_modal_primary_input = cx.new(|cx| TextInput::new("Name…", false, cx));
+        let log_modal_secondary_input =
+            cx.new(|cx| TextInput::new("Annotation message (optional)…", false, cx));
 
         let saved_cfg = load_gitty_config();
         let saved_theme_pref = saved_cfg.theme_pref;
@@ -760,6 +847,25 @@ impl JetDiffApp {
                 this.refresh_status_fast_async(None, true, cx);
             }
         }));
+
+        subscriptions.push(cx.subscribe_in(
+            &log_modal_primary_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| {
+                if matches!(event, TextInputEvent::Submit) {
+                    this.execute_log_commit_modal(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &log_modal_secondary_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| {
+                if matches!(event, TextInputEvent::Submit) {
+                    this.execute_log_commit_modal(window, cx);
+                }
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &commit_input,
@@ -1086,8 +1192,10 @@ impl JetDiffApp {
             log_path_filter_is_dir: false,
             log_auto_open_history_file: false,
             log_commits: Arc::new(Vec::new()),
+            log_limit: 400,
             log_loading: false,
             log_selected_indices: Vec::new(),
+            log_selected_full_message: None,
             log_last_clicked_idx: None,
             log_scroll: UniformListScrollHandle::new(),
             log_branches_scroll: ScrollHandle::new(),
@@ -1111,6 +1219,12 @@ impl JetDiffApp {
             log_search_idx: 0,
             confirm_modal: None,
             context_menu: None,
+            log_commit_menu: None,
+            log_ref_menu: None,
+            log_file_menu: None,
+            log_commit_modal: None,
+            log_modal_primary_input,
+            log_modal_secondary_input,
             open_gen: 0,
             status_gen: 0,
             meta_gen: 0,
@@ -1435,6 +1549,12 @@ impl JetDiffApp {
                 app.log_selected_authors.clear();
                 app.log_selected_date = DateRangePreset::All;
                 app.log_open_filter_menu = None;
+                app.log_commit_menu = None;
+                app.log_ref_menu = None;
+                app.log_file_menu = None;
+                app.log_commit_modal = None;
+                app.log_limit = 400;
+                app.log_selected_full_message = None;
                 app.log_path_filter.clear();
                 app.log_path_filter_is_dir = false;
                 app.log_auto_open_history_file = false;
@@ -3595,6 +3715,184 @@ impl JetDiffApp {
                 })
                 .detach();
             }
+            ConfirmAction::DeleteLocalBranch {
+                repo_root,
+                branch,
+                force,
+            } => {
+                let br_display = branch.clone();
+                let root_retry = repo_root.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { delete_local_branch(&repo_root, &branch, force) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            if app.log_selected_branch.as_deref() == Some(br_display.as_str()) {
+                                app.log_selected_branch = None;
+                            }
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Deleted branch '{br_display}'"),
+                            });
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            if !force && err_str.contains("not fully merged") {
+                                app.confirm_modal = Some(ConfirmAction::DeleteLocalBranch {
+                                    repo_root: root_retry,
+                                    branch: br_display,
+                                    force: true,
+                                });
+                            } else {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: format!("Delete branch failed: {err_str}"),
+                                });
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::DeleteRemoteBranch {
+                repo_root,
+                remote_branch,
+            } => {
+                let rb_display = remote_branch.clone();
+                self.status_banner = Some(StatusBanner {
+                    is_error: false,
+                    message: format!("Deleting remote branch '{rb_display}'…"),
+                });
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { delete_remote_branch(&repo_root, &remote_branch) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok((rem, br)) => {
+                            if app.log_selected_branch.as_deref() == Some(rb_display.as_str()) {
+                                app.log_selected_branch = None;
+                            }
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Deleted remote branch '{br}' on {rem}"),
+                            });
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!("Delete remote branch failed: {err}"),
+                            });
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::DeleteLocalTag { repo_root, tag } => {
+                let tag_display = tag.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { delete_local_tag(&repo_root, &tag) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            if app.log_selected_branch.as_deref() == Some(tag_display.as_str()) {
+                                app.log_selected_branch = None;
+                            }
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Deleted local tag '{tag_display}'"),
+                            });
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!("Delete tag failed: {err}"),
+                            });
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::DeleteRemoteTag { repo_root, tag } => {
+                let tag_display = tag.clone();
+                self.status_banner = Some(StatusBanner {
+                    is_error: false,
+                    message: format!("Deleting remote tag '{tag_display}'…"),
+                });
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { delete_remote_tag(&repo_root, &tag) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(rem) => {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Deleted tag '{tag_display}' on {rem}"),
+                            });
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!("Delete remote tag failed: {err}"),
+                            });
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            ConfirmAction::RestoreFileFromCommit {
+                repo_root,
+                repo_rel,
+                hash,
+                short_hash,
+                path,
+            } => {
+                let path_display = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { restore_file_from_commit(&repo_root, &hash, &path) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Restored {path_display} from {short_hash}"),
+                            });
+                            app.suppress_watcher_until =
+                                Some(std::time::Instant::now() + Duration::from_millis(500));
+                            app.refresh_status_fast_async(Some(repo_rel), true, cx);
+                        }
+                        Err(err) => {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!("Restore file failed: {err}"),
+                            });
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             ConfirmAction::RevertHunk {
                 repo_root,
                 file_key,
@@ -4809,7 +5107,7 @@ impl JetDiffApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 15] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 17] {
         [
             &self.commit_input,
             &self.review_input,
@@ -4826,6 +5124,8 @@ impl JetDiffApp {
             &self.ai_api_url_input,
             &self.ai_api_key_input,
             &self.ai_api_model_input,
+            &self.log_modal_primary_input,
+            &self.log_modal_secondary_input,
         ]
     }
 
@@ -5292,7 +5592,7 @@ impl JetDiffApp {
             since: self.log_selected_date.git_since().map(str::to_string),
             query: self.log_query_input.read(cx).text().to_string(),
             path: self.log_path_filter.clone(),
-            limit: 400,
+            limit: self.log_limit,
         };
 
         cx.spawn(async move |this, cx| {
@@ -5383,18 +5683,34 @@ impl JetDiffApp {
             return;
         }
 
+        let single_hash = if commits_newest_first.len() == 1 {
+            Some(commits_newest_first[0].0.clone())
+        } else {
+            None
+        };
+        if single_hash.is_none() {
+            self.log_selected_full_message = None;
+        }
+
         self.log_files_gen = self.log_files_gen.wrapping_add(1);
         let epoch = self.log_files_gen;
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let (res, full_msg) = cx
                 .background_executor()
-                .spawn(async move { multi_commit_changed_files(&root, &commits_newest_first) })
+                .spawn(async move {
+                    let files_res = multi_commit_changed_files(&root, &commits_newest_first);
+                    let msg = single_hash
+                        .as_deref()
+                        .and_then(|h| full_commit_message(&root, h).ok());
+                    (files_res, msg)
+                })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
                 if app.log_files_gen != epoch {
                     return;
                 }
+                app.log_selected_full_message = full_msg;
                 if let Ok(multi_files) = res {
                     let files: Vec<ChangedFile> =
                         multi_files.iter().map(|m| m.file.clone()).collect();
@@ -12002,11 +12318,35 @@ impl JetDiffApp {
                 move |branch, _, cx| {
                     e.update(cx, |this, cx| {
                         this.log_selected_branch = branch;
+                        this.log_limit = 400;
                         this.log_selected_indices.clear();
                         this.log_last_clicked_idx = None;
                         this.log_open_filter_menu = None;
                         this.load_log_async(cx);
                         cx.notify();
+                    });
+                }
+            }),
+            on_ref_context_menu: Arc::new({
+                let e = entity.clone();
+                move |kind, name, is_head, pos, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_open_filter_menu = None;
+                        this.context_menu = None;
+                        this.log_commit_menu = None;
+                        this.log_file_menu = None;
+                        if let Some(repo_root) = this.active_log_repo_root() {
+                            this.log_ref_menu = Some(LogRefMenuState {
+                                repo_root,
+                                repo_rel: this.log_repo_rel.clone(),
+                                kind,
+                                name,
+                                is_head,
+                                current_branch: this.branches.current.clone(),
+                                position: pos,
+                            });
+                            cx.notify();
+                        }
                     });
                 }
             }),
@@ -12152,6 +12492,55 @@ impl JetDiffApp {
                     });
                 }
             }),
+            on_commit_context_menu: Arc::new({
+                let e = entity.clone();
+                move |idx, pos, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_open_filter_menu = None;
+                        this.context_menu = None;
+                        if let Some(commit) = this.log_commits.get(idx).cloned()
+                            && let Some(repo_root) = this.active_log_repo_root()
+                        {
+                            if !this.log_selected_indices.contains(&idx) {
+                                this.log_selected_indices = vec![idx];
+                                this.log_last_clicked_idx = Some(idx);
+                                this.load_log_commit_files_async(cx);
+                            }
+                            this.log_commit_menu = Some(LogCommitMenuState {
+                                repo_root,
+                                repo_rel: this.log_repo_rel.clone(),
+                                commit,
+                                position: pos,
+                            });
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
+            on_copy_commit_hash: Arc::new({
+                let e = entity.clone();
+                move |full_hash, _, cx| {
+                    e.update(cx, |this, cx| {
+                        let short: String = full_hash.chars().take(7).collect();
+                        cx.write_to_clipboard(ClipboardItem::new_string(full_hash));
+                        this.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Copied commit hash {short}"),
+                        });
+                        cx.notify();
+                    });
+                }
+            }),
+            on_load_more: Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_limit = this.log_limit.saturating_add(400);
+                        this.load_log_async(cx);
+                        cx.notify();
+                    });
+                }
+            }),
             on_clear_selection: Arc::new({
                 let e = entity.clone();
                 move |_, cx| {
@@ -12184,8 +12573,34 @@ impl JetDiffApp {
                     });
                 }
             }),
+            on_log_file_context_menu: Arc::new({
+                let e = entity.clone();
+                move |file, pos, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.log_open_filter_menu = None;
+                        this.context_menu = None;
+                        this.log_commit_menu = None;
+                        this.log_ref_menu = None;
+                        if let Some(repo_root) = this.active_log_repo_root()
+                            && let Some(&first_idx) = this.log_selected_indices.first()
+                            && let Some(commit) = this.log_commits.get(first_idx)
+                        {
+                            this.log_file_menu = Some(LogFileMenuState {
+                                repo_root,
+                                repo_rel: this.log_repo_rel.clone(),
+                                commit_hash: commit.hash.clone(),
+                                commit_short: commit.short_hash.clone(),
+                                file,
+                                position: pos,
+                            });
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
         };
 
+        let can_load_more = self.log_commits.len() >= self.log_limit;
         render_log_view(LogRenderProps {
             show_branches: self.show_branches_panel,
             sub_repos: &self.sub_repos,
@@ -12209,7 +12624,9 @@ impl JetDiffApp {
             open_filter_menu: self.log_open_filter_menu,
             commits: &self.log_commits,
             loading: self.log_loading,
+            can_load_more,
             selected_commit_indices: &self.log_selected_indices,
+            selected_commit_full_message: self.log_selected_full_message.as_deref(),
             scroll_handle: &self.log_scroll,
             branches_scroll: &self.log_branches_scroll,
             files_scroll: &self.log_files_scroll,
@@ -13610,6 +14027,2174 @@ impl JetDiffApp {
         cx.notify();
     }
 
+    // ─── Log Commit Context Menu & Action Modals ─────────────────────────────
+
+    fn open_log_commit_modal(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        commit: CommitEntry,
+        kind: LogCommitModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.log_commit_menu = None;
+        self.log_ref_menu = None;
+        self.log_file_menu = None;
+        self.log_modal_primary_input.update(cx, |inp, cx| {
+            inp.clear(cx);
+            match &kind {
+                LogCommitModalKind::NewBranch { .. } => {
+                    inp.set_placeholder("e.g. feat/hotfix-login", cx);
+                }
+                LogCommitModalKind::RenameBranch { old_name } => {
+                    inp.set_placeholder("New branch name…", cx);
+                    inp.set_text(old_name.clone(), cx);
+                }
+                LogCommitModalKind::CreateTag => {
+                    inp.set_placeholder("e.g. v1.0.0", cx);
+                }
+                LogCommitModalKind::Reset { .. } => {}
+            }
+        });
+        self.log_modal_secondary_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        let focus_primary = matches!(
+            kind,
+            LogCommitModalKind::NewBranch { .. }
+                | LogCommitModalKind::RenameBranch { .. }
+                | LogCommitModalKind::CreateTag
+        );
+        self.log_commit_modal = Some(LogCommitModal {
+            repo_root,
+            repo_rel,
+            commit,
+            kind,
+            running: false,
+            error: None,
+        });
+        if focus_primary {
+            let fh = self.log_modal_primary_input.focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    fn synthetic_ref_commit_entry(ref_name: &str, subtitle: &str) -> CommitEntry {
+        CommitEntry {
+            hash: ref_name.to_string(),
+            short_hash: ref_name.to_string(),
+            parents: Vec::new(),
+            author_name: String::new(),
+            author_email: String::new(),
+            timestamp: 0,
+            relative_time: String::new(),
+            subject: subtitle.to_string(),
+            refs: Vec::new(),
+            graph: jetdiff_git_core::GraphRow {
+                lane: 0,
+                lane_color: 0,
+                pass_through_lanes: Vec::new(),
+                outgoing_edges: Vec::new(),
+                incoming_edges: Vec::new(),
+                max_lanes: 1,
+            },
+        }
+    }
+
+    fn handle_log_commit_conflict_transition(
+        &mut self,
+        op_name: &str,
+        target_label: &str,
+        repo_root: PathBuf,
+        repo_rel: &str,
+        conflicts: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.merge_in_progress = true;
+        self.merge_raw_diff_override = false;
+        self.active_view = ActiveView::Commit;
+        self.sidebar_tab = CommitSidebarTab::Changes;
+        if self.changes_scope != ChangesScope::Working {
+            self.changes_scope = ChangesScope::Working;
+            self.changes_scope_user_pinned = true;
+        }
+        if let Some(first) = conflicts.first() {
+            let key = make_file_key(repo_rel, first);
+            self.selected_file_path = Some(key.clone());
+            self.load_selected_merge_3way_async(
+                repo_root,
+                repo_rel.to_string(),
+                key,
+                first.clone(),
+                cx,
+            );
+        }
+        let n = conflicts.len();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!(
+                "{op_name} of {target_label} has {n} conflict{} — resolve in 3-Way Merge",
+                if n == 1 { "" } else { "s" }
+            ),
+        });
+        self.refresh_status_fast_async(Some(repo_rel.to_string()), true, cx);
+        self.load_log_async(cx);
+    }
+
+    fn reveal_new_head_commit_in_log(&mut self, cx: &mut Context<Self>) {
+        // If Log was filtered to another branch/tag, show All Branches so the newly created HEAD commit is visible immediately!
+        if let Some(sel_br) = self.log_selected_branch.as_deref()
+            && self.branches.current.as_deref() != Some(sel_br)
+        {
+            self.log_selected_branch = None;
+        }
+        self.log_selected_indices = vec![0];
+        self.log_last_clicked_idx = Some(0);
+        self.log_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh_repo_async(true, cx);
+        self.load_log_async(cx);
+    }
+
+    fn cherry_pick_log_commit_async(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        commit: CommitEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let hash = commit.hash.clone();
+        let short = commit.short_hash.clone();
+        let subject = commit.subject.clone();
+        let root_for_conflict = repo_root.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Cherry-picking {short}…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { cherry_pick_commit(&repo_root, &hash) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(GitOpOutcome::Clean) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Cherry-picked {short} ({subject})"),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.reveal_new_head_commit_in_log(cx);
+                }
+                Ok(GitOpOutcome::Conflicts(files)) => {
+                    app.handle_log_commit_conflict_transition(
+                        "Cherry-pick",
+                        &short,
+                        root_for_conflict,
+                        &repo_rel,
+                        files,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Cherry-pick {short} failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn revert_log_commit_async(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        commit: CommitEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let hash = commit.hash.clone();
+        let short = commit.short_hash.clone();
+        let subject = commit.subject.clone();
+        let root_for_conflict = repo_root.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Reverting {short}…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { revert_commit(&repo_root, &hash) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(GitOpOutcome::Clean) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Reverted {short} ({subject})"),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.reveal_new_head_commit_in_log(cx);
+                }
+                Ok(GitOpOutcome::Conflicts(files)) => {
+                    app.handle_log_commit_conflict_transition(
+                        "Revert",
+                        &short,
+                        root_for_conflict,
+                        &repo_rel,
+                        files,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Revert {short} failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn push_log_branch_async(&mut self, repo_root: PathBuf, branch: String, cx: &mut Context<Self>) {
+        let display = branch.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Pushing branch '{display}'…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { push_branch(&repo_root, &branch) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(remote) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Pushed '{display}' to {remote}"),
+                    });
+                    app.refresh_repo_async(true, cx);
+                    app.load_log_async(cx);
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Push '{display}' failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn push_log_tag_async(&mut self, repo_root: PathBuf, tag: String, cx: &mut Context<Self>) {
+        let display = tag.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Pushing tag '{display}'…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { push_tag(&repo_root, &tag) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(remote) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Pushed tag '{display}' to {remote}"),
+                    });
+                    app.refresh_repo_async(true, cx);
+                    app.load_log_async(cx);
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Push tag '{display}' failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn checkout_log_ref_async(
+        &mut self,
+        repo_root: PathBuf,
+        kind: LogRefKind,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let display = name.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Switching to '{display}'…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match kind {
+                        LogRefKind::Remote => checkout_remote_branch(&repo_root, &name),
+                        _ => checkout_branch(&repo_root, &name).map(|()| name),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(local_name) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Checked out '{local_name}'"),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.refresh_repo_async(true, cx);
+                    app.load_log_async(cx);
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Checkout '{display}' failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn merge_log_ref_async(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        target_ref: String,
+        cx: &mut Context<Self>,
+    ) {
+        let display = target_ref.clone();
+        let root_for_conflict = repo_root.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Merging '{display}'…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { merge_ref_into_head(&repo_root, &target_ref) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(GitOpOutcome::Clean) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Merged '{display}' into current branch"),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.reveal_new_head_commit_in_log(cx);
+                }
+                Ok(GitOpOutcome::Conflicts(files)) => {
+                    app.handle_log_commit_conflict_transition(
+                        "Merge",
+                        &display,
+                        root_for_conflict,
+                        &repo_rel,
+                        files,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Merge '{display}' failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rebase_log_ref_async(
+        &mut self,
+        repo_root: PathBuf,
+        repo_rel: String,
+        onto_ref: String,
+        cx: &mut Context<Self>,
+    ) {
+        let display = onto_ref.clone();
+        let root_for_conflict = repo_root.clone();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: format!("Rebasing onto '{display}'…"),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rebase_head_onto(&repo_root, &onto_ref) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(GitOpOutcome::Clean) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Rebased current branch onto '{display}'"),
+                    });
+                    app.suppress_watcher_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(500));
+                    app.reveal_new_head_commit_in_log(cx);
+                }
+                Ok(GitOpOutcome::Conflicts(files)) => {
+                    app.handle_log_commit_conflict_transition(
+                        "Rebase",
+                        &display,
+                        root_for_conflict,
+                        &repo_rel,
+                        files,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    app.status_banner = Some(StatusBanner {
+                        is_error: true,
+                        message: format!("Rebase onto '{display}' failed: {err}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_log_commit_message_async(
+        &mut self,
+        repo_root: PathBuf,
+        commit: CommitEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let hash = commit.hash.clone();
+        let short = commit.short_hash.clone();
+        let fallback = commit.subject.clone();
+        cx.spawn(async move |this, cx| {
+            let msg = cx
+                .background_executor()
+                .spawn(async move { full_commit_message(&repo_root, &hash) })
+                .await
+                .unwrap_or(fallback);
+            let _ = this.update(cx, |app, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(msg));
+                app.status_banner = Some(StatusBanner {
+                    is_error: false,
+                    message: format!("Copied commit message of {short}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute_log_commit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.log_commit_modal.as_mut() else {
+            return;
+        };
+        if modal.running {
+            return;
+        }
+        let repo_root = modal.repo_root.clone();
+        let repo_rel = modal.repo_rel.clone();
+        let hash = modal.commit.hash.clone();
+        let short = modal.commit.short_hash.clone();
+        let kind = modal.kind.clone();
+
+        match kind {
+            LogCommitModalKind::RenameBranch { old_name } => {
+                let new_name = self
+                    .log_modal_primary_input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                if new_name.is_empty()
+                    || new_name.starts_with('-')
+                    || new_name.contains(char::is_whitespace)
+                {
+                    modal.error = Some("Enter a valid branch name without spaces.".to_string());
+                    let fh = self.log_modal_primary_input.focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                    return;
+                }
+                if new_name == old_name {
+                    self.log_commit_modal = None;
+                    cx.notify();
+                    return;
+                }
+                modal.running = true;
+                modal.error = None;
+                let old_disp = old_name.clone();
+                let new_disp = new_name.clone();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { rename_branch(&repo_root, &old_name, &new_name) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            if app.log_selected_branch.as_deref() == Some(old_disp.as_str()) {
+                                app.log_selected_branch = Some(new_disp.clone());
+                            }
+                            app.log_commit_modal = None;
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Renamed branch '{old_disp}' → '{new_disp}'"),
+                            });
+                            app.suppress_watcher_until =
+                                Some(std::time::Instant::now() + Duration::from_millis(500));
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            if let Some(m) = &mut app.log_commit_modal {
+                                m.running = false;
+                                m.error = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            LogCommitModalKind::Reset { mode } => {
+                modal.running = true;
+                modal.error = None;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { reset_branch_to_commit(&repo_root, &hash, mode) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            app.log_commit_modal = None;
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Reset ({}) to {short}", mode.label()),
+                            });
+                            app.suppress_watcher_until =
+                                Some(std::time::Instant::now() + Duration::from_millis(500));
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            if let Some(m) = &mut app.log_commit_modal {
+                                m.running = false;
+                                m.error = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            LogCommitModalKind::NewBranch { checkout } => {
+                let name = self.log_modal_primary_input.read(cx).text().trim().to_string();
+                if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+                    modal.error = Some("Enter a valid branch name without spaces.".to_string());
+                    let fh = self.log_modal_primary_input.focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                    return;
+                }
+                modal.running = true;
+                modal.error = None;
+                let branch_display = name.clone();
+                let _ = repo_rel;
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            create_branch_at_commit(&repo_root, &name, &hash, checkout)
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            app.log_commit_modal = None;
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: if checkout {
+                                    format!(
+                                        "Created & switched to branch '{branch_display}' at {short}"
+                                    )
+                                } else {
+                                    format!("Created branch '{branch_display}' at {short}")
+                                },
+                            });
+                            app.suppress_watcher_until =
+                                Some(std::time::Instant::now() + Duration::from_millis(500));
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            if let Some(m) = &mut app.log_commit_modal {
+                                m.running = false;
+                                m.error = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            LogCommitModalKind::CreateTag => {
+                let tag_name = self.log_modal_primary_input.read(cx).text().trim().to_string();
+                if tag_name.is_empty()
+                    || tag_name.starts_with('-')
+                    || tag_name.contains(char::is_whitespace)
+                {
+                    modal.error = Some("Enter a valid tag name without spaces.".to_string());
+                    let fh = self.log_modal_primary_input.focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.notify();
+                    return;
+                }
+                let tag_msg = self
+                    .log_modal_secondary_input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                modal.running = true;
+                modal.error = None;
+                let tag_display = tag_name.clone();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let msg_opt = (!tag_msg.is_empty()).then_some(tag_msg.as_str());
+                            create_tag_at_commit(&repo_root, &tag_name, &hash, msg_opt)
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| match res {
+                        Ok(()) => {
+                            app.log_commit_modal = None;
+                            app.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Created tag '{tag_display}' on {short}"),
+                            });
+                            app.suppress_watcher_until =
+                                Some(std::time::Instant::now() + Duration::from_millis(500));
+                            app.refresh_repo_async(true, cx);
+                            app.load_log_async(cx);
+                        }
+                        Err(err) => {
+                            if let Some(m) = &mut app.log_commit_modal {
+                                m.running = false;
+                                m.error = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn render_log_commit_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.log_commit_menu.as_ref()?;
+        let theme = self.theme;
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        let menu_w = 248.0f32;
+        let menu_h = 266.0f32;
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = raw_y
+            .min((vh - menu_h - 8.0).max(metrics::TOP_BAR_HEIGHT + 4.0))
+            .max(metrics::TOP_BAR_HEIGHT + 4.0);
+
+        let menu_item =
+            |id: &'static str,
+             icon: &'static [u8],
+             label: &'static str,
+             accent_color: Option<gpui::Hsla>| {
+                let fg = accent_color.unwrap_or(theme.text_primary);
+                let icon_fg = accent_color.unwrap_or(theme.text_secondary);
+                div()
+                    .id(id)
+                    .h(px(27.0))
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .rounded(px(4.5))
+                    .hover(|s| s.bg(theme.list_selected))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        svg()
+                            .data(icon)
+                            .size(px(13.5))
+                            .flex_shrink_0()
+                            .text_color(icon_fg),
+                    )
+                    .child(div().text_size(px(12.5)).text_color(fg).child(label))
+            };
+
+        let sep = || {
+            div()
+                .h(px(1.0))
+                .mx(px(8.0))
+                .my(px(3.5))
+                .bg(theme.border)
+        };
+
+        let rr_cp = menu.repo_root.clone();
+        let rel_cp = menu.repo_rel.clone();
+        let c_cp = menu.commit.clone();
+
+        let rr_rev = menu.repo_root.clone();
+        let rel_rev = menu.repo_rel.clone();
+        let c_rev = menu.commit.clone();
+
+        let rr_rst = menu.repo_root.clone();
+        let rel_rst = menu.repo_rel.clone();
+        let c_rst = menu.commit.clone();
+
+        let rr_br = menu.repo_root.clone();
+        let rel_br = menu.repo_rel.clone();
+        let c_br = menu.commit.clone();
+
+        let rr_tag = menu.repo_root.clone();
+        let rel_tag = menu.repo_rel.clone();
+        let c_tag = menu.commit.clone();
+
+        let hash_copy = menu.commit.hash.clone();
+        let short_copy = menu.commit.short_hash.clone();
+        let rr_msg = menu.repo_root.clone();
+        let c_msg = menu.commit.clone();
+
+        let panel = div()
+            .id("log-commit-context-menu-panel")
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // Compact target commit header
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.5))
+                            .py(px(0.5))
+                            .rounded(px(3.5))
+                            .bg(theme.badge_branch_bg)
+                            .font(crate::ui_helpers::code_font(
+                                FontWeight::MEDIUM,
+                                gpui::FontStyle::Normal,
+                            ))
+                            .text_size(px(10.5))
+                            .text_color(theme.badge_branch_fg)
+                            .child(menu.commit.short_hash.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(menu.commit.subject.clone()),
+                    ),
+            )
+            .child(sep())
+            .child(
+                menu_item("log-ctx-cherry-pick", icons::CHERRY_PICK, "Cherry-Pick", None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.log_commit_menu = None;
+                            this.cherry_pick_log_commit_async(
+                                rr_cp.clone(),
+                                rel_cp.clone(),
+                                c_cp.clone(),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                menu_item("log-ctx-revert", icons::ROLLBACK, "Revert Commit", None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.log_commit_menu = None;
+                            this.revert_log_commit_async(
+                                rr_rev.clone(),
+                                rel_rev.clone(),
+                                c_rev.clone(),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                menu_item(
+                    "log-ctx-reset",
+                    icons::HISTORY,
+                    "Reset Current Branch to Here…",
+                    Some(theme.git_conflict),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_log_commit_modal(
+                            rr_rst.clone(),
+                            rel_rst.clone(),
+                            c_rst.clone(),
+                            LogCommitModalKind::Reset {
+                                mode: GitResetMode::Mixed,
+                            },
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(sep())
+            .child(
+                menu_item(
+                    "log-ctx-new-branch",
+                    icons::BRANCH,
+                    "New Branch from Commit…",
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_log_commit_modal(
+                            rr_br.clone(),
+                            rel_br.clone(),
+                            c_br.clone(),
+                            LogCommitModalKind::NewBranch { checkout: true },
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(
+                menu_item("log-ctx-create-tag", icons::TAG, "Create Tag…", None).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_log_commit_modal(
+                            rr_tag.clone(),
+                            rel_tag.clone(),
+                            c_tag.clone(),
+                            LogCommitModalKind::CreateTag,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ),
+            )
+            .child(sep())
+            .child(
+                menu_item("log-ctx-copy-hash", icons::COPY, "Copy Commit Hash", None)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.log_commit_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(hash_copy.clone()));
+                            this.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Copied commit hash {short_copy}"),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                menu_item(
+                    "log-ctx-copy-msg",
+                    icons::COMMENT,
+                    "Copy Commit Message",
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.log_commit_menu = None;
+                        this.copy_log_commit_message_async(rr_msg.clone(), c_msg.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+
+        Some(
+            div()
+                .id("log-commit-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.log_commit_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.log_commit_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_log_ref_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.log_ref_menu.as_ref()?;
+        let theme = self.theme;
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        let menu_w = 248.0f32;
+        let menu_h = match menu.kind {
+            LogRefKind::Local => 270.0f32,
+            LogRefKind::Remote => 210.0f32,
+            LogRefKind::Tag => 215.0f32,
+        };
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = raw_y
+            .min((vh - menu_h - 8.0).max(metrics::TOP_BAR_HEIGHT + 4.0))
+            .max(metrics::TOP_BAR_HEIGHT + 4.0);
+
+        let menu_item =
+            |id: &'static str,
+             icon: &'static [u8],
+             label: String,
+             accent_color: Option<gpui::Hsla>| {
+                let fg = accent_color.unwrap_or(theme.text_primary);
+                let icon_fg = accent_color.unwrap_or(theme.text_secondary);
+                div()
+                    .id(id)
+                    .h(px(27.0))
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .rounded(px(4.5))
+                    .hover(|s| s.bg(theme.list_selected))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .overflow_hidden()
+                    .child(
+                        svg()
+                            .data(icon)
+                            .size(px(13.5))
+                            .flex_shrink_0()
+                            .text_color(icon_fg),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .text_color(fg)
+                            .child(label),
+                    )
+            };
+
+        let sep = || {
+            div()
+                .h(px(1.0))
+                .mx(px(8.0))
+                .my(px(3.5))
+                .bg(theme.border)
+        };
+
+        let (kind_tag, badge_bg, badge_fg) = match menu.kind {
+            LogRefKind::Local => ("LOCAL", theme.badge_branch_bg, theme.badge_branch_fg),
+            LogRefKind::Remote => ("REMOTE", theme.badge_remote_bg, theme.badge_remote_fg),
+            LogRefKind::Tag => ("TAG", theme.badge_tag_bg, theme.badge_tag_fg),
+        };
+
+        let mut panel = div()
+            .id("log-ref-context-menu-panel")
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.5))
+                            .py(px(0.5))
+                            .rounded(px(3.5))
+                            .bg(badge_bg)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(kind_tag),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_bright)
+                            .child(menu.name.clone()),
+                    ),
+            )
+            .child(sep());
+
+        let cur_br = menu
+            .current_branch
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_string());
+        let root = menu.repo_root.clone();
+        let rel = menu.repo_rel.clone();
+        let name = menu.name.clone();
+
+        match menu.kind {
+            LogRefKind::Local => {
+                if !menu.is_head {
+                    let r_co = root.clone();
+                    let n_co = name.clone();
+                    panel = panel.child(
+                        menu_item("log-ref-checkout", icons::CHECK, "Checkout".to_string(), None)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.log_ref_menu = None;
+                                    this.checkout_log_ref_async(
+                                        r_co.clone(),
+                                        LogRefKind::Local,
+                                        n_co.clone(),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
+                    let r_m = root.clone();
+                    let rel_m = rel.clone();
+                    let n_m = name.clone();
+                    panel = panel.child(
+                        menu_item(
+                            "log-ref-merge",
+                            icons::BRANCH,
+                            format!("Merge into '{cur_br}'"),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.merge_log_ref_async(
+                                    r_m.clone(),
+                                    rel_m.clone(),
+                                    n_m.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    );
+                    let r_rb = root.clone();
+                    let rel_rb = rel.clone();
+                    let n_rb = name.clone();
+                    panel = panel.child(
+                        menu_item(
+                            "log-ref-rebase",
+                            icons::GIT_GRAPH,
+                            format!("Rebase '{cur_br}' onto"),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.rebase_log_ref_async(
+                                    r_rb.clone(),
+                                    rel_rb.clone(),
+                                    n_rb.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    );
+                }
+
+                let r_push = root.clone();
+                let n_push = name.clone();
+                panel = panel
+                    .child(
+                        menu_item(
+                            "log-ref-push",
+                            icons::PUSH,
+                            "Push to Remote".to_string(),
+                            Some(theme.border_focus),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.push_log_branch_async(r_push.clone(), n_push.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(sep());
+
+                let r_nb = root.clone();
+                let rel_nb = rel.clone();
+                let n_nb = name.clone();
+                let r_rn = root.clone();
+                let rel_rn = rel.clone();
+                let n_rn = name.clone();
+                panel = panel
+                    .child(
+                        menu_item(
+                            "log-ref-new-branch",
+                            icons::ADD_VCS,
+                            "New Branch from Here…".to_string(),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                let c = Self::synthetic_ref_commit_entry(
+                                    &n_nb,
+                                    "Create branch from local branch",
+                                );
+                                this.open_log_commit_modal(
+                                    r_nb.clone(),
+                                    rel_nb.clone(),
+                                    c,
+                                    LogCommitModalKind::NewBranch { checkout: true },
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item("log-ref-rename", icons::EDIT, "Rename…".to_string(), None)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    let c = Self::synthetic_ref_commit_entry(
+                                        &n_rn,
+                                        "Rename local branch",
+                                    );
+                                    this.open_log_commit_modal(
+                                        r_rn.clone(),
+                                        rel_rn.clone(),
+                                        c,
+                                        LogCommitModalKind::RenameBranch {
+                                            old_name: n_rn.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
+
+                if !menu.is_head {
+                    let r_del = root.clone();
+                    let n_del = name.clone();
+                    panel = panel.child(
+                        menu_item(
+                            "log-ref-delete",
+                            icons::TRASH,
+                            "Delete Branch".to_string(),
+                            Some(theme.git_conflict),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.confirm_modal = Some(ConfirmAction::DeleteLocalBranch {
+                                    repo_root: r_del.clone(),
+                                    branch: n_del.clone(),
+                                    force: false,
+                                });
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    );
+                }
+            }
+            LogRefKind::Remote => {
+                let r_co = root.clone();
+                let n_co = name.clone();
+                let r_m = root.clone();
+                let rel_m = rel.clone();
+                let n_m = name.clone();
+                let r_rb = root.clone();
+                let rel_rb = rel.clone();
+                let n_rb = name.clone();
+                let r_del = root.clone();
+                let n_del = name.clone();
+                panel = panel
+                    .child(
+                        menu_item(
+                            "log-ref-checkout-remote",
+                            icons::CHECK,
+                            "Checkout".to_string(),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.checkout_log_ref_async(
+                                    r_co.clone(),
+                                    LogRefKind::Remote,
+                                    n_co.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item(
+                            "log-ref-merge-remote",
+                            icons::BRANCH,
+                            format!("Merge into '{cur_br}'"),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.merge_log_ref_async(
+                                    r_m.clone(),
+                                    rel_m.clone(),
+                                    n_m.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item(
+                            "log-ref-rebase-remote",
+                            icons::GIT_GRAPH,
+                            format!("Rebase '{cur_br}' onto"),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.rebase_log_ref_async(
+                                    r_rb.clone(),
+                                    rel_rb.clone(),
+                                    n_rb.clone(),
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(sep())
+                    .child(
+                        menu_item(
+                            "log-ref-delete-remote",
+                            icons::TRASH,
+                            "Delete Remote Branch".to_string(),
+                            Some(theme.git_conflict),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.confirm_modal = Some(ConfirmAction::DeleteRemoteBranch {
+                                    repo_root: r_del.clone(),
+                                    remote_branch: n_del.clone(),
+                                });
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    );
+            }
+            LogRefKind::Tag => {
+                let r_push = root.clone();
+                let n_push = name.clone();
+                let r_nb = root.clone();
+                let rel_nb = rel.clone();
+                let n_nb = name.clone();
+                let r_dl = root.clone();
+                let n_dl = name.clone();
+                let r_dr = root.clone();
+                let n_dr = name.clone();
+                panel = panel
+                    .child(
+                        menu_item(
+                            "log-ref-push-tag",
+                            icons::PUSH,
+                            "Push Tag to Remote".to_string(),
+                            Some(theme.border_focus),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.push_log_tag_async(r_push.clone(), n_push.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item(
+                            "log-ref-branch-from-tag",
+                            icons::BRANCH,
+                            "New Branch from Tag…".to_string(),
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                let c =
+                                    Self::synthetic_ref_commit_entry(&n_nb, "Create branch from tag");
+                                this.open_log_commit_modal(
+                                    r_nb.clone(),
+                                    rel_nb.clone(),
+                                    c,
+                                    LogCommitModalKind::NewBranch { checkout: true },
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(sep())
+                    .child(
+                        menu_item(
+                            "log-ref-del-local-tag",
+                            icons::TRASH,
+                            "Delete Local Tag".to_string(),
+                            Some(theme.git_conflict),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.confirm_modal = Some(ConfirmAction::DeleteLocalTag {
+                                    repo_root: r_dl.clone(),
+                                    tag: n_dl.clone(),
+                                });
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_item(
+                            "log-ref-del-remote-tag",
+                            icons::TRASH,
+                            "Delete Remote Tag".to_string(),
+                            Some(theme.git_conflict),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.log_ref_menu = None;
+                                this.confirm_modal = Some(ConfirmAction::DeleteRemoteTag {
+                                    repo_root: r_dr.clone(),
+                                    tag: n_dr.clone(),
+                                });
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    );
+            }
+        }
+
+        let n_copy = name;
+        panel = panel.child(sep()).child(
+            menu_item("log-ref-copy-name", icons::COPY, "Copy Name".to_string(), None)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.log_ref_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(n_copy.clone()));
+                        this.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Copied '{n_copy}'"),
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ),
+        );
+
+        Some(
+            div()
+                .id("log-ref-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.log_ref_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.log_ref_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_log_file_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.log_file_menu.as_ref()?;
+        let theme = self.theme;
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        let menu_w = 240.0f32;
+        let menu_h = 112.0f32;
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
+        let clamped_y = raw_y
+            .min((vh - menu_h - 8.0).max(metrics::TOP_BAR_HEIGHT + 4.0))
+            .max(metrics::TOP_BAR_HEIGHT + 4.0);
+
+        let menu_item =
+            |id: &'static str, icon: &'static [u8], label: String, accent: Option<gpui::Hsla>| {
+                let fg = accent.unwrap_or(theme.text_primary);
+                let icon_fg = accent.unwrap_or(theme.text_secondary);
+                div()
+                    .id(id)
+                    .h(px(27.0))
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .rounded(px(4.5))
+                    .hover(|s| s.bg(theme.list_selected))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        svg()
+                            .data(icon)
+                            .size(px(13.5))
+                            .flex_shrink_0()
+                            .text_color(icon_fg),
+                    )
+                    .child(div().text_size(px(12.5)).text_color(fg).child(label))
+            };
+
+        let rel_h = menu.repo_rel.clone();
+        let path_h = menu.file.path.clone();
+        let root_r = menu.repo_root.clone();
+        let rel_r = menu.repo_rel.clone();
+        let hash_r = menu.commit_hash.clone();
+        let short_r = menu.commit_short.clone();
+        let path_r = menu.file.path.clone();
+        let path_c = menu.file.path.clone();
+        let is_deleted = menu.file.status == FileStatus::Deleted;
+
+        let mut panel = div()
+            .id("log-file-context-menu-panel")
+            .absolute()
+            .left(px(clamped_x))
+            .top(px(clamped_y))
+            .w(px(menu_w))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                menu_item(
+                    "log-file-ctx-history",
+                    icons::HISTORY,
+                    "Show File History".to_string(),
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.log_file_menu = None;
+                        this.show_file_history_in_log(rel_h.clone(), path_h.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+
+        if !is_deleted {
+            panel = panel.child(
+                menu_item(
+                    "log-file-ctx-restore",
+                    icons::ROLLBACK,
+                    format!("Restore from {}", short_r),
+                    None,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.log_file_menu = None;
+                        this.confirm_modal = Some(ConfirmAction::RestoreFileFromCommit {
+                            repo_root: root_r.clone(),
+                            repo_rel: rel_r.clone(),
+                            hash: hash_r.clone(),
+                            short_hash: short_r.clone(),
+                            path: path_r.clone(),
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        }
+
+        panel = panel.child(
+            menu_item(
+                "log-file-ctx-copy",
+                icons::COPY,
+                "Copy File Path".to_string(),
+                None,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.log_file_menu = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_c.clone()));
+                    this.status_banner = Some(StatusBanner {
+                        is_error: false,
+                        message: format!("Copied {path_c}"),
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ),
+        );
+
+        Some(
+            div()
+                .id("log-file-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.log_file_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.log_file_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_log_commit_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.log_commit_modal.as_ref()?;
+        let theme = self.theme;
+        let running = modal.running;
+        let (title, submit_label, is_danger) = match &modal.kind {
+            LogCommitModalKind::Reset { mode } => (
+                "Reset Current Branch",
+                if running {
+                    "Resetting…"
+                } else {
+                    match mode {
+                        GitResetMode::Soft => "Reset (Soft)",
+                        GitResetMode::Mixed => "Reset (Mixed)",
+                        GitResetMode::Hard => "Reset (Hard)",
+                    }
+                },
+                *mode == GitResetMode::Hard,
+            ),
+            LogCommitModalKind::NewBranch { .. } => (
+                "New Branch",
+                if running { "Creating…" } else { "Create Branch" },
+                false,
+            ),
+            LogCommitModalKind::RenameBranch { .. } => (
+                "Rename Branch",
+                if running { "Renaming…" } else { "Rename" },
+                false,
+            ),
+            LogCommitModalKind::CreateTag => (
+                "Create Tag",
+                if running { "Creating…" } else { "Create Tag" },
+                false,
+            ),
+        };
+
+        let commit_summary = div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.5))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.badge_branch_bg)
+                    .font(crate::ui_helpers::code_font(
+                        FontWeight::SEMIBOLD,
+                        gpui::FontStyle::Normal,
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(theme.badge_branch_fg)
+                    .child(modal.commit.short_hash.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_primary)
+                    .child(modal.commit.subject.clone()),
+            );
+
+        let body_el: AnyElement = match &modal.kind {
+            LogCommitModalKind::Reset { mode } => {
+                let mode = *mode;
+                let option_card = |id: &'static str,
+                                   target: GitResetMode,
+                                   name: &'static str,
+                                   desc: &'static str,
+                                   danger: bool| {
+                    let active = mode == target;
+                    let border_col = if active {
+                        if danger {
+                            theme.git_conflict
+                        } else {
+                            theme.border_focus
+                        }
+                    } else {
+                        theme.border
+                    };
+                    let bg_col = if active {
+                        if danger {
+                            theme.git_conflict.opacity(0.14)
+                        } else {
+                            theme.border_focus.opacity(0.12)
+                        }
+                    } else {
+                        theme.panel_bg
+                    };
+                    div()
+                        .id(id)
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.5))
+                        .bg(bg_col)
+                        .border_1()
+                        .border_color(border_col)
+                        .hover(|s| {
+                            if active {
+                                s.bg(bg_col)
+                            } else {
+                                s.bg(theme.list_hover)
+                            }
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = &mut this.log_commit_modal
+                                    && !m.running
+                                {
+                                    m.kind = LogCommitModalKind::Reset { mode: target };
+                                    m.error = None;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .mt(px(3.0))
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if active {
+                                    border_col
+                                } else {
+                                    theme.text_muted
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(active, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(border_col),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if danger && active {
+                                                    theme.git_conflict
+                                                } else {
+                                                    theme.text_bright
+                                                })
+                                                .child(name),
+                                        )
+                                        .when(danger, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.git_conflict.opacity(0.18))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.git_conflict)
+                                                    .child("Destructive"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(desc),
+                                ),
+                        )
+                };
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(option_card(
+                        "log-reset-soft",
+                        GitResetMode::Soft,
+                        "Soft",
+                        "Move HEAD here; keep all changes staged in index and working tree.",
+                        false,
+                    ))
+                    .child(option_card(
+                        "log-reset-mixed",
+                        GitResetMode::Mixed,
+                        "Mixed (Default)",
+                        "Move HEAD here; keep changes unstaged in your working tree.",
+                        false,
+                    ))
+                    .child(option_card(
+                        "log-reset-hard",
+                        GitResetMode::Hard,
+                        "Hard",
+                        "Discard ALL subsequent commits and uncommitted working tree edits permanently.",
+                        true,
+                    ))
+                    .into_any_element()
+            }
+            LogCommitModalKind::NewBranch { checkout } => {
+                let checkout = *checkout;
+                let state = if checkout {
+                    CheckState::Checked
+                } else {
+                    CheckState::Unchecked
+                };
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child("Branch name"),
+                            )
+                            .child(self.log_modal_primary_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("log-branch-checkout-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(m) = &mut this.log_commit_modal
+                                        && !m.running
+                                        && let LogCommitModalKind::NewBranch { checkout } =
+                                            &mut m.kind
+                                    {
+                                        *checkout = !*checkout;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(checkbox_visual(state, &theme))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Checkout new branch immediately"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            LogCommitModalKind::RenameBranch { .. } => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child("New branch name"),
+                )
+                .child(self.log_modal_primary_input.clone())
+                .into_any_element(),
+            LogCommitModalKind::CreateTag => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child("Tag name"),
+                        )
+                        .child(self.log_modal_primary_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child("Message (optional — leave blank for lightweight tag)"),
+                        )
+                        .child(self.log_modal_secondary_input.clone()),
+                )
+                .into_any_element(),
+        };
+
+        let mut card = div()
+            .id("log-commit-modal-card")
+            .w(px(440.0))
+            .p(px(18.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_bright)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("log-commit-modal-close")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.list_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
+                                        this.log_commit_modal = None;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            )
+            .child(commit_summary)
+            .child(body_el);
+
+        if let Some(err) = &modal.error {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(theme.git_conflict.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.git_conflict.opacity(0.45))
+                    .text_size(px(11.5))
+                    .text_color(theme.git_conflict)
+                    .child(err.clone()),
+            );
+        }
+
+        let btn_bg = if is_danger {
+            gpui::rgb(0xd9434f).into()
+        } else {
+            theme.button_primary
+        };
+        let btn_hover = if is_danger {
+            gpui::rgb(0xe5535f).into()
+        } else {
+            theme.button_primary_hover
+        };
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .mt(px(2.0))
+                .child(
+                    div()
+                        .id("log-commit-modal-cancel")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(7.0))
+                        .bg(theme.button_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .hover(|s| s.bg(theme.button_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
+                                    this.log_commit_modal = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("log-commit-modal-submit")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(7.0))
+                        .bg(btn_bg)
+                        .hover(|s| s.bg(btn_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(gpui::white())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.execute_log_commit_modal(window, cx);
+                            }),
+                        )
+                        .child(submit_label),
+                ),
+        );
+
+        Some(
+            div()
+                .id("log-commit-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000080))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
+                            this.log_commit_modal = None;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_release_notes_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.release_notes_modal.as_ref()?;
         let theme = self.theme;
@@ -14154,6 +16739,49 @@ impl JetDiffApp {
                 format!("Permanently delete {stash_ref} (\"{message}\")? This cannot be undone."),
                 "Drop Stash",
             ),
+            ConfirmAction::DeleteLocalBranch { branch, force, .. } => (
+                if *force {
+                    "Force Delete Branch"
+                } else {
+                    "Delete Branch"
+                },
+                if *force {
+                    format!(
+                        "Branch '{branch}' is not fully merged. Force delete it permanently? Unmerged commits on this branch may become unreachable."
+                    )
+                } else {
+                    format!("Delete local branch '{branch}'?")
+                },
+                if *force { "Force Delete" } else { "Delete" },
+            ),
+            ConfirmAction::DeleteRemoteBranch { remote_branch, .. } => (
+                "Delete Remote Branch",
+                format!(
+                    "Permanently delete remote branch '{remote_branch}' on the remote server? This affects all collaborators."
+                ),
+                "Delete Remote",
+            ),
+            ConfirmAction::DeleteLocalTag { tag, .. } => (
+                "Delete Local Tag",
+                format!("Delete local tag '{tag}'?"),
+                "Delete Tag",
+            ),
+            ConfirmAction::DeleteRemoteTag { tag, .. } => (
+                "Delete Remote Tag",
+                format!(
+                    "Permanently delete tag '{tag}' from the remote server?"
+                ),
+                "Delete Remote Tag",
+            ),
+            ConfirmAction::RestoreFileFromCommit {
+                short_hash, path, ..
+            } => (
+                "Restore File from Commit",
+                format!(
+                    "Overwrite \"{path}\" in your working tree with its version from commit {short_hash}?"
+                ),
+                "Restore File",
+            ),
             ConfirmAction::RevertHunk { file, hunk_id, .. } => (
                 "Revert Diff Hunk",
                 format!(
@@ -14591,7 +17219,9 @@ impl Render for JetDiffApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExecuteCommit, window, cx| {
-                if this.wt_merge_modal.is_some() {
+                if this.log_commit_modal.is_some() {
+                    this.execute_log_commit_modal(window, cx);
+                } else if this.wt_merge_modal.is_some() {
                     this.execute_worktree_merge(window, cx);
                 } else if this.ai_settings_open {
                     this.save_ai_settings(window, cx);
@@ -14630,6 +17260,11 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
                 if this.confirm_modal.is_some() {
                     this.confirm_modal = None;
+                } else if this.log_commit_modal.is_some() {
+                    if !this.log_commit_modal.as_ref().is_some_and(|m| m.running) {
+                        this.log_commit_modal = None;
+                        window.focus(&this.focus_handle, cx);
+                    }
                 } else if this.release_notes_modal.is_some() {
                     this.dismiss_release_notes_modal(window, cx);
                 } else if this.wt_merge_modal.is_some() {
@@ -14668,6 +17303,12 @@ impl Render for JetDiffApp {
                     this.log_readonly_selection = None;
                 } else if this.context_menu.is_some() {
                     this.context_menu = None;
+                } else if this.log_commit_menu.is_some() {
+                    this.log_commit_menu = None;
+                } else if this.log_ref_menu.is_some() {
+                    this.log_ref_menu = None;
+                } else if this.log_file_menu.is_some() {
+                    this.log_file_menu = None;
                 } else if this.log_open_filter_menu.is_some() {
                     this.log_open_filter_menu = None;
                 } else if this.review_draft.is_some() {
@@ -14766,8 +17407,20 @@ impl Render for JetDiffApp {
         if let Some(ctx_menu) = self.render_context_menu(window, cx) {
             root = root.child(ctx_menu);
         }
+        if let Some(log_menu) = self.render_log_commit_menu(window, cx) {
+            root = root.child(log_menu);
+        }
+        if let Some(ref_menu) = self.render_log_ref_menu(window, cx) {
+            root = root.child(ref_menu);
+        }
+        if let Some(file_menu) = self.render_log_file_menu(window, cx) {
+            root = root.child(file_menu);
+        }
         if let Some(modal) = self.render_confirm_modal(cx) {
             root = root.child(modal);
+        }
+        if let Some(log_modal) = self.render_log_commit_modal(cx) {
+            root = root.child(log_modal);
         }
         if let Some(stash_modal) = self.render_stash_modal(cx) {
             root = root.child(stash_modal);
