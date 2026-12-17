@@ -146,7 +146,13 @@ if not data:
     print("\t\t\t")
 else:
     r = data[0]
-    print(f"{r.get(\"databaseId\", \"\")}\t{r.get(\"status\", \"\")}\t{r.get(\"conclusion\", \"\") or \"\"}\t{r.get(\"url\", \"\")}")
+    parts = [
+        str(r.get("databaseId") or ""),
+        str(r.get("status") or ""),
+        str(r.get("conclusion") or ""),
+        str(r.get("url") or ""),
+    ]
+    print("\t".join(parts))
 ' <<<"$RAW_JSON")
 
         if [[ -n "$RUN_ID" ]]; then
