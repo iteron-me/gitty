@@ -107,6 +107,24 @@ impl ReleaseNotesEntry {
     }
 }
 
+/// Pick the higher SemVer between two optional version strings (never downgrades).
+pub fn pick_higher_version(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    let a = a.map(str::trim).filter(|s| !s.is_empty());
+    let b = b.map(str::trim).filter(|s| !s.is_empty());
+    match (a, b) {
+        (None, None) => None,
+        (Some(va), None) => Some(va.to_string()),
+        (None, Some(vb)) => Some(vb.to_string()),
+        (Some(va), Some(vb)) => {
+            if is_newer_version(va, vb) {
+                Some(vb.to_string())
+            } else {
+                Some(va.to_string())
+            }
+        }
+    }
+}
+
 /// Decide whether to automatically show the post-upgrade release notes modal on startup.
 ///
 /// - Fresh installs (`!config_existed`): silent (no modal), record current version.
@@ -572,5 +590,26 @@ mod tests {
         assert!(!should_show_upgrade_notes(true, Some("0.0.9"), "0.0.9"));
         // Downgrade -> silent
         assert!(!should_show_upgrade_notes(true, Some("0.1.0"), "0.0.9"));
+    }
+
+    #[test]
+    fn test_pick_higher_version_monotonic() {
+        assert_eq!(pick_higher_version(None, None), None);
+        assert_eq!(
+            pick_higher_version(None, Some("0.1.0")).as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(
+            pick_higher_version(Some("0.0.9"), Some("0.1.0")).as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(
+            pick_higher_version(Some("0.1.0"), Some("0.0.9")).as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(
+            pick_higher_version(Some("0.1.0"), Some("0.1.0")).as_deref(),
+            Some("0.1.0")
+        );
     }
 }

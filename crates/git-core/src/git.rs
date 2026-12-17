@@ -3638,8 +3638,13 @@ fn three() { println!(\"3-NEW\"); }
             "expected zero conflicts after resolve, got: {after:?}"
         );
         assert_eq!(
-            fs::read_to_string(root.join("config.toml")).unwrap(),
+            fs::read_to_string(root.join("config.toml"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "port = 8080\ntimeout = 15\n"
         );
+        // Staged blob in the Git index must hold normalized LF content even under core.autocrlf=true
+        let staged = run_git_string(root, &["show", ":config.toml"], true).unwrap();
+        assert_eq!(staged, "port = 8080\ntimeout = 15\n");
     }
 }

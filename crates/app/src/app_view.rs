@@ -57,7 +57,7 @@ use crate::merge_pane::{
 };
 use crate::release_notes::{
     ReleaseNotesEntry, ReleaseNotesLang, build_rich_release_text, current_version_release_notes,
-    should_show_upgrade_notes,
+    pick_higher_version, should_show_upgrade_notes,
 };
 use crate::review::{
     ReviewAnchor, ReviewComment, ReviewDraft, ReviewStatus, detect_updated_comments_for_file,
@@ -714,6 +714,13 @@ impl JetDiffApp {
             } else if !saved_cfg.exists || saved_cfg.last_seen_version.is_none() {
                 last_seen_version = Some(crate::updater::CURRENT_VERSION.to_string());
                 should_persist_version = true;
+            } else {
+                // Ensure the dedicated marker file is migrated/kept up to date even when config already matches
+                persist_last_seen_version_monotonic(
+                    last_seen_version
+                        .as_deref()
+                        .unwrap_or(crate::updater::CURRENT_VERSION),
+                );
             }
         }
 
@@ -13589,6 +13596,20 @@ impl JetDiffApp {
         )
     }
 
+    fn dismiss_release_notes_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_notes_modal = None;
+        let merged = pick_higher_version(
+            self.last_seen_version.as_deref(),
+            Some(crate::updater::CURRENT_VERSION),
+        );
+        if let Some(ref ver) = merged {
+            persist_last_seen_version_monotonic(ver);
+        }
+        self.last_seen_version = merged;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     fn render_release_notes_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.release_notes_modal.as_ref()?;
         let theme = self.theme;
@@ -13741,9 +13762,7 @@ impl JetDiffApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
-                        this.release_notes_modal = None;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
+                        this.dismiss_release_notes_modal(window, cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -13915,6 +13934,7 @@ impl JetDiffApp {
             .child(
                 div()
                     .w_full()
+                    .rounded_t(px(11.0))
                     .px(px(20.0))
                     .py(px(16.0))
                     .border_b_1()
@@ -13977,6 +13997,7 @@ impl JetDiffApp {
             .child(
                 div()
                     .w_full()
+                    .rounded_b(px(11.0))
                     .px(px(20.0))
                     .py(px(13.0))
                     .border_t_1()
@@ -14030,9 +14051,7 @@ impl JetDiffApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
-                                    this.release_notes_modal = None;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
+                                    this.dismiss_release_notes_modal(window, cx);
                                     cx.stop_propagation();
                                 }),
                             )
@@ -14052,9 +14071,7 @@ impl JetDiffApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
-                        this.release_notes_modal = None;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
+                        this.dismiss_release_notes_modal(window, cx);
                     }),
                 )
                 .child(panel)
@@ -14614,8 +14631,7 @@ impl Render for JetDiffApp {
                 if this.confirm_modal.is_some() {
                     this.confirm_modal = None;
                 } else if this.release_notes_modal.is_some() {
-                    this.release_notes_modal = None;
-                    window.focus(&this.focus_handle, cx);
+                    this.dismiss_release_notes_modal(window, cx);
                 } else if this.wt_merge_modal.is_some() {
                     this.wt_merge_modal = None;
                     window.focus(&this.focus_handle, cx);
@@ -19185,13 +19201,45 @@ fn gitty_config_path() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join(".config/gitty/config"))
 }
 
+/// Dedicated marker file for `last_seen_version` so an older Gitty process rewriting `config`
+/// can never wipe out upgrade-notes acknowledgement.
+fn gitty_last_seen_version_path() -> Option<PathBuf> {
+    gitty_config_path().and_then(|p| p.parent().map(|dir| dir.join("last_seen_version")))
+}
+
+fn read_last_seen_version_marker() -> Option<String> {
+    let path = gitty_last_seen_version_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = raw.trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+fn persist_last_seen_version_monotonic(candidate: &str) -> Option<String> {
+    let existing = read_last_seen_version_marker();
+    let merged = pick_higher_version(existing.as_deref(), Some(candidate))?;
+    if existing.as_deref() != Some(merged.as_str())
+        && let Some(path) = gitty_last_seen_version_path()
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, format!("{merged}\n"));
+    }
+    Some(merged)
+}
+
 fn load_gitty_config() -> GittyConfig {
+    let marker_ver = read_last_seen_version_marker();
     let mut cfg = GittyConfig {
         exists: false,
         theme_pref: ThemePreference::System,
         recent_repos: Vec::new(),
         window_geometry: SavedWindowGeometry::default(),
-        last_seen_version: None,
+        last_seen_version: marker_ver.clone(),
     };
     let Some(path) = gitty_config_path() else {
         return cfg;
@@ -19214,7 +19262,8 @@ fn load_gitty_config() -> GittyConfig {
         } else if let Some(val) = line.strip_prefix("last_seen_version=") {
             let v = val.trim();
             if !v.is_empty() {
-                cfg.last_seen_version = Some(v.to_string());
+                cfg.last_seen_version =
+                    pick_higher_version(cfg.last_seen_version.as_deref(), Some(v));
             }
         } else if let Some(val) = line.strip_prefix("recent=") {
             let pb = PathBuf::from(val.trim());
@@ -19239,6 +19288,11 @@ fn save_gitty_config(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let marker_ver = read_last_seen_version_marker();
+    let merged_ver = pick_higher_version(marker_ver.as_deref(), last_seen_version);
+    if let Some(ref ver) = merged_ver {
+        persist_last_seen_version_monotonic(ver);
+    }
     let mut buf = format!(
         "theme={}\nwindow_size={},{}\nwindow_maximized={}\n",
         pref.as_str(),
@@ -19246,7 +19300,7 @@ fn save_gitty_config(
         geom.height.round() as u32,
         geom.maximized
     );
-    if let Some(ver) = last_seen_version.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref ver) = merged_ver {
         buf.push_str("last_seen_version=");
         buf.push_str(ver);
         buf.push('\n');
