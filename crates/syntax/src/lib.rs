@@ -1,3 +1,5 @@
+mod syntect_fallback;
+
 use std::ops::Range;
 use std::path::Path;
 
@@ -31,18 +33,20 @@ pub enum SyntaxLanguage {
     Java,
     Groovy,
     Xml,
+    Html,
+    Css,
     Properties,
     Rust,
+    Go,
+    C,
+    Cpp,
     TypeScript,
     Tsx,
     JavaScript,
     Json,
     Yaml,
     Toml,
-    Markdown,
-    Swift,
     Python,
-    Shell,
 }
 
 impl SyntaxLanguage {
@@ -57,15 +61,15 @@ impl SyntaxLanguage {
         if file_name == "cargo.lock" || file_name == "podfile" {
             return Some(Self::Toml);
         }
-        if file_name == "makefile" || file_name.ends_with(".zsh") || file_name.ends_with(".bashrc")
-        {
-            return Some(Self::Shell);
-        }
         if file_name.ends_with(".gradle.kts") {
             return Some(Self::Kotlin);
         }
         if file_name.ends_with(".gradle") {
             return Some(Self::Groovy);
+        }
+        if file_name == "nginx.conf" {
+            // Let TextMate's dedicated nginx grammar handle nginx.conf
+            return None;
         }
         if matches!(
             file_name.as_str(),
@@ -85,21 +89,23 @@ impl SyntaxLanguage {
             "kt" | "kts" => Some(Self::Kotlin),
             "java" => Some(Self::Java),
             "groovy" | "gradle" => Some(Self::Groovy),
-            "xml" | "svg" | "plist" | "xhtml" | "html" | "htm" | "iml" | "xsd" | "xsl" => {
-                Some(Self::Xml)
-            }
+            "xml" | "svg" | "plist" | "xhtml" | "iml" | "xsd" | "xsl" => Some(Self::Xml),
+            "html" | "htm" => Some(Self::Html),
+            "css" => Some(Self::Css),
             "properties" | "pro" | "ini" | "cfg" | "conf" | "env" => Some(Self::Properties),
             "rs" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            "c" => Some(Self::C),
+            "cpp" | "cc" | "cxx" | "c++" | "h" | "hpp" | "hh" | "hxx" | "h++" | "inl" => {
+                Some(Self::Cpp)
+            }
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "json" | "jsonc" => Some(Self::Json),
             "yml" | "yaml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
-            "md" | "markdown" | "mdx" => Some(Self::Markdown),
-            "swift" => Some(Self::Swift),
             "py" | "pyi" => Some(Self::Python),
-            "sh" | "bash" | "zsh" => Some(Self::Shell),
             _ => None,
         }
     }
@@ -109,27 +115,39 @@ impl SyntaxLanguage {
             Self::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
             Self::Java => tree_sitter_java::LANGUAGE.into(),
             Self::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
+            Self::Html => tree_sitter_html::LANGUAGE.into(),
+            Self::Css => tree_sitter_css::LANGUAGE.into(),
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::C => tree_sitter_c::LANGUAGE.into(),
+            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Self::Json => tree_sitter_json::LANGUAGE.into(),
             Self::Yaml => tree_sitter_yaml::LANGUAGE.into(),
             Self::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Groovy
-            | Self::Properties
-            | Self::TypeScript
-            | Self::Tsx
-            | Self::Swift
-            | Self::Markdown
-            | Self::Shell => return None,
+            Self::Groovy | Self::Properties => return None,
         })
     }
+}
+
+/// Returns `true` when `path` uses a fast native Tree-sitter or specialized lexer
+/// safe for synchronous inline re-highlighting of small files on the UI thread.
+/// TextMate (`syntect`) fallback files always return `false` so they run strictly
+/// on background worker threads and never block UI frames.
+pub fn is_fast_inline_highlight(path: &str) -> bool {
+    SyntaxLanguage::from_path(path).is_some()
 }
 
 /// Per-line highlight spans (indexed by 0-based line index).
 pub type FileHighlights = Vec<Vec<HighlightSpan>>;
 
 /// Compute syntax highlights for every line of `source`.
+/// Uses native Tree-sitter for core languages (Rust, Go, C/C++, Kotlin, Java, TS/TSX/JS,
+/// HTML, CSS, XML, Python, JSON, YAML, TOML), specialized lexers for Gradle/Properties,
+/// and lazily-loaded TextMate (`syntect` + `two-face`, 150+ grammars) for everything else.
 /// Designed to be run on background threads; never panics.
 pub fn highlight_file(path: &str, source: &str) -> FileHighlights {
     let line_offsets = compute_line_offsets(source);
@@ -139,7 +157,16 @@ pub fn highlight_file(path: &str, source: &str) -> FileHighlights {
         return lines;
     }
 
+    // Skip minified bundles (e.g. single-line 100KB JS/CSS/JSON) to guarantee zero stalls.
+    if source.len() > 16 * 1024 && !line_offsets.is_empty() {
+        let avg_line_len = source.len() / line_offsets.len();
+        if avg_line_len > 4_096 {
+            return lines;
+        }
+    }
+
     let Some(lang) = SyntaxLanguage::from_path(path) else {
+        syntect_fallback::highlight_with_syntect(path, source, &line_offsets, &mut lines);
         return lines;
     };
 
@@ -152,46 +179,40 @@ pub fn highlight_file(path: &str, source: &str) -> FileHighlights {
             highlight_properties(source, &line_offsets, &mut lines);
             return lines;
         }
-        SyntaxLanguage::TypeScript | SyntaxLanguage::Tsx => {
-            highlight_c_style(source, TS_KEYWORDS, &line_offsets, &mut lines);
-            return lines;
-        }
-        SyntaxLanguage::Swift => {
-            highlight_c_style(source, SWIFT_KEYWORDS, &line_offsets, &mut lines);
-            return lines;
-        }
-        SyntaxLanguage::Markdown => {
-            highlight_markdown(source, &line_offsets, &mut lines);
-            return lines;
-        }
-        SyntaxLanguage::Shell => {
-            highlight_shell(source, &line_offsets, &mut lines);
-            return lines;
-        }
         _ => {}
     }
 
+    highlight_tree_sitter(lang, source, 0, &line_offsets, &mut lines);
+
+    for line_spans in &mut lines {
+        line_spans.sort_by_key(|s| s.range.start);
+        dedup_and_merge(line_spans);
+    }
+
+    lines
+}
+
+fn highlight_tree_sitter(
+    lang: SyntaxLanguage,
+    source: &str,
+    base_offset: usize,
+    line_offsets: &[(usize, usize)],
+    lines: &mut FileHighlights,
+) {
     let Some(ts_lang) = lang.ts_language() else {
-        return lines;
+        return;
     };
 
     let mut parser = Parser::new();
     if parser.set_language(&ts_lang).is_err() {
-        return lines;
+        return;
     }
     let Some(tree) = parser.parse(source, None) else {
-        return lines;
+        return;
     };
 
     let mut cursor = tree.walk();
-    walk_tree(lang, source, &mut cursor, &line_offsets, &mut lines);
-
-    for line_spans in &mut lines {
-        line_spans.sort_by_key(|s| s.range.start);
-        dedup_overlapping(line_spans);
-    }
-
-    lines
+    walk_tree(lang, source, base_offset, &mut cursor, line_offsets, lines);
 }
 
 /// Returns `(start_byte, display_len)` for each line in `source`.
@@ -258,6 +279,7 @@ fn push_span_across_lines(
 fn walk_tree(
     lang: SyntaxLanguage,
     source: &str,
+    base_offset: usize,
     cursor: &mut tree_sitter::TreeCursor<'_>,
     line_offsets: &[(usize, usize)],
     lines: &mut FileHighlights,
@@ -268,7 +290,34 @@ fn walk_tree(
         let whole_token = classify_whole_node(lang, node, source);
 
         if let Some(kind) = whole_token {
-            push_span_across_lines(node.start_byte()..node.end_byte(), kind, line_offsets, lines);
+            push_span_across_lines(
+                (base_offset + node.start_byte())..(base_offset + node.end_byte()),
+                kind,
+                line_offsets,
+                lines,
+            );
+        } else if lang == SyntaxLanguage::Html
+            && node.kind() == "raw_text"
+            && let Some(parent) = node.parent()
+            && matches!(parent.kind(), "script_element" | "style_element")
+        {
+            // Recursively highlight embedded `<script>` and `<style>` blocks inside HTML
+            let sub_lang = if parent.kind() == "script_element" {
+                SyntaxLanguage::JavaScript
+            } else {
+                SyntaxLanguage::Css
+            };
+            let start = node.start_byte();
+            let end = node.end_byte();
+            if end > start && end <= source.len() {
+                highlight_tree_sitter(
+                    sub_lang,
+                    &source[start..end],
+                    base_offset + start,
+                    line_offsets,
+                    lines,
+                );
+            }
         } else if lang == SyntaxLanguage::Xml
             && node.kind() == "Name"
             && node
@@ -277,8 +326,8 @@ fn walk_tree(
         {
             // Android Studio XML style: split `android:layout_width` into namespace prefix + attr name
             let text = node.utf8_text(source.as_bytes()).unwrap_or("");
-            let start = node.start_byte();
-            let end = node.end_byte();
+            let start = base_offset + node.start_byte();
+            let end = base_offset + node.end_byte();
             if let Some(colon) = text.find(':') {
                 push_span_across_lines(
                     start..(start + colon + 1),
@@ -299,7 +348,12 @@ fn walk_tree(
             }
         } else if node.child_count() == 0 {
             let kind = classify_leaf(lang, node, source);
-            push_span_across_lines(node.start_byte()..node.end_byte(), kind, line_offsets, lines);
+            push_span_across_lines(
+                (base_offset + node.start_byte())..(base_offset + node.end_byte()),
+                kind,
+                line_offsets,
+                lines,
+            );
         } else if cursor.goto_first_child() {
             continue;
         }
@@ -314,8 +368,12 @@ fn walk_tree(
     }
 }
 
-/// Some compound nodes (strings, comments, annotations, markdown headings) should be colored as a unit.
+/// Some compound nodes (strings, comments, annotations, CSS color/numeric values)
+/// should be colored as a single unit.
 fn classify_whole_node(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> Option<TokenKind> {
+    if !node.is_named() {
+        return None;
+    }
     let k = node.kind();
     if k.eq_ignore_ascii_case("comment") || k.to_ascii_lowercase().contains("comment") {
         let text = node.utf8_text(source.as_bytes()).unwrap_or("");
@@ -325,20 +383,39 @@ fn classify_whole_node(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> Op
         return Some(TokenKind::Comment);
     }
 
+    // Template strings with `${...}` interpolations should descend so inner expressions highlight
+    if k == "template_string" {
+        let mut has_sub = false;
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            if child.kind() == "template_substitution" {
+                has_sub = true;
+                break;
+            }
+        }
+        if !has_sub {
+            return Some(TokenKind::String);
+        }
+        return None;
+    }
+
     if matches!(
         k,
         "string_literal"
             | "raw_string_literal"
             | "char_literal"
+            | "rune_literal"
             | "interpreted_string_literal"
             | "line_string_literal"
             | "multi_line_string_literal"
             | "multiline_string_literal"
             | "character_literal"
+            | "system_lib_string"
             | "string"
+            | "regex"
+            | "string_value"
             | "single_quote_scalar"
             | "double_quote_scalar"
-            | "template_string"
             | "raw_string"
             | "att_value"
             | "AttValue"
@@ -347,8 +424,9 @@ fn classify_whole_node(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> Op
             | "SystemLiteral"
             | "PubidLiteral"
             | "EncName"
+            | "quoted_attribute_value"
     ) {
-        // For JSON/YAML/TOML, don't color object keys as plain strings; let parent classify them.
+        // For JSON/YAML/TOML, color object keys as Constant instead of plain strings.
         if matches!(
             lang,
             SyntaxLanguage::Json | SyntaxLanguage::Yaml | SyntaxLanguage::Toml
@@ -373,6 +451,30 @@ fn classify_whole_node(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> Op
         }
     }
 
+    if lang == SyntaxLanguage::Html {
+        if k == "doctype" {
+            return Some(TokenKind::Tag);
+        }
+        if k == "entity" {
+            return Some(TokenKind::Constant);
+        }
+        if k == "attribute_value" {
+            return Some(TokenKind::String);
+        }
+    }
+
+    if lang == SyntaxLanguage::Css {
+        if matches!(k, "color_value" | "integer_value" | "float_value") {
+            return Some(TokenKind::Number);
+        }
+        if matches!(k, "class_selector" | "id_selector") {
+            return Some(TokenKind::Function);
+        }
+        if k == "important" {
+            return Some(TokenKind::Attribute);
+        }
+    }
+
     if matches!(
         k,
         "attribute_item"
@@ -380,22 +482,12 @@ fn classify_whole_node(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> Op
             | "annotation"
             | "marker_annotation"
             | "decorator"
+            | "attribute_declaration"
+            | "attribute_specifier"
             | "attribute"
-    ) && !matches!(lang, SyntaxLanguage::Xml)
+    ) && !matches!(lang, SyntaxLanguage::Xml | SyntaxLanguage::Html)
     {
         return Some(TokenKind::Attribute);
-    }
-
-    if lang == SyntaxLanguage::Markdown {
-        if k.contains("heading") {
-            return Some(TokenKind::Keyword);
-        }
-        if k.contains("code_span") || k.contains("fenced_code_block") {
-            return Some(TokenKind::String);
-        }
-        if k.contains("link") {
-            return Some(TokenKind::Function);
-        }
     }
 
     None
@@ -424,6 +516,48 @@ fn classify_leaf(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> TokenKin
             }
             return TokenKind::Plain;
         }
+        if lang == SyntaxLanguage::Html {
+            if matches!(text, "<" | ">" | "</" | "/>" | "<!") {
+                return TokenKind::Tag;
+            }
+            if text == "=" {
+                return TokenKind::Operator;
+            }
+            return TokenKind::Plain;
+        }
+        if matches!(
+            lang,
+            SyntaxLanguage::TypeScript | SyntaxLanguage::Tsx | SyntaxLanguage::JavaScript
+        ) {
+            if node
+                .parent()
+                .is_some_and(|p| p.kind() == "predefined_type")
+            {
+                return TokenKind::Type;
+            }
+            if matches!(text, "`") {
+                return TokenKind::String;
+            }
+            if matches!(text, "${") {
+                return TokenKind::Keyword;
+            }
+            if matches!(text, "<" | ">" | "</" | "/>")
+                && node.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "jsx_opening_element" | "jsx_closing_element" | "jsx_self_closing_element"
+                    )
+                })
+            {
+                return TokenKind::Tag;
+            }
+        }
+        if matches!(lang, SyntaxLanguage::C | SyntaxLanguage::Cpp) && text.starts_with('#') {
+            return TokenKind::Attribute;
+        }
+        if lang == SyntaxLanguage::Css && text.starts_with('@') {
+            return TokenKind::Attribute;
+        }
         // Unnamed tokens are either keywords (alphabetic) or punctuation/operators.
         if text
             .chars()
@@ -443,7 +577,44 @@ fn classify_leaf(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> TokenKin
         return TokenKind::Comment;
     }
 
+    // Handle YAML scalars BEFORE generic `k.contains("string")` so YAML keys aren't colored as strings
+    if lang == SyntaxLanguage::Yaml {
+        let is_yaml_key = {
+            let mut cur = Some(node);
+            let mut found = false;
+            for _ in 0..4 {
+                let Some(n) = cur else { break };
+                if let Some(p) = n.parent()
+                    && p.kind() == "block_mapping_pair"
+                    && p.child(0).is_some_and(|c| c.id() == n.id())
+                {
+                    found = true;
+                    break;
+                }
+                cur = n.parent();
+            }
+            found
+        };
+        if is_yaml_key {
+            return TokenKind::Constant;
+        }
+        if matches!(k, "boolean_scalar" | "null_scalar")
+            || matches!(text, "true" | "false" | "null" | "~")
+        {
+            return TokenKind::Keyword;
+        }
+        if matches!(k, "integer_scalar" | "float_scalar") || text.parse::<f64>().is_ok() {
+            return TokenKind::Number;
+        }
+        if matches!(k, "string_scalar" | "plain_scalar") {
+            return TokenKind::String;
+        }
+    }
+
     if k.contains("string") || k.contains("char_literal") || k == "escape_sequence" {
+        if k == "escape_sequence" {
+            return TokenKind::Keyword;
+        }
         return TokenKind::String;
     }
 
@@ -459,6 +630,9 @@ fn classify_leaf(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> TokenKin
                 | "long_literal"
                 | "unsigned_literal"
                 | "bin_literal"
+                | "int_literal"
+                | "imaginary_literal"
+                | "unit"
         )
     {
         return TokenKind::Number;
@@ -470,16 +644,24 @@ fn classify_leaf(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> TokenKin
             | "true"
             | "false"
             | "null"
+            | "nullptr"
+            | "undefined"
             | "none"
             | "nil"
+            | "iota"
             | "self"
             | "super"
             | "this"
             | "crate"
+            | "auto"
             | "mutable_specifier"
             | "visibility_modifier"
             | "storage_class"
+            | "storage_class_specifier"
             | "type_qualifier"
+            | "virtual"
+            | "accessibility_modifier"
+            | "override_modifier"
     ) {
         return TokenKind::Keyword;
     }
@@ -493,8 +675,16 @@ fn classify_leaf(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> TokenKin
             | "void_type"
             | "predefined_type"
             | "builtin_type"
+            | "sized_type_specifier"
+            | "placeholder_type_specifier"
+            | "namespace_identifier"
+            | "package_identifier"
     ) {
         return TokenKind::Type;
+    }
+
+    if matches!(lang, SyntaxLanguage::C | SyntaxLanguage::Cpp) && k == "preproc_directive" {
+        return TokenKind::Attribute;
     }
 
     if lang == SyntaxLanguage::Xml {
@@ -520,92 +710,163 @@ fn classify_leaf(lang: SyntaxLanguage, node: Node<'_>, source: &str) -> TokenKin
         }
     }
 
+    if lang == SyntaxLanguage::Html {
+        if matches!(k, "tag_name" | "erroneous_end_tag_name") {
+            return TokenKind::Tag;
+        }
+        if k == "attribute_name" {
+            return TokenKind::Type;
+        }
+        if k == "attribute_value" {
+            return TokenKind::String;
+        }
+        if k == "entity" {
+            return TokenKind::Constant;
+        }
+    }
+
+    if lang == SyntaxLanguage::Css {
+        if k == "at_keyword" {
+            return TokenKind::Attribute;
+        }
+        if k == "property_name" {
+            return TokenKind::Constant;
+        }
+        if k == "tag_name" {
+            return TokenKind::Tag;
+        }
+        if matches!(k, "function_name" | "class_name" | "id_name") {
+            return TokenKind::Function;
+        }
+        if k == "plain_value" {
+            return TokenKind::Keyword;
+        }
+        if k == "feature_name" {
+            return TokenKind::Type;
+        }
+    }
+
     if lang == SyntaxLanguage::Toml && matches!(k, "bare_key" | "quoted_key") {
         return TokenKind::Constant;
     }
 
-    if lang == SyntaxLanguage::Yaml && k == "plain_scalar" {
-        if let Some(parent) = node.parent()
-            && parent.kind() == "flow_node"
-            && let Some(gp) = parent.parent()
-            && gp.kind() == "block_mapping_pair"
-            && gp.child(0).is_some_and(|c| c.id() == parent.id())
-        {
-            return TokenKind::Constant;
-        }
-        if matches!(text, "true" | "false" | "null" | "~") {
-            return TokenKind::Keyword;
-        }
-        if text.parse::<f64>().is_ok() {
-            return TokenKind::Number;
-        }
-    }
-
-    if lang == SyntaxLanguage::Shell {
-        if k == "command_name" || k == "word" {
-            if let Some(parent) = node.parent()
-                && parent.kind() == "command_name"
-            {
-                return TokenKind::Function;
-            }
-            if text.starts_with('-') {
-                return TokenKind::Attribute;
-            }
-        }
-        if k == "variable_name" {
-            return TokenKind::Constant;
-        }
-    }
-
     if matches!(
         k,
-        "identifier" | "simple_identifier" | "field_identifier" | "property_identifier"
+        "identifier"
+            | "simple_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "statement_identifier"
     ) {
-        // Check contextual parent for function names, types, fields, constants
         if let Some(parent) = node.parent() {
             let pk = parent.kind();
+
+            // JSX tag names & attributes (TSX / JSX)
+            if matches!(
+                pk,
+                "jsx_opening_element" | "jsx_closing_element" | "jsx_self_closing_element"
+            ) && parent
+                .child_by_field_name("name")
+                .is_some_and(|c| c.id() == node.id())
+            {
+                if text.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    return TokenKind::Type;
+                }
+                return TokenKind::Tag;
+            }
+            if pk == "jsx_attribute" {
+                return TokenKind::Type;
+            }
+
+            // C/C++ macro definitions `#define FOO`
+            if matches!(pk, "preproc_def" | "preproc_function_def")
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|c| c.id() == node.id())
+            {
+                return TokenKind::Attribute;
+            }
+
+            // Function / method definitions & invocations
             if matches!(
                 pk,
                 "function_item"
                     | "function_declaration"
                     | "method_declaration"
+                    | "method_definition"
                     | "function_definition"
+                    | "function_declarator"
+                    | "function_signature"
                     | "call_expression"
                     | "method_invocation"
                     | "macro_invocation"
             ) {
-                // Distinguish function name vs argument identifier
                 let is_name_field = parent
                     .child_by_field_name("name")
                     .or_else(|| parent.child_by_field_name("function"))
+                    .or_else(|| parent.child_by_field_name("declarator"))
                     .or_else(|| parent.child_by_field_name("macro"))
                     .is_some_and(|c| c.id() == node.id());
-                if is_name_field || pk == "function_declaration" && parent.child(1).is_some_and(|c| c.id() == node.id())
+                if is_name_field
+                    || pk == "function_declaration"
+                        && parent.child(1).is_some_and(|c| c.id() == node.id())
                 {
                     return TokenKind::Function;
                 }
             }
+
+            // Method call via `obj.method(...)` in Go / JS / TS / C++ / Rust
+            if matches!(
+                pk,
+                "selector_expression" | "member_expression" | "field_expression"
+            ) && parent
+                .parent()
+                .is_some_and(|gp| gp.kind() == "call_expression")
+                && parent
+                    .child_by_field_name("field")
+                    .or_else(|| parent.child_by_field_name("property"))
+                    .is_some_and(|c| c.id() == node.id())
+            {
+                return TokenKind::Function;
+            }
+
             if matches!(
                 pk,
                 "class_declaration"
                     | "struct_item"
+                    | "struct_specifier"
+                    | "class_specifier"
                     | "enum_item"
+                    | "enum_specifier"
                     | "trait_item"
                     | "interface_declaration"
                     | "object_declaration"
                     | "user_type"
                     | "type_alias"
+                    | "type_alias_declaration"
+                    | "type_spec"
             ) {
                 return TokenKind::Type;
             }
-            if matches!(pk, "field_expression" | "navigation_suffix" | "member_expression")
-                && k != "identifier"
+
+            if matches!(
+                pk,
+                "field_expression" | "navigation_suffix" | "member_expression" | "selector_expression"
+            ) && k != "identifier"
             {
                 return TokenKind::Constant;
             }
         }
 
-        if k == "field_identifier" || k == "property_identifier" {
+        if matches!(
+            k,
+            "field_identifier"
+                | "property_identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ) {
             return TokenKind::Constant;
         }
 
@@ -751,7 +1012,10 @@ fn highlight_groovy(source: &str, line_offsets: &[(usize, usize)], lines: &mut F
             continue;
         }
         // Annotation @Foo
-        if bytes[i] == b'@' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+        if bytes[i] == b'@'
+            && i + 1 < len
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
             let start = i;
             i += 1;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -763,7 +1027,9 @@ fn highlight_groovy(source: &str, line_offsets: &[(usize, usize)], lines: &mut F
         // Numbers
         if bytes[i].is_ascii_digit() {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
                 i += 1;
             }
             push_span_across_lines(start..i, TokenKind::Number, line_offsets, lines);
@@ -863,288 +1129,20 @@ fn highlight_properties(
     }
 }
 
-const TS_KEYWORDS: &[&str] = &[
-    "import", "export", "from", "default", "as", "type", "interface", "enum", "class", "extends",
-    "implements", "public", "private", "protected", "readonly", "abstract", "static", "async",
-    "await", "function", "return", "const", "let", "var", "if", "else", "for", "while", "do",
-    "switch", "case", "break", "continue", "try", "catch", "finally", "throw", "new", "typeof",
-    "instanceof", "keyof", "in", "of", "true", "false", "null", "undefined", "void", "never",
-    "any", "unknown", "string", "number", "boolean", "this", "super", "satisfies", "declare",
-];
-
-const SWIFT_KEYWORDS: &[&str] = &[
-    "import", "class", "struct", "enum", "protocol", "extension", "actor", "func", "init",
-    "deinit", "var", "let", "typealias", "associatedtype", "public", "private", "fileprivate",
-    "internal", "open", "final", "static", "override", "mutating", "async", "await", "throws",
-    "rethrows", "throw", "try", "catch", "if", "else", "guard", "switch", "case", "default",
-    "for", "in", "while", "repeat", "return", "break", "continue", "where", "as", "is", "self",
-    "Self", "super", "true", "false", "nil", "some", "any", "weak", "unowned", "lazy", "inout",
-];
-
-/// Fast, lightweight C-style tokenizer for TypeScript/TSX & Swift (replaces ~6.8MB of static tables).
-fn highlight_c_style(
-    source: &str,
-    keywords: &[&str],
-    line_offsets: &[(usize, usize)],
-    lines: &mut FileHighlights,
-) {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            let start = i;
-            let is_doc = i + 2 < len && bytes[i + 2] == b'/';
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            push_span_across_lines(
-                start..i,
-                if is_doc { TokenKind::DocComment } else { TokenKind::Comment },
-                line_offsets,
-                lines,
-            );
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            let is_doc = i + 2 < len && bytes[i + 2] == b'*';
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            push_span_across_lines(
-                start..i,
-                if is_doc { TokenKind::DocComment } else { TokenKind::Comment },
-                line_offsets,
-                lines,
-            );
-            continue;
-        }
-        if matches!(bytes[i], b'"' | b'\'' | b'`') {
-            let q = bytes[i];
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            push_span_across_lines(start..i, TokenKind::String, line_offsets, lines);
-            continue;
-        }
-        if bytes[i] == b'@'
-            && i + 1 < len
-            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
-        {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            push_span_across_lines(start..i, TokenKind::Attribute, line_offsets, lines);
-            continue;
-        }
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
-            {
-                i += 1;
-            }
-            push_span_across_lines(start..i, TokenKind::Number, line_offsets, lines);
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
-            let start = i;
-            i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let word = &source[start..i];
-            let kind = if keywords.contains(&word) {
-                TokenKind::Keyword
-            } else if i < len && bytes[i] == b'(' {
-                TokenKind::Function
-            } else if word.len() >= 2
-                && word
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                && word.chars().any(|c| c.is_ascii_uppercase())
-            {
-                TokenKind::Constant
-            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                TokenKind::Type
-            } else {
-                TokenKind::Plain
-            };
-            push_span_across_lines(start..i, kind, line_offsets, lines);
-            continue;
-        }
-        i += 1;
-    }
-}
-
-/// Fast Markdown highlighter (headings, fenced code blocks, inline code, links, list markers).
-fn highlight_markdown(
-    source: &str,
-    line_offsets: &[(usize, usize)],
-    lines: &mut FileHighlights,
-) {
-    let mut in_fence = false;
-    for (idx, &(line_start, line_len)) in line_offsets.iter().enumerate() {
-        let line = &source[line_start..(line_start + line_len)];
-        let trimmed = line.trim_start();
-        let lead = line.len() - trimmed.len();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            lines[idx].push(HighlightSpan {
-                range: lead..line_len,
-                kind: TokenKind::Comment,
-            });
-            continue;
-        }
-        if in_fence {
-            lines[idx].push(HighlightSpan {
-                range: 0..line_len,
-                kind: TokenKind::String,
-            });
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            lines[idx].push(HighlightSpan {
-                range: lead..line_len,
-                kind: TokenKind::Keyword,
-            });
-            continue;
-        }
-        if trimmed.starts_with('>') {
-            lines[idx].push(HighlightSpan {
-                range: lead..line_len,
-                kind: TokenKind::Comment,
-            });
-            continue;
-        }
-        // Highlight inline `code` spans
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'`' {
-                let s = i;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'`' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                lines[idx].push(HighlightSpan {
-                    range: s..i,
-                    kind: TokenKind::String,
-                });
-            } else {
-                i += 1;
-            }
-        }
-    }
-}
-
-/// Fast Shell / Bash / Zsh highlighter (comments, strings, variables, keywords, flags).
-fn highlight_shell(
-    source: &str,
-    line_offsets: &[(usize, usize)],
-    lines: &mut FileHighlights,
-) {
-    const SH_KW: &[&str] = &[
-        "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case",
-        "esac", "function", "return", "local", "export", "readonly", "set", "unset", "exit",
-        "echo", "printf", "cd", "true", "false",
-    ];
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'#' {
-            let start = i;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            push_span_across_lines(start..i, TokenKind::Comment, line_offsets, lines);
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            let start = i;
-            i += 1;
-            while i < len {
-                if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            push_span_across_lines(start..i, TokenKind::String, line_offsets, lines);
-            continue;
-        }
-        if bytes[i] == b'$' {
-            let start = i;
-            i += 1;
-            if i < len && bytes[i] == b'{' {
-                while i < len && bytes[i] != b'}' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'}' {
-                    i += 1;
-                }
-            } else {
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-            }
-            push_span_across_lines(start..i, TokenKind::Constant, line_offsets, lines);
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &source[start..i];
-            if SH_KW.contains(&word) {
-                push_span_across_lines(start..i, TokenKind::Keyword, line_offsets, lines);
-            }
-            continue;
-        }
-        i += 1;
-    }
-}
-
-fn dedup_overlapping(spans: &mut Vec<HighlightSpan>) {
+fn dedup_and_merge(spans: &mut Vec<HighlightSpan>) {
     if spans.len() <= 1 {
         return;
     }
     let mut out: Vec<HighlightSpan> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
-        if let Some(prev) = out.last()
-            && span.range.start < prev.range.end
-        {
-            continue;
+        if let Some(prev) = out.last_mut() {
+            if span.range.start < prev.range.end {
+                continue;
+            }
+            if prev.kind == span.kind && prev.range.end == span.range.start {
+                prev.range.end = span.range.end;
+                continue;
+            }
         }
         out.push(span);
     }
@@ -1154,10 +1152,12 @@ fn dedup_overlapping(spans: &mut Vec<HighlightSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn test_highlight_major_languages() {
         let cases = [
+            // Tree-sitter core languages
             (
                 "MainActivity.kt",
                 "package com.demo\n// 注释\nclass MainActivity {\n    fun greet(name: String) = \"Hello $name\"\n}\n",
@@ -1171,6 +1171,34 @@ mod tests {
                 "@Override\npublic class App {\n    private static final int MAX = 10;\n}\n",
             ),
             (
+                "server.go",
+                "package main\nimport \"fmt\"\n// Handler comment\ntype Server struct { Port int }\nfunc (s *Server) Start() { fmt.Println(\"ok\", s.Port) }\n",
+            ),
+            (
+                "main.c",
+                "#include <stdio.h>\n#define MAX_LEN 64\nint add(int a, int b) {\n    /* sum */\n    return a + b;\n}\n",
+            ),
+            (
+                "engine.cpp",
+                "#include <vector>\nnamespace app {\nclass Engine {\npublic:\n    int run(const std::vector<int>& xs) { return 42; }\n};\n}\n",
+            ),
+            (
+                "index.ts",
+                "export interface User { id: number; name: string; }\nexport function sum(a: number, b: number): number { return a + b; }\n",
+            ),
+            (
+                "Button.tsx",
+                "export function Button({ label }: { label: string }) {\n    return <div className=\"btn\"><Icon />{label}</div>;\n}\n",
+            ),
+            (
+                "index.html",
+                "<!DOCTYPE html>\n<html><head><style>.btn { color: #ff0000; }</style></head><body><div id=\"app\">Hello</div><script>const x = 1;</script></body></html>\n",
+            ),
+            (
+                "styles.css",
+                "/* theme */\n@media (min-width: 768px) {\n  .card { display: flex; color: #548af7; padding: 12px; }\n}\n",
+            ),
+            (
                 "build.gradle",
                 "plugins {\n    id 'com.android.application'\n}\ndependencies {\n    implementation 'androidx.core:core-ktx:1.13.1'\n}\n",
             ),
@@ -1178,17 +1206,58 @@ mod tests {
                 "AndroidManifest.xml",
                 "<manifest package=\"com.demo\">\n    <application android:label=\"JetDiff\" />\n</manifest>\n",
             ),
-            (
-                "index.ts",
-                "export function sum(a: number, b: number): number { return a + b; }\n",
-            ),
             ("config.json", "{\"name\": \"jetdiff\", \"count\": 120}\n"),
             ("ci.yaml", "name: build\nretries: 3\n"),
             ("Cargo.toml", "[package]\nname = \"jetdiff\"\n"),
-            ("README.md", "# JetDiff\nUse `jdiff` for fast review.\n"),
-            ("App.swift", "struct AppView { let title = \"JetDiff\" }\n"),
             ("script.py", "def run(n: int) -> str:\n    return \"ok\"\n"),
+            // Syntect + two-face fallback languages (frontend, backend, mobile, DevOps)
+            (
+                "App.vue",
+                "<template><div class=\"box\">{{ msg }}</div></template>\n<script setup lang=\"ts\">\nconst msg: string = \"hi\";\n</script>\n<style scoped>.box { color: red; }</style>\n",
+            ),
+            (
+                "theme.scss",
+                "$primary: #4c8dff;\n.panel { background: $primary; &:hover { opacity: 0.9; } }\n",
+            ),
+            (
+                "query.sql",
+                "-- Fetch active users\nSELECT id, name FROM users WHERE active = TRUE LIMIT 20;\n",
+            ),
+            (
+                "Dockerfile",
+                "FROM rust:1.85-alpine AS builder\nWORKDIR /app\nCOPY . .\nRUN cargo build --release\n",
+            ),
+            (
+                "service.proto",
+                "syntax = \"proto3\";\nmessage User { int64 id = 1; string name = 2; }\n",
+            ),
+            (
+                "Program.cs",
+                "using System;\npublic class Program { public static void Main() { Console.WriteLine(\"hi\"); } }\n",
+            ),
+            (
+                "index.php",
+                "<?php\nfunction greet(string $name): string { return \"Hello $name\"; }\n",
+            ),
+            (
+                "app.rb",
+                "class Greeter\n  def hello(name)\n    puts \"Hi #{name}\"\n  end\nend\n",
+            ),
+            (
+                "main.dart",
+                "class App { final String title = 'Gitty'; int run() => 1; }\n",
+            ),
+            ("App.swift", "struct AppView { let title = \"JetDiff\" }\n"),
+            ("README.md", "# JetDiff\nUse `jdiff` for fast review.\n"),
             ("deploy.sh", "#!/usr/bin/env bash\necho \"done\"\n"),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.20)\nproject(demo CXX)\nadd_executable(demo main.cpp)\n",
+            ),
+            (
+                "ViewController.m",
+                "#import <Foundation/Foundation.h>\n@interface App : NSObject\n@end\n",
+            ),
         ];
 
         for (file, code) in cases {
@@ -1198,6 +1267,50 @@ mod tests {
                 "Expected non-empty highlights for {file}"
             );
         }
+    }
+
+    #[test]
+    fn test_cpp_go_tsx_html_css_semantic_tokens() {
+        let cpp = "#include <vector>\nint main() { return 0; }\n";
+        let cpp_kinds: Vec<TokenKind> = highlight_file("main.cpp", cpp)
+            .into_iter()
+            .flatten()
+            .map(|s| s.kind)
+            .collect();
+        assert!(cpp_kinds.contains(&TokenKind::Attribute), "C++ #include should be Attribute");
+        assert!(cpp_kinds.contains(&TokenKind::String), "C++ <vector> should be String");
+        assert!(cpp_kinds.contains(&TokenKind::Function), "C++ main should be Function");
+
+        let go = "package main\ntype Config struct { Host string }\nfunc run() { _ = 1 }\n";
+        let go_kinds: Vec<TokenKind> = highlight_file("main.go", go)
+            .into_iter()
+            .flatten()
+            .map(|s| s.kind)
+            .collect();
+        assert!(go_kinds.contains(&TokenKind::Keyword));
+        assert!(go_kinds.contains(&TokenKind::Type));
+        assert!(go_kinds.contains(&TokenKind::Function));
+        assert!(go_kinds.contains(&TokenKind::Number));
+
+        let tsx = "const el = <Card title=\"hi\"><span>{count}</span></Card>;\n";
+        let tsx_kinds: Vec<TokenKind> = highlight_file("App.tsx", tsx)
+            .into_iter()
+            .flatten()
+            .map(|s| s.kind)
+            .collect();
+        assert!(tsx_kinds.contains(&TokenKind::Tag));
+        assert!(tsx_kinds.contains(&TokenKind::Type));
+        assert!(tsx_kinds.contains(&TokenKind::String));
+
+        let html = "<div><script>function f() { return 1; }</script><style>.a { color: #fff; }</style></div>\n";
+        let html_kinds: Vec<TokenKind> = highlight_file("page.html", html)
+            .into_iter()
+            .flatten()
+            .map(|s| s.kind)
+            .collect();
+        assert!(html_kinds.contains(&TokenKind::Tag));
+        assert!(html_kinds.contains(&TokenKind::Function));
+        assert!(html_kinds.contains(&TokenKind::Number));
     }
 
     #[test]
@@ -1220,5 +1333,113 @@ mod tests {
         assert!(kinds.contains(&TokenKind::Constant), "XML namespace prefix must be highlighted");
         assert!(kinds.contains(&TokenKind::Type), "XML attr name must be highlighted");
         assert!(kinds.contains(&TokenKind::String), "XML attr value must be highlighted");
+    }
+
+    #[test]
+    fn test_minified_and_large_files_never_stall() {
+        // 100KB single-line minified JS & SQL must finish almost instantaneously
+        let minified_js = format!("const x={};", "1+".repeat(50_000));
+        let t0 = Instant::now();
+        let hl = highlight_file("bundle.min.js", &minified_js);
+        assert_eq!(hl.len(), 1);
+        assert!(
+            t0.elapsed().as_millis() < 50,
+            "Minified JS took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let minified_sql = format!("SELECT {};", "'a',".repeat(25_000));
+        let t1 = Instant::now();
+        let hl_sql = highlight_file("dump.sql", &minified_sql);
+        assert_eq!(hl_sql.len(), 1);
+        assert!(
+            t1.elapsed().as_millis() < 50,
+            "Minified SQL took too long: {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_fast_inline_classification() {
+        assert!(is_fast_inline_highlight("main.cpp"));
+        assert!(is_fast_inline_highlight("server.go"));
+        assert!(is_fast_inline_highlight("App.tsx"));
+        assert!(is_fast_inline_highlight("styles.css"));
+        assert!(is_fast_inline_highlight("index.html"));
+        assert!(!is_fast_inline_highlight("App.vue"));
+        assert!(!is_fast_inline_highlight("query.sql"));
+        assert!(!is_fast_inline_highlight("Dockerfile"));
+    }
+
+    #[test]
+    fn test_syntect_fallback_semantic_tokens_and_perf() {
+        // Warm up lazy SyntaxSet once
+        let t_warm = Instant::now();
+        let sql_hl = highlight_file(
+            "query.sql",
+            "-- Active users\nSELECT id, name FROM users WHERE active = TRUE LIMIT 20;\n",
+        );
+        let warm_ms = t_warm.elapsed().as_millis();
+        let sql_kinds: Vec<TokenKind> = sql_hl.into_iter().flatten().map(|s| s.kind).collect();
+        assert!(sql_kinds.contains(&TokenKind::Comment));
+        assert!(sql_kinds.contains(&TokenKind::Keyword));
+        assert!(sql_kinds.contains(&TokenKind::Number));
+
+        let vue_hl = highlight_file(
+            "App.vue",
+            "<template><div class=\"card\">{{ title }}</div></template>\n<script setup lang=\"ts\">\nconst title: string = \"hello\";\n</script>\n<style scoped>.card { color: #4c8dff; }</style>\n",
+        );
+        let vue_kinds: Vec<TokenKind> = vue_hl.into_iter().flatten().map(|s| s.kind).collect();
+        assert!(vue_kinds.contains(&TokenKind::Tag));
+        assert!(vue_kinds.contains(&TokenKind::String));
+        assert!(vue_kinds.contains(&TokenKind::Keyword));
+
+        let docker_hl = highlight_file(
+            "Dockerfile",
+            "# Build stage\nFROM rust:1.85-alpine AS builder\nRUN cargo build --release\n",
+        );
+        let docker_kinds: Vec<TokenKind> =
+            docker_hl.into_iter().flatten().map(|s| s.kind).collect();
+        assert!(docker_kinds.contains(&TokenKind::Comment));
+        assert!(docker_kinds.contains(&TokenKind::Keyword));
+
+        // Throughput check: 2,000-line C++ & Go (Tree-sitter) + 1,000-line SQL (Syntect)
+        let big_cpp: String = (0..500)
+            .map(|i| {
+                format!(
+                    "// item {i}\nint compute_{i}(int x) {{\n    return x * {i} + 1;\n}}\n"
+                )
+            })
+            .collect();
+        let t_cpp = Instant::now();
+        let cpp_res = highlight_file("big.cpp", &big_cpp);
+        let cpp_ms = t_cpp.elapsed().as_millis();
+        assert_eq!(cpp_res.len(), 2000);
+
+        let big_go: String = (0..500)
+            .map(|i| {
+                format!(
+                    "// handler {i}\nfunc handle{i}(x int) int {{\n\treturn x + {i}\n}}\n"
+                )
+            })
+            .collect();
+        let t_go = Instant::now();
+        let go_res = highlight_file("big.go", &big_go);
+        let go_ms = t_go.elapsed().as_millis();
+        assert_eq!(go_res.len(), 2000);
+
+        let big_sql: String = (0..500)
+            .map(|i| format!("-- query {i}\nSELECT id, name FROM t_{i} WHERE score > {i};\n"))
+            .collect();
+        let t_sql = Instant::now();
+        let sql_res = highlight_file("big.sql", &big_sql);
+        let sql_ms = t_sql.elapsed().as_millis();
+        assert_eq!(sql_res.len(), 1000);
+
+        eprintln!(
+            "[syntax-bench] syntect_first_load={warm_ms}ms, cpp_2k={cpp_ms}ms, go_2k={go_ms}ms, sql_1k={sql_ms}ms"
+        );
+        // Hard upper bounds even in debug builds
+        assert!(sql_ms < 400, "1,000-line SQL took too long: {sql_ms}ms");
     }
 }
