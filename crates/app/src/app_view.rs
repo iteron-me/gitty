@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollHandle,
-    ScrollStrategy, SharedString, Subscription, UTF16Selection, UniformListScrollHandle, Window,
-    WindowAppearance, WindowControlArea, actions, div, prelude::*, px, svg, uniform_list,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    ScrollHandle, ScrollStrategy, SharedString, StyledText, Subscription, UTF16Selection,
+    UniformListScrollHandle, Window, WindowAppearance, WindowControlArea, actions, div, prelude::*,
+    px, svg, uniform_list,
 };
 use jetdiff_diff_engine::{
     ConflictResolution, DiffOptions, MergeDisplayRow, SideRow, compute_diff,
@@ -573,6 +574,9 @@ pub struct JetDiffApp {
     sidebar_width: f32,
     dragging_sidebar: bool,
     file_tree_scroll: UniformListScrollHandle,
+    file_tree_focus: FocusHandle,
+    file_filter_open: bool,
+    file_filter_input: Entity<TextInput>,
 
     // Native Git Stash State (default all collapsed, independent multi-expand)
     stashes: Vec<RepoStashEntry>,
@@ -758,6 +762,9 @@ impl JetDiffApp {
             cx.new(|cx| TextInput::new("Write a commit message…", true, cx).with_borderless(true));
         let stash_message_input = cx.new(|cx| TextInput::new("Stash message (optional)…", false, cx));
         let diff_search_input = cx.new(|cx| TextInput::new("Find in diff…", false, cx));
+        let file_filter_input =
+            cx.new(|cx| TextInput::new("Filter files…", false, cx).with_borderless(true));
+        let file_tree_focus = cx.focus_handle();
         let log_search_input = cx.new(|cx| TextInput::new("Find in diff…", false, cx));
         let log_author_input = cx.new(|cx| TextInput::new("Search users…", false, cx));
         let log_query_input = cx.new(|cx| TextInput::new("Text or hash…", false, cx));
@@ -941,6 +948,31 @@ impl JetDiffApp {
                     cx.notify();
                 }
                 _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &file_filter_input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => this.on_file_filter_changed(cx),
+                TextInputEvent::Submit => {
+                    let matches = this.filtered_commit_file_keys(cx);
+                    if let Some(first) = matches.first() {
+                        let cur_in_matches = this
+                            .selected_file_path
+                            .as_deref()
+                            .is_some_and(|k| matches.iter().any(|m| m == k));
+                        if !cur_in_matches {
+                            this.select_commit_file_key(first.clone(), cx);
+                        }
+                    }
+                    window.focus(&this.file_tree_focus, cx);
+                    cx.notify();
+                }
+                TextInputEvent::Escape => {
+                    this.close_file_filter(true, window, cx);
+                }
             },
         ));
 
@@ -1150,6 +1182,9 @@ impl JetDiffApp {
             sidebar_width: metrics::DEFAULT_SIDEBAR_WIDTH,
             dragging_sidebar: false,
             file_tree_scroll: UniformListScrollHandle::new(),
+            file_tree_focus,
+            file_filter_open: false,
+            file_filter_input,
             stashes: Vec::new(),
             expanded_stashes: HashSet::new(),
             stash_files_cache: HashMap::new(),
@@ -1579,6 +1614,8 @@ impl JetDiffApp {
                 app.repo_root = Some(root);
                 app.repo_common_dir = Some(common_dir);
                 app.worktree_menu_open = false;
+                app.file_filter_open = false;
+                app.file_filter_input.update(cx, |inp, cx| inp.clear(cx));
                 app.changes_scope = ChangesScope::Working;
                 app.changes_scope_user_pinned = false;
                 app.branch_review_base_branch = None;
@@ -5155,12 +5192,13 @@ impl JetDiffApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 18] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 19] {
         [
             &self.commit_input,
             &self.review_input,
             &self.wt_merge_message_input,
             &self.stash_message_input,
+            &self.file_filter_input,
             &self.diff_search_input,
             &self.log_search_input,
             &self.log_author_input,
@@ -9228,40 +9266,64 @@ impl JetDiffApp {
             );
 
         // 2. Virtualized Scrollable File Tree (single repo OR multi-repo with sub-repositories!)
+        let filter_query = self.file_filter_query(cx);
+        let filter_active = !filter_query.is_empty();
+        let empty_collapsed = HashSet::new();
+        let effective_collapsed = if filter_active {
+            &empty_collapsed
+        } else {
+            &self.collapsed_dirs
+        };
         let partial_keys: HashSet<String> = self.partial_hunk_selections.keys().cloned().collect();
         let mut flat_rows: Vec<FlatCommitRow> = Vec::new();
         let multi_repo_mode = self.sub_repos.len() > 1;
+        let total_files_count = self.total_changed_file_count();
 
         if !multi_repo_mode {
             let tracked_files: Vec<&ChangedFile> = self
                 .changed_files
                 .iter()
-                .filter(|f| !f.status.is_unversioned())
+                .filter(|f| {
+                    !f.status.is_unversioned()
+                        && (!filter_active || fuzzy_match_file_path(&f.path, &filter_query))
+                })
                 .collect();
             let unversioned_files: Vec<&ChangedFile> = self
                 .changed_files
                 .iter()
-                .filter(|f| f.status.is_unversioned())
+                .filter(|f| {
+                    f.status.is_unversioned()
+                        && (!filter_active || fuzzy_match_file_path(&f.path, &filter_query))
+                })
                 .collect();
 
             if !tracked_files.is_empty() {
                 let paths: Vec<String> = tracked_files.iter().map(|f| f.path.clone()).collect();
                 let state = compute_group_check_state(&paths, &self.checked_files, &partial_keys);
+                let grp_collapsed = !filter_active && self.changes_group_collapsed;
                 flat_rows.push(FlatCommitRow::Group {
                     is_unversioned: false,
                     title: "Changes",
                     count: tracked_files.len(),
-                    collapsed: self.changes_group_collapsed,
+                    collapsed: grp_collapsed,
                     check_state: state,
                     paths,
                 });
-                if !self.changes_group_collapsed {
+                if !grp_collapsed {
                     if self.tree_view_mode {
+                        let filtered_tree;
+                        let tree_slice: &[FileTreeNode] = if filter_active {
+                            filtered_tree =
+                                filter_file_tree_nodes(&self.changes_tree, "", &filter_query);
+                            &filtered_tree
+                        } else {
+                            &self.changes_tree
+                        };
                         flatten_commit_tree_rows(
                             "",
-                            &self.changes_tree,
+                            tree_slice,
                             1,
-                            &self.collapsed_dirs,
+                            effective_collapsed,
                             &self.checked_files,
                             &partial_keys,
                             &mut flat_rows,
@@ -9284,21 +9346,30 @@ impl JetDiffApp {
             if !unversioned_files.is_empty() {
                 let paths: Vec<String> = unversioned_files.iter().map(|f| f.path.clone()).collect();
                 let state = compute_group_check_state(&paths, &self.checked_files, &partial_keys);
+                let grp_collapsed = !filter_active && self.unversioned_group_collapsed;
                 flat_rows.push(FlatCommitRow::Group {
                     is_unversioned: true,
                     title: "Unversioned Files",
                     count: unversioned_files.len(),
-                    collapsed: self.unversioned_group_collapsed,
+                    collapsed: grp_collapsed,
                     check_state: state,
                     paths,
                 });
-                if !self.unversioned_group_collapsed {
+                if !grp_collapsed {
                     if self.tree_view_mode {
+                        let filtered_tree;
+                        let tree_slice: &[FileTreeNode] = if filter_active {
+                            filtered_tree =
+                                filter_file_tree_nodes(&self.unversioned_tree, "", &filter_query);
+                            &filtered_tree
+                        } else {
+                            &self.unversioned_tree
+                        };
                         flatten_commit_tree_rows(
                             "",
-                            &self.unversioned_tree,
+                            tree_slice,
                             1,
-                            &self.collapsed_dirs,
+                            effective_collapsed,
                             &self.checked_files,
                             &partial_keys,
                             &mut flat_rows,
@@ -9320,11 +9391,21 @@ impl JetDiffApp {
         } else {
             // Multi-repo / Submodule mode: show each repository with changes as a clear Repo Group!
             for sr in &self.sub_repos {
-                let files = self
+                let raw_files = self
                     .sub_repo_files
                     .get(&sr.rel_path)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                let files: Vec<&ChangedFile> = raw_files
+                    .iter()
+                    .filter(|f| {
+                        !filter_active
+                            || fuzzy_match_file_path(
+                                &make_file_key(&sr.rel_path, &f.path),
+                                &filter_query,
+                            )
+                    })
+                    .collect();
                 if files.is_empty() {
                     continue;
                 }
@@ -9333,7 +9414,7 @@ impl JetDiffApp {
                     .map(|f| make_file_key(&sr.rel_path, &f.path))
                     .collect();
                 let state = compute_group_check_state(&all_keys, &self.checked_files, &partial_keys);
-                let collapsed = self.collapsed_repos.contains(&sr.rel_path);
+                let collapsed = !filter_active && self.collapsed_repos.contains(&sr.rel_path);
                 flat_rows.push(FlatCommitRow::Repo {
                     rel_path: sr.rel_path.clone(),
                     name: sr.name.clone(),
@@ -9347,20 +9428,38 @@ impl JetDiffApp {
                     if self.tree_view_mode {
                         if let Some((tracked_tree, unv_tree)) = self.sub_repo_trees.get(&sr.rel_path)
                         {
+                            let f_tracked;
+                            let f_unv;
+                            let (t_slice, u_slice): (&[FileTreeNode], &[FileTreeNode]) =
+                                if filter_active {
+                                    f_tracked = filter_file_tree_nodes(
+                                        tracked_tree,
+                                        &sr.rel_path,
+                                        &filter_query,
+                                    );
+                                    f_unv = filter_file_tree_nodes(
+                                        unv_tree,
+                                        &sr.rel_path,
+                                        &filter_query,
+                                    );
+                                    (&f_tracked, &f_unv)
+                                } else {
+                                    (tracked_tree, unv_tree)
+                                };
                             flatten_commit_tree_rows(
                                 &sr.rel_path,
-                                tracked_tree,
+                                t_slice,
                                 1,
-                                &self.collapsed_dirs,
+                                effective_collapsed,
                                 &self.checked_files,
                                 &partial_keys,
                                 &mut flat_rows,
                             );
                             flatten_commit_tree_rows(
                                 &sr.rel_path,
-                                unv_tree,
+                                u_slice,
                                 1,
-                                &self.collapsed_dirs,
+                                effective_collapsed,
                                 &self.checked_files,
                                 &partial_keys,
                                 &mut flat_rows,
@@ -9383,7 +9482,15 @@ impl JetDiffApp {
             }
         }
 
-        let tree_container: AnyElement = if self.total_changed_file_count() == 0 {
+        let matched_files_count = flat_rows
+            .iter()
+            .filter(|r| matches!(r, FlatCommitRow::File { .. }))
+            .count();
+        let file_filter_bar =
+            self.render_file_filter_bar(matched_files_count, total_files_count, cx);
+        let filter_query_arc = Arc::new(filter_query.clone());
+
+        let tree_container: AnyElement = if total_files_count == 0 {
             div()
                 .flex_1()
                 .min_h(px(60.0))
@@ -9392,6 +9499,47 @@ impl JetDiffApp {
                 .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child("Working tree is clean — no local changes.")
+                .into_any_element()
+        } else if filter_active && matched_files_count == 0 {
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .track_focus(&self.file_tree_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.file_tree_focus, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(format!("No files matching “{filter_query}”.")),
+                )
+                .child(
+                    div()
+                        .id("clear-commit-file-filter-empty")
+                        .text_size(px(11.5))
+                        .text_color(theme.border_focus)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_file_filter(true, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("Clear filter"),
+                )
                 .into_any_element()
         } else {
             let visible_file_keys: Arc<Vec<String>> = Arc::new(
@@ -9810,20 +9958,24 @@ impl JetDiffApp {
                                                 .child(checkbox_visual(*check_state, &theme)),
                                         )
                                         .child(file_type_icon(&file.path, &theme))
-                                         .child(
-                                             div()
-                                                 .flex_1()
-                                                 .min_w_0()
-                                                 .overflow_hidden()
-                                                 .whitespace_nowrap()
-                                                 .text_size(px(13.0))
-                                                 .text_color(if is_selected {
-                                                     theme.text_bright
-                                                 } else {
-                                                     status_color
-                                                 })
-                                                 .child(display_name.clone()),
-                                         )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(13.0))
+                                                .text_color(if is_selected {
+                                                    theme.text_bright
+                                                } else {
+                                                    status_color
+                                                })
+                                                .child(styled_filtered_filename(
+                                                    display_name,
+                                                    filter_query_arc.as_str(),
+                                                    theme.border_focus,
+                                                )),
+                                        )
                                          .when_some(
                                              file_review_counts.get(file_key.as_str()).copied(),
                                              |el, (pending_n, active_n)| {
@@ -9884,10 +10036,21 @@ impl JetDiffApp {
             .size_full();
 
             div()
+                .id("commit-file-tree-pane")
                 .flex_1()
                 .min_h(px(60.0))
                 .w_full()
                 .py(px(4.0))
+                .track_focus(&self.file_tree_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.file_tree_focus, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
                 .child(list)
                 .into_any_element()
         };
@@ -10146,8 +10309,11 @@ impl JetDiffApp {
         if let Some(s) = scope_bar {
             sidebar = sidebar.child(s);
         }
+        sidebar = sidebar.child(toolbar);
+        if let Some(fb) = file_filter_bar {
+            sidebar = sidebar.child(fb);
+        }
         sidebar
-            .child(toolbar)
             .child(tree_container)
             .child(commit_box)
             .into_any_element()
@@ -10610,8 +10776,234 @@ impl JetDiffApp {
         container.into_any_element()
     }
 
-    fn navigate_commit_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn file_filter_query(&self, cx: &App) -> String {
+        if !self.file_filter_open {
+            return String::new();
+        }
+        self.file_filter_input.read(cx).text().trim().to_string()
+    }
+
+    fn filtered_commit_file_keys(&self, cx: &App) -> Vec<String> {
         let keys = self.ordered_commit_file_keys();
+        let query = self.file_filter_query(cx);
+        if query.is_empty() {
+            return keys;
+        }
+        keys.into_iter()
+            .filter(|k| fuzzy_match_file_path(k, &query))
+            .collect()
+    }
+
+    fn open_file_filter(
+        &mut self,
+        initial_char: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_open = self.file_filter_open;
+        self.file_filter_open = true;
+        if let Some(ch) = initial_char {
+            let next_text = if was_open {
+                let mut existing = self.file_filter_input.read(cx).text().to_string();
+                existing.push_str(ch);
+                existing
+            } else {
+                ch.to_string()
+            };
+            self.file_filter_input
+                .update(cx, |inp, cx| inp.set_text(next_text, cx));
+            self.on_file_filter_changed(cx);
+        }
+        let fh = self.file_filter_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn close_file_filter(
+        &mut self,
+        focus_tree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_filter_open = false;
+        self.file_filter_input.update(cx, |inp, cx| inp.clear(cx));
+        if focus_tree {
+            window.focus(&self.file_tree_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_file_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.file_tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let matches = self.filtered_commit_file_keys(cx);
+        if let Some(first) = matches.first() {
+            let cur_matches = self
+                .selected_file_path
+                .as_deref()
+                .is_some_and(|k| matches.iter().any(|m| m == k));
+            if !cur_matches {
+                self.select_commit_file_key(first.clone(), cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_file_tree_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_view != ActiveView::Commit
+            || self.sidebar_tab != CommitSidebarTab::Changes
+            || self.push_modal.is_some()
+        {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        let mods = ev.keystroke.modifiers;
+        let cmd = mods.platform || mods.control;
+
+        if !cmd && !mods.alt {
+            match key {
+                "up" => {
+                    self.navigate_commit_file(false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.navigate_commit_file(true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" if self.file_filter_open => {
+                    self.close_file_filter(true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+            // JetBrains Speed Search: typing directly in the focused file tree opens the filter bar!
+            if self.file_tree_focus.is_focused(window)
+                && let Some(ch) = ev.keystroke.key_char.as_deref()
+                && !ch.is_empty()
+                && !ch.trim().is_empty()
+                && ch.chars().all(|c| !c.is_control())
+            {
+                self.open_file_filter(Some(ch), window, cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn render_file_filter_bar(
+        &self,
+        matched_count: usize,
+        total_count: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.file_filter_open {
+            return None;
+        }
+        let theme = self.theme;
+        let query = self.file_filter_query(cx);
+        let no_hits = !query.is_empty() && matched_count == 0;
+        let count_text = if query.is_empty() {
+            format!("{total_count}")
+        } else {
+            format!("{matched_count}/{total_count}")
+        };
+
+        Some(
+            div()
+                .id("sidebar-file-filter-bar")
+                .h(px(30.0))
+                .w_full()
+                .flex_shrink_0()
+                .bg(theme.input_bg)
+                .border_b_1()
+                .border_color(if no_hits {
+                    theme.git_deleted.opacity(0.65)
+                } else {
+                    theme.border_focus.opacity(0.75)
+                })
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
+                .child(
+                    svg()
+                        .data(icons::SEARCH)
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(if no_hits {
+                            theme.git_deleted
+                        } else {
+                            theme.border_focus
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.file_filter_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(if no_hits {
+                            theme.git_deleted
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(count_text),
+                )
+                .child(
+                    div()
+                        .id("sidebar-file-filter-close")
+                        .size(px(18.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(theme.button_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::ui_helpers::GittyTooltip::new(
+                                    "Clear file filter",
+                                    Some("Esc"),
+                                )
+                            })
+                            .into()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_file_filter(true, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::CLOSE)
+                                .size(px(11.0))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn navigate_commit_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let keys = self.filtered_commit_file_keys(cx);
         if keys.is_empty() {
             return;
         }
@@ -19631,6 +20023,14 @@ impl Render for JetDiffApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
                 match this.active_view {
+                    ActiveView::Commit
+                        if this.sidebar_tab == CommitSidebarTab::Changes
+                            && (this.file_tree_focus.is_focused(window)
+                                || this.file_filter_input.focus_handle(cx).is_focused(window)) =>
+                    {
+                        this.open_file_filter(None, window, cx);
+                        return;
+                    }
                     ActiveView::Commit => {
                         this.diff_search_open = true;
                         let fh = this.diff_search_input.focus_handle(cx);
@@ -19718,6 +20118,9 @@ impl Render for JetDiffApp {
                 } else if this.branch_menu_open {
                     this.branch_menu_open = false;
                     this.branch_new_mode = false;
+                } else if this.file_filter_open {
+                    this.close_file_filter(true, window, cx);
+                    return;
                 } else if this.diff_search_open {
                     this.diff_search_open = false;
                     window.focus(&this.focus_handle, cx);
@@ -21016,18 +21419,43 @@ impl JetDiffApp {
             }
         }
 
+        let filter_query = self.file_filter_query(cx);
+        let filter_active = !filter_query.is_empty();
+        let empty_collapsed = HashSet::new();
+        let effective_collapsed = if filter_active {
+            &empty_collapsed
+        } else {
+            &self.collapsed_dirs
+        };
         let mut rows: Vec<ReviewRow> = Vec::new();
         if self.tree_view_mode {
-            flatten_review_nodes(&self.branch_review_tree, 0, &self.collapsed_dirs, &mut rows);
+            let filtered_tree;
+            let tree_slice: &[FileTreeNode] = if filter_active {
+                filtered_tree =
+                    filter_file_tree_nodes(&self.branch_review_tree, "", &filter_query);
+                &filtered_tree
+            } else {
+                &self.branch_review_tree
+            };
+            flatten_review_nodes(tree_slice, 0, effective_collapsed, &mut rows);
         } else {
             for f in &self.branch_review_files {
-                rows.push(ReviewRow::File {
-                    display_name: f.path.clone(),
-                    file: f.clone(),
-                    depth: 0,
-                });
+                if !filter_active || fuzzy_match_file_path(&f.path, &filter_query) {
+                    rows.push(ReviewRow::File {
+                        display_name: f.path.clone(),
+                        file: f.clone(),
+                        depth: 0,
+                    });
+                }
             }
         }
+        let matched_count = rows
+            .iter()
+            .filter(|r| matches!(r, ReviewRow::File { .. }))
+            .count();
+        let file_filter_bar =
+            self.render_file_filter_bar(matched_count, self.branch_review_files.len(), cx);
+        let filter_query_arc = Arc::new(filter_query.clone());
 
         let mut file_review_counts: HashMap<String, (usize, usize)> = HashMap::new();
         for c in &self.review_comments {
@@ -21042,7 +21470,7 @@ impl JetDiffApp {
         let file_review_counts = Arc::new(file_review_counts);
         let selected_path = self.selected_file_path.clone();
 
-        let tree_area: AnyElement = if rows.is_empty() {
+        let tree_area: AnyElement = if self.branch_review_files.is_empty() {
             div()
                 .flex_1()
                 .min_h(px(60.0))
@@ -21051,6 +21479,47 @@ impl JetDiffApp {
                 .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(format!("No differences relative to {base_br}."))
+                .into_any_element()
+        } else if filter_active && rows.is_empty() {
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .track_focus(&self.file_tree_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.file_tree_focus, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(format!("No files matching “{filter_query}”.")),
+                )
+                .child(
+                    div()
+                        .id("clear-branch-file-filter-empty")
+                        .text_size(px(11.5))
+                        .text_color(theme.border_focus)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_file_filter(true, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("Clear filter"),
+                )
                 .into_any_element()
         } else {
             let rows_arc = Arc::new(rows);
@@ -21171,7 +21640,11 @@ impl JetDiffApp {
                                                 } else {
                                                     status_color
                                                 })
-                                                .child(display_name.clone()),
+                                                .child(styled_filtered_filename(
+                                                    display_name,
+                                                    filter_query_arc.as_str(),
+                                                    theme.border_focus,
+                                                )),
                                         )
                                         .when_some(
                                             file_review_counts.get(file.path.as_str()).copied(),
@@ -21233,10 +21706,21 @@ impl JetDiffApp {
             .size_full();
 
             div()
+                .id("wt-review-file-tree-pane")
                 .flex_1()
                 .min_h(px(60.0))
                 .w_full()
                 .py(px(4.0))
+                .track_focus(&self.file_tree_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.file_tree_focus, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
                 .child(list)
                 .into_any_element()
         };
@@ -21392,16 +21876,17 @@ impl JetDiffApp {
                     }),
             );
 
-        div()
+        let mut body = div()
             .flex_1()
             .min_h_0()
             .w_full()
             .flex()
             .flex_col()
-            .child(toolbar)
-            .child(tree_area)
-            .child(footer)
-            .into_any_element()
+            .child(toolbar);
+        if let Some(fb) = file_filter_bar {
+            body = body.child(fb);
+        }
+        body.child(tree_area).child(footer).into_any_element()
     }
 
     fn render_snapshot_review_sidebar_body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -21632,34 +22117,62 @@ impl JetDiffApp {
             }
         }
 
+        let filter_query = self.file_filter_query(cx);
+        let filter_active = !filter_query.is_empty();
+        let empty_collapsed = HashSet::new();
+        let effective_collapsed = if filter_active {
+            &empty_collapsed
+        } else {
+            &self.collapsed_dirs
+        };
+        let total_snap_files: usize = snap.repo_files.values().map(Vec::len).sum();
         let mut rows: Vec<SnapRow> = Vec::new();
         let multi_repo_mode = self.sub_repos.len() > 1;
         if !multi_repo_mode {
             if self.tree_view_mode {
                 if let Some(tree) = snap.repo_trees_ui.get("") {
-                    flatten_snap_nodes("", tree, 0, &self.collapsed_dirs, &mut rows);
+                    let filtered_tree;
+                    let tree_slice: &[FileTreeNode] = if filter_active {
+                        filtered_tree = filter_file_tree_nodes(tree, "", &filter_query);
+                        &filtered_tree
+                    } else {
+                        tree
+                    };
+                    flatten_snap_nodes("", tree_slice, 0, effective_collapsed, &mut rows);
                 }
             } else if let Some(files) = snap.repo_files.get("") {
                 for f in files {
-                    rows.push(SnapRow::File {
-                        file_key: f.path.clone(),
-                        display_name: f.path.clone(),
-                        file: f.clone(),
-                        depth: 0,
-                    });
+                    if !filter_active || fuzzy_match_file_path(&f.path, &filter_query) {
+                        rows.push(SnapRow::File {
+                            file_key: f.path.clone(),
+                            display_name: f.path.clone(),
+                            file: f.clone(),
+                            depth: 0,
+                        });
+                    }
                 }
             }
         } else {
             for sr in &self.sub_repos {
-                let files = snap
+                let raw_files = snap
                     .repo_files
                     .get(&sr.rel_path)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                let files: Vec<&ChangedFile> = raw_files
+                    .iter()
+                    .filter(|f| {
+                        !filter_active
+                            || fuzzy_match_file_path(
+                                &make_file_key(&sr.rel_path, &f.path),
+                                &filter_query,
+                            )
+                    })
+                    .collect();
                 if files.is_empty() {
                     continue;
                 }
-                let is_col = self.collapsed_repos.contains(&sr.rel_path);
+                let is_col = !filter_active && self.collapsed_repos.contains(&sr.rel_path);
                 rows.push(SnapRow::Repo {
                     rel_path: sr.rel_path.clone(),
                     name: sr.name.clone(),
@@ -21669,11 +22182,19 @@ impl JetDiffApp {
                 if !is_col {
                     if self.tree_view_mode {
                         if let Some(tree) = snap.repo_trees_ui.get(&sr.rel_path) {
+                            let filtered_tree;
+                            let tree_slice: &[FileTreeNode] = if filter_active {
+                                filtered_tree =
+                                    filter_file_tree_nodes(tree, &sr.rel_path, &filter_query);
+                                &filtered_tree
+                            } else {
+                                tree
+                            };
                             flatten_snap_nodes(
                                 &sr.rel_path,
-                                tree,
+                                tree_slice,
                                 1,
-                                &self.collapsed_dirs,
+                                effective_collapsed,
                                 &mut rows,
                             );
                         }
@@ -21690,6 +22211,13 @@ impl JetDiffApp {
                 }
             }
         }
+        let matched_count = rows
+            .iter()
+            .filter(|r| matches!(r, SnapRow::File { .. }))
+            .count();
+        let file_filter_bar =
+            self.render_file_filter_bar(matched_count, total_snap_files, cx);
+        let filter_query_arc = Arc::new(filter_query.clone());
 
         let mut file_review_counts: HashMap<String, (usize, usize)> = HashMap::new();
         for c in &self.review_comments {
@@ -21704,7 +22232,48 @@ impl JetDiffApp {
         let file_review_counts = Arc::new(file_review_counts);
         let selected_path = self.selected_file_path.clone();
 
-        let tree_area: AnyElement = if rows.is_empty() {
+        let tree_area: AnyElement = if filter_active && rows.is_empty() && total_snap_files > 0 {
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .track_focus(&self.file_tree_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.file_tree_focus, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(format!("No files matching “{filter_query}”.")),
+                )
+                .child(
+                    div()
+                        .id("clear-snap-file-filter-empty")
+                        .text_size(px(11.5))
+                        .text_color(theme.border_focus)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_file_filter(true, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("Clear filter"),
+                )
+                .into_any_element()
+        } else if rows.is_empty() {
             div()
                 .flex_1()
                 .min_h(px(60.0))
@@ -21909,7 +22478,11 @@ impl JetDiffApp {
                                                 } else {
                                                     status_color
                                                 })
-                                                .child(display_name.clone()),
+                                                .child(styled_filtered_filename(
+                                                    display_name,
+                                                    filter_query_arc.as_str(),
+                                                    theme.border_focus,
+                                                )),
                                         )
                                         .when_some(
                                             file_review_counts.get(file_key.as_str()).copied(),
@@ -21971,23 +22544,36 @@ impl JetDiffApp {
             .size_full();
 
             div()
+                .id("snap-review-file-tree-pane")
                 .flex_1()
                 .min_h(px(60.0))
                 .w_full()
                 .py(px(4.0))
+                .track_focus(&self.file_tree_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.file_tree_focus, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_file_tree_key_down(ev, window, cx);
+                }))
                 .child(list)
                 .into_any_element()
         };
 
-        div()
+        let mut body = div()
             .flex_1()
             .min_h_0()
             .w_full()
             .flex()
             .flex_col()
-            .child(toolbar)
-            .child(tree_area)
-            .into_any_element()
+            .child(toolbar);
+        if let Some(fb) = file_filter_bar {
+            body = body.child(fb);
+        }
+        body.child(tree_area).into_any_element()
     }
 
     fn open_worktree_merge_modal(
@@ -23938,6 +24524,171 @@ enum FlatCommitRow {
     },
 }
 
+fn fuzzy_match_file_path(path: &str, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let hay: Vec<char> = path.to_lowercase().chars().collect();
+    for token in trimmed.split_whitespace() {
+        let mut hay_idx = 0usize;
+        for needle_ch in token.to_lowercase().chars() {
+            let mut found = false;
+            while hay_idx < hay.len() {
+                if hay[hay_idx] == needle_ch {
+                    hay_idx += 1;
+                    found = true;
+                    break;
+                }
+                hay_idx += 1;
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn fuzzy_highlight_ranges(display_name: &str, query: &str) -> Vec<Range<usize>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || display_name.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, usize, char)> = display_name
+        .char_indices()
+        .map(|(idx, ch)| {
+            let end = idx + ch.len_utf8();
+            let lc = ch.to_lowercase().next().unwrap_or(ch);
+            (idx, end, lc)
+        })
+        .collect();
+    let lower_chars: Vec<char> = chars.iter().map(|(_, _, c)| *c).collect();
+
+    let mut raw_ranges: Vec<Range<usize>> = Vec::new();
+    for token in trimmed.split_whitespace() {
+        let needle: Vec<char> = token.to_lowercase().chars().collect();
+        if needle.is_empty() {
+            continue;
+        }
+        if needle.len() <= lower_chars.len()
+            && let Some(pos) = lower_chars
+                .windows(needle.len())
+                .position(|w| w == needle.as_slice())
+        {
+            raw_ranges.push(chars[pos].0..chars[pos + needle.len() - 1].1);
+            continue;
+        }
+        let mut cursor = 0usize;
+        let mut token_ranges = Vec::with_capacity(needle.len());
+        let mut matched_all = true;
+        for nc in &needle {
+            let mut found = false;
+            while cursor < chars.len() {
+                if chars[cursor].2 == *nc {
+                    token_ranges.push(chars[cursor].0..chars[cursor].1);
+                    cursor += 1;
+                    found = true;
+                    break;
+                }
+                cursor += 1;
+            }
+            if !found {
+                matched_all = false;
+                break;
+            }
+        }
+        if matched_all {
+            raw_ranges.extend(token_ranges);
+        }
+    }
+
+    if raw_ranges.is_empty() {
+        return raw_ranges;
+    }
+    raw_ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(raw_ranges.len());
+    for r in raw_ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+            continue;
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+fn styled_filtered_filename(
+    display_name: &str,
+    query: &str,
+    highlight_color: gpui::Hsla,
+) -> AnyElement {
+    let ranges = fuzzy_highlight_ranges(display_name, query);
+    if ranges.is_empty() {
+        return display_name.to_string().into_any_element();
+    }
+    let hl_style = HighlightStyle {
+        color: Some(highlight_color),
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
+    };
+    let highlights: Vec<(Range<usize>, HighlightStyle)> =
+        ranges.into_iter().map(|r| (r, hl_style)).collect();
+    StyledText::new(display_name.to_string())
+        .with_highlights(highlights)
+        .into_any_element()
+}
+
+fn filter_file_tree_nodes(
+    nodes: &[FileTreeNode],
+    repo_rel: &str,
+    query: &str,
+) -> Vec<FileTreeNode> {
+    if query.trim().is_empty() {
+        return nodes.to_vec();
+    }
+    let mut out = Vec::new();
+    for node in nodes {
+        match node {
+            FileTreeNode::Directory {
+                name,
+                full_path,
+                children,
+                ..
+            } => {
+                let filtered_children = filter_file_tree_nodes(children, repo_rel, query);
+                if !filtered_children.is_empty() {
+                    let count: usize = filtered_children
+                        .iter()
+                        .map(|c| match c {
+                            FileTreeNode::File { .. } => 1,
+                            FileTreeNode::Directory { file_count, .. } => *file_count,
+                        })
+                        .sum();
+                    out.push(FileTreeNode::Directory {
+                        name: name.clone(),
+                        full_path: full_path.clone(),
+                        children: filtered_children,
+                        file_count: count,
+                    });
+                }
+            }
+            FileTreeNode::File { name, file } => {
+                let key = make_file_key(repo_rel, &file.path);
+                if fuzzy_match_file_path(&key, query) {
+                    out.push(FileTreeNode::File {
+                        name: name.clone(),
+                        file: file.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn flatten_commit_tree_rows(
     repo_rel: &str,
     nodes: &[FileTreeNode],
@@ -24577,5 +25328,42 @@ mod cli_install_tests {
         assert_eq!(std::fs::read_to_string(home.join(".zshrc")).unwrap(), content);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn speed_search_fuzzy_matching_highlights_and_tree_pruning() {
+        assert!(fuzzy_match_file_path("crates/app/src/merge_pane.rs", ""));
+        assert!(fuzzy_match_file_path("crates/app/src/merge_pane.rs", "mp"));
+        assert!(fuzzy_match_file_path("crates/app/src/merge_pane.rs", "app merge"));
+        assert!(fuzzy_match_file_path("app/src/MainActivity.kt", "ma.kt"));
+        assert!(!fuzzy_match_file_path("crates/app/src/merge_pane.rs", "xyz"));
+
+        // Contiguous highlight preferred when available
+        assert_eq!(fuzzy_highlight_ranges("merge_pane.rs", "pane"), vec![6..10]);
+        // Fuzzy subsequence highlight on non-contiguous query
+        assert_eq!(fuzzy_highlight_ranges("merge_pane.rs", "mp"), vec![0..1, 6..7]);
+
+        // Tree pruning drops empty branches and updates file_count
+        let mk_file = |p: &str| ChangedFile {
+            path: p.to_string(),
+            old_path: None,
+            status: FileStatus::Modified,
+        };
+        let tree = build_file_tree(
+            &[
+                mk_file("crates/app/src/merge_pane.rs"),
+                mk_file("crates/app/src/diff_pane.rs"),
+                mk_file("crates/git-core/src/git.rs"),
+            ],
+            true,
+        );
+        let pruned = filter_file_tree_nodes(&tree, "", "merge");
+        let mut keys = Vec::new();
+        collect_tree_file_keys("", &pruned, &mut keys);
+        assert_eq!(keys, vec!["crates/app/src/merge_pane.rs".to_string()]);
+        match &pruned[0] {
+            FileTreeNode::Directory { file_count, .. } => assert_eq!(*file_count, 1),
+            _ => panic!("expected pruned directory"),
+        }
     }
 }
