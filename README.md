@@ -4,7 +4,7 @@
 
 **A native Git client for macOS & Windows modeled after the JetBrains Git workflow, built with Rust and GPUI.**
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](#installation)
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows)](#installation)
@@ -13,24 +13,28 @@ English | [简体中文](README.zh-CN.md)
 
 </div>
 
-Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, Blame, Stash, and Git Log — into a standalone native desktop app powered by GPU rendering, without the overhead of a full IDE or Electron.
+Gitty extracts the core JetBrains Git workflow — Changes, Side-by-Side Diff, Blame, Stash, Multi-Worktree Review, and Git Log — into a standalone native desktop app powered by GPU rendering, without the overhead of a full IDE or Electron.
 
 ![Gitty Side-by-Side Diff (Dark & Light)](docs/screenshots/hero-split.png)
 
 ## Features
 
-- **Side-by-Side Diff & Inline Editing** — Per-hunk staging/rollback, word-level highlights, Tree-sitter syntax, image preview, and direct right-pane editing with auto-save.
-- **AI Review Notes** — Add inline single-line, multi-line (`⌘⇧C`), or file-level review notes while auditing diffs, copy them as a structured Markdown prompt with line-numbered code context for any AI coding agent, and automatically collapse notes as `Updated` once edits land or clear them on commit/rollback.
-- **Git Blame** — Per-line recency heat-map with click-to-jump into Git Log.
-- **Git Log & Stash** — Multi-branch graph, `Text / User / Date / Paths` filters, multi-commit inspection, native Stash, and sub-repository support.
-- **System `git` Backend** — Full compatibility with SSH, GPG signing, hooks, and worktrees.
-- **Fast & Native** — Pure Rust + GPUI (~13 MB `.app`), Light / Dark / System themes, and one-click `gitty` CLI installation.
+- **Side-by-Side Diff & Inline Editing** — Per-hunk staging/rollback, draggable split divider, word-level highlights, Tree-sitter syntax, image preview, and direct right-pane editing with auto-save.
+- **AI Commit Message** — Generate commit messages in one click (`✦ AI`) strictly from checked files and selected hunks. Auto-detects local `Claude`, `Codex`, and `Gemini` CLIs with automatic fallback, or connects to any OpenAI-compatible API (OpenAI, DeepSeek, Ollama) with `Auto / 中文 / EN` language options.
+- **AI Review Notes** — Add inline single-line, multi-line (`⌘⇧C`), or file-level review notes while auditing diffs, copy them as a structured Markdown prompt with line-numbered code context for any AI coding agent, and automatically collapse notes as `Updated` once edits land.
+- **Multi-Worktree Review & Merge** — Automatically tracks all linked worktrees with live `uncommitted` / `commits` / `Merged` status badges. Review any worktree in **`All vs main`** mode (unifying committed + uncommitted changes with inline editing & AI Review Notes), then **`Merge into main…`** via Squash, Merge Commit, or Rebase with optional auto-cleanup and conflict protection.
+- **Git Blame, Log & Stash** — Per-line Blame heat-map with click-to-jump into Git Log, single-file & directory history (`--follow`), `Text / User / Date / Paths` filters, multi-commit inspection, native Stash, and sub-repository support.
+- **Multi-Window, Fast & Native** — Pure Rust + GPUI, single-process multi-window per project (`gitty .` opens a new window for different projects and focuses/switches in-place for the same repo), Light / Dark / System themes, and one-click `gitty` CLI installation.
 
 ## Screenshots
 
 ### AI Review Notes & Prompt Export
 
 ![AI Review Notes and Prompt Export](docs/screenshots/ai-review.png)
+
+### Multi-Worktree Review & Merge
+
+![Multi-Worktree Review and Merge](docs/screenshots/worktree-review.png)
 
 ### Light Mode & Git Blame
 

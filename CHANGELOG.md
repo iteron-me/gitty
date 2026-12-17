@@ -1,11 +1,40 @@
 # Changelog
 
-All notable changes to **Gitty** are documented in this file.
+All notable changes to **Gitty** are documented in this file (English & 简体中文).
+
+## [v0.0.8]
+
+### English
+- **Multi-Worktree Review & Merge Workflow**:
+  - Automatically discovers and live-watches all linked Git worktrees, displaying `uncommitted`, `commits`, `Merged`, and `Missing` status badges inside the unified top-left repo selector with quick switching, removal, and pruning.
+  - Added **`Uncommitted` | `All vs <base>`** scope toggle inside linked worktrees (`All vs <base>` diffs against `merge-base`, unifying both committed branch edits and uncommitted changes with full Side-by-Side Diff, inline editing, and `✦` AI Review Notes).
+  - Added **`Merge into <base>…`** modal supporting **Squash & Merge** (default, with `✦ AI` commit summary generation), **Merge Commit**, and **Rebase & FF**, plus auto-commit dirty option, post-merge worktree/branch cleanup, dirty main protection, and conflict-safe `Abort Merge` recovery.
+- **Independent Multi-Window per Project**:
+  - Upgraded to single-process multi-window: opening a different project via CLI (`gitty <path>`), `⌘O`, or Recent Repositories opens a new cascaded window (`Gitty — <repo>`), while opening the same repository or any of its linked worktrees focuses and switches in-place.
+  - Moved IPC listener to the app level (closing the first window keeps `gitty` CLI routing alive), added `⌘N` New Window, and synced theme & recent repositories across all open windows.
+- **Expanded Syntax Highlighting (150+ Languages)**:
+  - Expanded Tree-sitter language grammars and added a Syntect 150+ language fallback alongside a refined theme palette.
+- **Documentation & Bilingual Changelog**:
+  - Refreshed English & Chinese READMEs and Retina screenshots (with native macOS window controls) and upgraded `CHANGELOG.md` to bilingual English + 简体中文.
+
+### 简体中文
+- **多 Worktree 整包审阅与合并闭环**：
+  - 自动发现并实时监听全部 linked Git worktree，在左上角统一仓库选择器中展示 `uncommitted`、`commits`、`Merged`、`Missing` 状态徽标，支持一键切换、删除与 `Prune` 清理。
+  - 进入子 Worktree 后支持 **`Uncommitted` | `All vs <base>`** 视图切换（`All vs <base>` 基于 `merge-base` 汇总分支已提交与工作区未提交全部改动，完整兼容左右 Diff、行内编辑与 `✦` AI 批注）。
+  - 新增 **`Merge into <base>…`** 合并弹窗，支持 **Squash & Merge**（默认推荐，内置 `✦ AI` 一键总结）、**Merge Commit**、**Rebase & FF**，并具备脏改动自动提交、合并后自动清理 Worktree 与分支、主目录脏保护及冲突 `Abort Merge` 一键回退。
+- **按项目独立多窗口**：
+  - 升级为单进程多窗口架构：通过终端 `gitty <路径>`、`⌘O` 或最近项目打开不同仓库时自动新开错位独立窗口（标题显示 `Gitty — <项目名>`）；打开同一仓库或其子 Worktree 时自动激活原窗口原地切换。
+  - 将 IPC 监听提升至应用级（关闭首个窗口不影响后续 `gitty` 唤起），新增 `⌘N` 新建窗口，并支持跨窗口实时同步主题与最近仓库列表。
+- **语法高亮大幅扩展（150+ 语言）**：
+  - 扩展 Tree-sitter 语法支持，引入 Syntect 150+ 语言兜底高亮并优化配色方案。
+- **文档与双语更新日志**：
+  - 更新中英文 README 与全套最新 Retina 截图（补齐原生 macOS 窗口按钮），并将 `CHANGELOG.md` 升级为中英双语格式。
 
 ## [v0.0.7]
 
+### English
 - **AI Commit Message Generator**:
-  - Added one-click **`✦ AI`** split trigger in the Commit Box to generate commit messages directly from currently checked files and partial hunk selections, referencing recent repository commit style while skipping lockfiles and binary noise.
+  - Added a compact **`✦ AI`** split trigger in the Commit Box to generate commit messages directly from currently checked files and partial hunk selections, referencing recent repository commit style while skipping lockfiles and binary noise.
   - Added a configurable **AI Commit Settings** modal supporting **`Auto`** (with automatic fallback across detected backends and subprocess timeouts), local CLIs (**Claude**, **Codex**, **Gemini**), and **Custom OpenAI-Compatible API** (with one-click **OpenAI**, **DeepSeek**, and **Ollama** presets) plus `Auto / 中文 / EN` language options.
 - **Overhauled Commit Box & Text Input**:
   - Rebuilt `TextInput` on GPUI's native `TextLayout` for accurate glyph-level clicking and drag-selection across wrapped lines, explicit `\n` newlines, and mixed CJK/ASCII text.
@@ -14,8 +43,20 @@ All notable changes to **Gitty** are documented in this file.
   - Fixed Diff hunk/file stepping (`↓` / `F7`, `← X/N files →`) to strictly follow the left sidebar's visual tree order and guard rapid clicks during async Diff loads.
   - Restored the native arrow cursor across Commit, Stash, and Log sidebar/list rows.
 
+### 简体中文
+- **AI Commit 生成与配置**：
+  - 提交区新增紧凑的 **`✦ AI`** 触发入口，严格基于当前勾选的文件与 Hunk 一键生成提交信息，自动参考仓库近期提交风格并过滤 lockfile 与二进制文件。
+  - 新增 **AI Commit 设置弹窗**：支持 **`Auto`** 自动检测与失败回退（含超时保护）、本地 CLI（**Claude** / **Codex** / **Gemini**）及 **自定义 OpenAI 兼容 API**（内置 **OpenAI / DeepSeek / Ollama** 一键预设），并支持 `Auto / 中文 / EN` 输出语言切换。
+- **Commit 多行输入框重构**：
+  - 基于 GPUI 原生 `TextLayout` 重写，完整修复多行文本、自动换行与中英文混排下的点击定位与拖动选区问题。
+  - 新增窗口级拖选边缘自动滚动、GPU 矢量细光标、`↑`/`↓` 保持列位置上下移动、行级 `Home`/`End`/`⌘←`/`⌘→`/`⌘⌫`/三击选中整行，以及输入法候选框光标锚定。
+- **Diff 导航与交互打磨**：
+  - 修复 Diff 跳转（`↓` / `F7`、`← X/N files →`）顺序与左侧文件树不一致及快速连点跳过文件的问题。
+  - 恢复 Commit、Stash 与 Log 侧边栏/列表行的原生箭头鼠标指针。
+
 ## [v0.0.6]
 
+### English
 - **Single-File & Directory History**:
   - Added one-click **Show File History** button (clock icon) in the Diff toolbar across Commit, Stash, and Log views, plus updated the left file-tree context menu entry (fixing sub-repository path preservation).
   - Enabled automatic `git log --follow` for single-file history so renames and file moves are tracked seamlessly, automatically locking and opening the target file's Diff as you step through commits.
@@ -23,8 +64,17 @@ All notable changes to **Gitty** are documented in this file.
 - **Popover & Interaction Polish**:
   - Fixed missing hover highlights in Log filter dropdowns (`Paths`, `Repo`, `User`, `Date`) and added `.occlude()` to all floating popovers/menus so hover events no longer bleed through to underlying lists.
 
+### 简体中文
+- **单文件与目录历史**：
+  - Commit、Stash 与 Log 视图的 Diff 工具栏新增一键 **Show File History** 历史按钮，同步优化左侧文件树右键菜单（修复子仓库路径丢失问题）。
+  - 单文件历史自动启用 `git log --follow` 追踪重命名，并在切换提交时自动锁定并展开目标文件的 Diff。
+  - 升级 Git Log 的 **`Paths`** 筛选弹窗，支持实时检索全部受控文件与任意层级的子目录，区分展示 `File:` 与 `Dir:` 筛选标签。
+- **弹窗与交互优化**：
+  - 修复 Log 筛选下拉项缺少悬停高亮的问题，并为所有悬浮弹窗补充 `.occlude()` 遮挡，防止鼠标悬停穿透到底层列表。
+
 ## [v0.0.5]
 
+### English
 - **AI Review Notes (Inline Code Annotations)**:
   - Annotate any single line, multi-line selection, or whole file with inline `✦` review cards (`⌘⇧C` / `Ctrl+⇧C`), export structured Markdown prompts from the top-bar `[✦ N | Copy]` capsule, and track automatic `Pending → Copied → Updated` status as your AI agent edits disk files.
 - **Left Sidebar Multi-Select**:
@@ -36,29 +86,68 @@ All notable changes to **Gitty** are documented in this file.
 - **Scroll Stability**:
   - Eliminated overscroll jitter on inline cards and center-gutter controls by clamping scroll reads and syncing dual panes synchronously.
 
+### 简体中文
+- **AI Review 批注（行内代码评审）**：
+  - 支持对单行、多行选区（`⌘⇧C` / `Ctrl+⇧C`）或整文件添加 `✦` 行内批注卡片，通过顶部 `[✦ N | Copy]` 一键导出带代码片段与行号的结构化 Markdown 提示词，并在 AI 修改本地文件后自动流转 `Pending → Copied → Updated` 状态。
+- **左侧栏文件多选**：
+  - 支持 `⌘+Click` / `Ctrl+Click` 与 `⇧+Click` 多选文件，批量执行 **Add to Git**、**Stash**、**Rollback**、**Delete** 与 **Copy Paths**。
+- **左右 Diff 自由拖拽与划选优化**：
+  - 支持拖拽中间分隔线调整左右 Diff 栏宽（`20%–80%`，双击恢复 `50/50`）。
+  - 升级代码区多行拖动选区为窗口级追踪与边缘自动滚动，鼠标拖出边界不再卡死。
+  - 支持记住窗口尺寸与最大化状态，默认窗口尺寸调整为 `1600 × 980`。
+- **滚动稳定性**：
+  - 消除滚动触底回弹时行内卡片与中间操作图标的抖动问题。
+
 ## [v0.0.4]
 
+### English
 - **Branch Switcher & Toolbar Refresh**:
   - Added interactive Branch Checkout & Create popover in the top bar.
   - Updated Pull/Push toolbar icons to JetBrains diagonal style and refined flat `Commit ⌘↵` / `Commit & Push` action buttons and hover states.
 - **Performance**:
   - Parallelized and offloaded syntax highlighting for faster Diff switching on large files.
 
+### 简体中文
+- **分支切换与工具栏焕新**：
+  - 顶部栏新增交互式分支筛选、切换与新建弹窗。
+  - 更新 Pull/Push 为 JetBrains 斜箭头图标，优化 `Commit ⌘↵` / `Commit & Push` 按钮样式与悬停反馈。
+- **性能优化**：
+  - 语法高亮改为后台并行计算，大幅提升大文件 Diff 切换速度。
+
 ## [v0.0.3]
 
+### English
 - **In-App Auto Updater**:
   - Added version pill in the top-right bar with one-click GitHub Release check, download, SHA-256 verification, and restart-to-update flow.
 - **Sub-Repository Sync**:
   - Aggregated ahead/behind commit counts across root and sub-repositories and ordered Push/Pull bottom-up so submodule commits land cleanly before the parent repo.
 
+### 简体中文
+- **应用内自动更新**：
+  - 右上角新增版本号入口，支持一键检测 GitHub Release、后台下载、SHA-256 校验并重启完成更新。
+- **子仓库同步增强**：
+  - 汇总统计主仓库与子仓库的 ahead/behind 提交数，Push/Pull 自动按自底向上顺序执行，确保子仓库先推送后再推送主仓库引用。
+
 ## [v0.0.2]
 
+### English
 - **Windows Support**:
   - Added full Windows x64 compatibility, Inno Setup installer, portable ZIP package, and dual-platform CI releases.
 - **Sidebar Responsiveness**:
   - Added optimistic file updates, targeted status refreshes, and parallel repository metadata loading.
 
+### 简体中文
+- **Windows 平台兼容**：
+  - 新增 Windows x64 完整支持、Inno Setup 安装包、绿色便携 ZIP 与双平台 CI 自动发布。
+- **侧边栏响应速度优化**：
+  - 引入乐观更新、按目标仓库精准刷新状态与并行加载仓库元数据。
+
 ## [v0.0.1]
 
+### English
 - **Initial Release**:
   - Native Rust + GPUI Git client featuring Commit & Staging, Side-by-Side / Unified Diff with inline editing, Git Blame, Git Stash, Git Log graph, Light/Dark/System themes, and one-click `gitty` CLI installation.
+
+### 简体中文
+- **首个版本发布**：
+  - 基于 Rust 与 GPUI 构建的原生 Git 客户端，内置 Commit 提交管理、左右/统一 Diff 与行内实时编辑、Git Blame、Git Stash、Git Log 分支图、日间/夜间/跟随系统主题，以及一键安装 `gitty` 命令行工具。
