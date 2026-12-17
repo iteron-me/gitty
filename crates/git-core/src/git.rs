@@ -13,7 +13,7 @@ use crate::graph::compute_commit_graph;
 use crate::types::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CommitEntry, CommitOutcome, FileContentPair,
     FileStatus, LogFilter, MultiCommitFile, PartialFileCommit, RefBadge, RefKind, RepoInfo,
-    StashEntry, SubRepoInfo, WorktreeInfo,
+    StashEntry, SubRepoInfo, WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy,
 };
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety guard
@@ -167,7 +167,8 @@ pub fn repo_info(repo_root: &Path) -> Result<RepoInfo> {
     })
 }
 
-/// Discover all linked worktrees belonging to the same Git repository.
+/// Discover all linked worktrees belonging to the same Git repository, enriched with
+/// dirty file counts, ahead/behind counts relative to the main worktree, and merged/missing flags.
 pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
     let raw = run_git_string(repo_root, &["worktree", "list", "--porcelain"], true)?;
     let mut worktrees = Vec::new();
@@ -177,15 +178,22 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
     let mut branch: Option<String> = None;
     let mut is_detached = false;
     let mut is_bare = false;
+    let mut is_prunable = false;
 
     let flush = |worktrees: &mut Vec<WorktreeInfo>,
                  path: &mut Option<PathBuf>,
                  head: &mut String,
                  branch: &mut Option<String>,
                  is_detached: &mut bool,
-                 is_bare: &mut bool| {
+                 is_bare: &mut bool,
+                 is_prunable: &mut bool| {
         if let Some(p) = path.take() {
-            let canonical = fs::canonicalize(&p).unwrap_or(p);
+            let exists = p.exists();
+            let canonical = if exists {
+                fs::canonicalize(&p).unwrap_or(p)
+            } else {
+                p
+            };
             let is_main = worktrees.is_empty();
             worktrees.push(WorktreeInfo {
                 path: canonical,
@@ -194,9 +202,15 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
                 is_detached: *is_detached,
                 is_bare: *is_bare,
                 is_main,
+                dirty_count: 0,
+                ahead_of_main: 0,
+                behind_main: 0,
+                is_missing: !exists || *is_prunable,
+                is_merged: false,
             });
             *is_detached = false;
             *is_bare = false;
+            *is_prunable = false;
         }
     };
 
@@ -209,6 +223,7 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
                 &mut branch,
                 &mut is_detached,
                 &mut is_bare,
+                &mut is_prunable,
             );
             continue;
         }
@@ -220,6 +235,7 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
                 &mut branch,
                 &mut is_detached,
                 &mut is_bare,
+                &mut is_prunable,
             );
             path = Some(PathBuf::from(rest));
         } else if let Some(rest) = line.strip_prefix("HEAD ") {
@@ -234,6 +250,8 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
             is_detached = true;
         } else if line == "bare" {
             is_bare = true;
+        } else if line.starts_with("prunable") {
+            is_prunable = true;
         }
     }
     flush(
@@ -243,9 +261,413 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>> {
         &mut branch,
         &mut is_detached,
         &mut is_bare,
+        &mut is_prunable,
     );
 
+    if worktrees.len() > 1 {
+        let main_ref = worktrees
+            .iter()
+            .find(|w| w.is_main && !w.is_bare)
+            .and_then(|w| {
+                w.branch
+                    .clone()
+                    .or_else(|| (!w.head.is_empty()).then(|| w.head.clone()))
+            });
+
+        std::thread::scope(|s| {
+            for wt in &mut worktrees {
+                if wt.is_bare || wt.is_missing {
+                    continue;
+                }
+                let base_ref = main_ref.clone();
+                s.spawn(move || {
+                    wt.dirty_count = status(&wt.path).map(|v| v.len()).unwrap_or(0);
+                    if !wt.is_main
+                        && let Some(base) = base_ref.as_deref()
+                        && !wt.head.is_empty()
+                    {
+                        let spec = format!("{base}...{}", wt.head);
+                        if let Ok(raw_counts) = run_git_string(
+                            repo_root,
+                            &["rev-list", "--left-right", "--count", &spec],
+                            true,
+                        ) {
+                            let mut parts = raw_counts.split_whitespace();
+                            wt.behind_main = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            wt.ahead_of_main =
+                                parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            wt.is_merged = wt.ahead_of_main == 0 && wt.dirty_count == 0;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     Ok(worktrees)
+}
+
+/// Compute all changed files in `repo_root`'s working tree relative to `merge-base(base_ref, HEAD)`,
+/// unifying both committed branch edits and uncommitted/untracked working-tree edits into one list.
+/// Returns `(merge_base_sha, changed_files)`.
+pub fn status_vs_base(repo_root: &Path, base_ref: &str) -> Result<(String, Vec<ChangedFile>)> {
+    validate_rev(base_ref)?;
+    let mb = run_git_string(repo_root, &["merge-base", base_ref, "HEAD"], true)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            run_git_string(repo_root, &["rev-parse", "--verify", base_ref], true)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| anyhow!("cannot resolve base revision '{base_ref}'"))?;
+
+    let raw = run_git_bytes(repo_root, &["diff", "--name-status", "-z", "-M", &mb], true)?;
+    let mut files = parse_name_status_z(&raw);
+    let existing: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+
+    if let Ok(untracked_raw) =
+        run_git_bytes(repo_root, &["ls-files", "--others", "--exclude-standard", "-z"], true)
+    {
+        for token in untracked_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let path = String::from_utf8_lossy(token).into_owned();
+            if !existing.contains(&path) {
+                files.push(ChangedFile {
+                    path,
+                    old_path: None,
+                    status: FileStatus::Untracked,
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| {
+        a.status
+            .is_unversioned()
+            .cmp(&b.status.is_unversioned())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Ok((mb, files))
+}
+
+/// Read the `base_rev` version (left) and working tree version (right) of a changed file.
+pub fn read_working_diff_contents_against(
+    repo_root: &Path,
+    base_rev: &str,
+    file: &ChangedFile,
+) -> Result<FileContentPair> {
+    validate_rev(base_rev)?;
+    let old_bytes = match file.status {
+        FileStatus::Untracked | FileStatus::Added => Vec::new(),
+        _ => {
+            let head_path = file.old_path.as_deref().unwrap_or(&file.path);
+            let spec = format!("{base_rev}:{head_path}");
+            run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).unwrap_or_default()
+        }
+    };
+
+    let new_bytes = match file.status {
+        FileStatus::Deleted => Vec::new(),
+        _ => {
+            let disk_path = safe_repo_join(repo_root, &file.path)?;
+            match fs::symlink_metadata(&disk_path) {
+                Ok(meta) if meta.file_type().is_symlink() => fs::read_link(&disk_path)
+                    .map(|p| p.to_string_lossy().into_owned().into_bytes())
+                    .unwrap_or_default(),
+                Ok(_) => fs::read(&disk_path).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        }
+    };
+
+    build_content_pair(&file.path, file.old_path.clone(), old_bytes, new_bytes)
+}
+
+/// Build a sensible default commit message for Squash / Merge of a worktree branch into `base_ref`.
+pub fn default_worktree_merge_message(
+    repo_root: &Path,
+    base_ref: &str,
+    source_label: &str,
+) -> String {
+    if validate_rev(base_ref).is_ok() {
+        let range = format!("{base_ref}..HEAD");
+        if let Ok(raw) = run_git_string(repo_root, &["log", "--format=%s", "-n", "12", &range], true)
+        {
+            let subjects: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if subjects.len() == 1 {
+                return subjects[0].to_string();
+            } else if subjects.len() > 1 {
+                let mut msg = format!("feat({source_label}): merge {} commits", subjects.len());
+                msg.push_str("\n\n");
+                for s in subjects.iter().rev() {
+                    msg.push_str("- ");
+                    msg.push_str(s);
+                    msg.push('\n');
+                }
+                return msg.trim_end().to_string();
+            }
+        }
+    }
+    format!("feat({source_label}): apply worktree changes")
+}
+
+/// List currently unmerged (conflicted) paths in `repo_root`.
+pub fn unmerged_conflict_files(repo_root: &Path) -> Vec<String> {
+    let Ok(raw) = run_git_bytes(repo_root, &["diff", "--name-only", "--diff-filter=U", "-z"], true)
+    else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Returns true when `repo_root` has an active merge (`MERGE_HEAD`) or unmerged squash conflict.
+pub fn is_merge_in_progress(repo_root: &Path) -> bool {
+    if let Ok(merge_head) = run_git_string(repo_root, &["rev-parse", "--git-path", "MERGE_HEAD"], true)
+    {
+        let p = PathBuf::from(merge_head.trim());
+        let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
+        if resolved.exists() {
+            return true;
+        }
+    }
+    !unmerged_conflict_files(repo_root).is_empty()
+}
+
+/// Abort an in-progress merge or squash-merge conflict cleanly.
+pub fn abort_merge(repo_root: &Path) -> Result<()> {
+    let has_merge_head = run_git_string(repo_root, &["rev-parse", "--git-path", "MERGE_HEAD"], true)
+        .ok()
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_absolute() { p } else { repo_root.join(p) }
+        })
+        .is_some_and(|p| p.exists());
+
+    if has_merge_head {
+        run_git_string(repo_root, &["merge", "--abort"], false)?;
+    } else {
+        run_git_string(repo_root, &["reset", "--merge"], false)?;
+        if let Ok(squash_msg) =
+            run_git_string(repo_root, &["rev-parse", "--git-path", "SQUASH_MSG"], true)
+        {
+            let p = PathBuf::from(squash_msg.trim());
+            let resolved = if p.is_absolute() { p } else { repo_root.join(p) };
+            let _ = fs::remove_file(resolved);
+        }
+    }
+    Ok(())
+}
+
+/// Remove a linked worktree and optionally delete its local branch.
+pub fn remove_worktree(
+    main_repo_root: &Path,
+    wt_path: &Path,
+    force: bool,
+    delete_branch: Option<&str>,
+) -> Result<()> {
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&wt_str);
+    run_git_string(main_repo_root, &args, false)?;
+
+    if let Some(branch) = delete_branch
+        && !branch.is_empty()
+    {
+        validate_rev(branch)?;
+        let _ = run_git_string(main_repo_root, &["branch", "-D", branch], false);
+    }
+    Ok(())
+}
+
+/// Prune administrative records for missing/deleted worktrees.
+pub fn prune_worktrees(repo_root: &Path) -> Result<()> {
+    run_git_string(repo_root, &["worktree", "prune"], false)?;
+    Ok(())
+}
+
+/// Merge a linked worktree into `target_branch` (executed inside `main_wt_path` to respect Git's
+/// branch-per-worktree rule), with optional dirty auto-commit and post-merge cleanup.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_worktree_into_base(
+    main_wt_path: &Path,
+    source_wt_path: &Path,
+    source_branch: Option<&str>,
+    target_branch: &str,
+    strategy: WorktreeMergeStrategy,
+    commit_message: &str,
+    auto_commit_dirty: bool,
+    cleanup_after_merge: bool,
+) -> Result<WorktreeMergeOutcome> {
+    validate_rev(target_branch)?;
+    if let Some(sb) = source_branch {
+        validate_rev(sb)?;
+    }
+
+    if is_merge_in_progress(main_wt_path) {
+        bail!("Main worktree already has a merge in progress. Resolve or abort it first.");
+    }
+    let main_dirty = status(main_wt_path)?;
+    if !main_dirty.is_empty() {
+        bail!(
+            "Main worktree has {} uncommitted change(s). Commit or stash them before merging.",
+            main_dirty.len()
+        );
+    }
+
+    // Handle uncommitted changes in the source worktree
+    let source_dirty = status(source_wt_path)?;
+    if !source_dirty.is_empty() {
+        if !auto_commit_dirty {
+            bail!(
+                "Source worktree has {} uncommitted change(s). Commit them first or enable auto-commit.",
+                source_dirty.len()
+            );
+        }
+        let auto_msg = commit_message
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("chore: commit worktree changes before merge");
+        run_git_string(source_wt_path, &["add", "-A"], false)?;
+        run_git_string(source_wt_path, &["commit", "-m", auto_msg], false)?;
+    }
+
+    // Ensure main worktree is checked out on target_branch
+    let main_current = run_git_string(main_wt_path, &["rev-parse", "--abbrev-ref", "HEAD"], true)
+        .unwrap_or_default();
+    if main_current.trim() != target_branch {
+        run_git_string(main_wt_path, &["checkout", target_branch], false)?;
+    }
+
+    let mut source_rev = match source_branch {
+        Some(b) if !b.is_empty() => b.to_string(),
+        _ => run_git_string(source_wt_path, &["rev-parse", "HEAD"], false)?
+            .trim()
+            .to_string(),
+    };
+    validate_rev(&source_rev)?;
+
+    let final_msg = if commit_message.trim().is_empty() {
+        format!("Merge {source_rev} into {target_branch}")
+    } else {
+        commit_message.trim().to_string()
+    };
+
+    match strategy {
+        WorktreeMergeStrategy::Squash => {
+            let out = git_cmd(main_wt_path, false)
+                .args(["merge", "--squash", &source_rev])
+                .output()
+                .context("failed to spawn git merge --squash")?;
+            if !out.status.success() {
+                let conflicts = unmerged_conflict_files(main_wt_path);
+                if !conflicts.is_empty() {
+                    return Ok(WorktreeMergeOutcome::Conflict {
+                        conflicted_files: conflicts,
+                        rebased_aborted: false,
+                    });
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                bail!(
+                    "git merge --squash failed: {}",
+                    if stderr.is_empty() { stdout } else { stderr }
+                );
+            }
+            // Commit only if squash produced staged changes
+            let diff_cached = git_cmd(main_wt_path, true)
+                .args(["diff", "--cached", "--quiet"])
+                .status()
+                .context("failed to check staged squash diff")?;
+            if !diff_cached.success() {
+                run_git_string(main_wt_path, &["commit", "-m", &final_msg], false)?;
+            }
+        }
+        WorktreeMergeStrategy::MergeCommit => {
+            let out = git_cmd(main_wt_path, false)
+                .args(["merge", "--no-ff", "-m", &final_msg, &source_rev])
+                .output()
+                .context("failed to spawn git merge --no-ff")?;
+            if !out.status.success() {
+                let conflicts = unmerged_conflict_files(main_wt_path);
+                if !conflicts.is_empty() {
+                    return Ok(WorktreeMergeOutcome::Conflict {
+                        conflicted_files: conflicts,
+                        rebased_aborted: false,
+                    });
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                bail!(
+                    "git merge --no-ff failed: {}",
+                    if stderr.is_empty() { stdout } else { stderr }
+                );
+            }
+        }
+        WorktreeMergeStrategy::RebaseFastForward => {
+            let rb = git_cmd(source_wt_path, false)
+                .args(["rebase", target_branch])
+                .output()
+                .context("failed to spawn git rebase")?;
+            if !rb.status.success() {
+                let conflicts = unmerged_conflict_files(source_wt_path);
+                let _ = run_git_string(source_wt_path, &["rebase", "--abort"], false);
+                if !conflicts.is_empty() {
+                    return Ok(WorktreeMergeOutcome::Conflict {
+                        conflicted_files: conflicts,
+                        rebased_aborted: true,
+                    });
+                }
+                let stderr = String::from_utf8_lossy(&rb.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&rb.stdout).trim().to_string();
+                bail!(
+                    "git rebase failed: {}",
+                    if stderr.is_empty() { stdout } else { stderr }
+                );
+            }
+            if source_branch.is_none() {
+                source_rev = run_git_string(source_wt_path, &["rev-parse", "HEAD"], false)?
+                    .trim()
+                    .to_string();
+            }
+            run_git_string(main_wt_path, &["merge", "--ff-only", &source_rev], false)?;
+        }
+    }
+
+    let commit_hash = run_git_string(main_wt_path, &["rev-parse", "--short", "HEAD"], true)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let mut cleaned_up = false;
+    let mut cleanup_warning = None;
+    if cleanup_after_merge {
+        let branch_to_delete = source_branch.filter(|b| *b != target_branch);
+        match remove_worktree(main_wt_path, source_wt_path, false, branch_to_delete) {
+            Ok(()) => cleaned_up = true,
+            Err(e) => cleanup_warning = Some(e.to_string()),
+        }
+    }
+
+    Ok(WorktreeMergeOutcome::Merged {
+        commit_hash,
+        cleaned_up,
+        cleanup_warning,
+    })
 }
 
 /// Query all working-tree changes in Non-Staging mental model (changes vs HEAD + untracked).
@@ -327,30 +749,7 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
 
 /// Read the HEAD version (left) and working tree version (right) of a changed file.
 pub fn read_working_diff_contents(repo_root: &Path, file: &ChangedFile) -> Result<FileContentPair> {
-    let old_bytes = match file.status {
-        FileStatus::Untracked | FileStatus::Added => Vec::new(),
-        _ => {
-            let head_path = file.old_path.as_deref().unwrap_or(&file.path);
-            let spec = format!("HEAD:{head_path}");
-            run_git_bytes(repo_root, &["cat-file", "blob", &spec], true).unwrap_or_default()
-        }
-    };
-
-    let new_bytes = match file.status {
-        FileStatus::Deleted => Vec::new(),
-        _ => {
-            let disk_path = safe_repo_join(repo_root, &file.path)?;
-            match fs::symlink_metadata(&disk_path) {
-                Ok(meta) if meta.file_type().is_symlink() => fs::read_link(&disk_path)
-                    .map(|p| p.to_string_lossy().into_owned().into_bytes())
-                    .unwrap_or_default(),
-                Ok(_) => fs::read(&disk_path).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            }
-        }
-    };
-
-    build_content_pair(&file.path, file.old_path.clone(), old_bytes, new_bytes)
+    read_working_diff_contents_against(repo_root, "HEAD", file)
 }
 
 /// Read blob contents for a file across two commits (`base_ref` -> `target_ref`).
@@ -2274,5 +2673,127 @@ fn three() { println!(\"3-NEW\"); }
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].subject, "rename to new_name");
         assert_eq!(commits[1].subject, "add old_name");
+    }
+
+    #[test]
+    fn test_worktree_review_vs_base_squash_merge_and_conflict_abort() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("shared.rs"), "pub fn version() -> i32 {\n    1\n}\n").unwrap();
+        fs::write(root.join("readme.md"), "# Demo\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "initial"], false).unwrap();
+
+        // 1. Linked worktree with BOTH committed changes + uncommitted edit + untracked file
+        let wt1_parent = TempDir::new().unwrap();
+        let wt1 = wt1_parent.path().join("wt-feature");
+        run_git_string(
+            root,
+            &["worktree", "add", "-b", "feat/login", wt1.to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+
+        fs::write(wt1.join("auth.rs"), "pub fn login() -> bool { true }\n").unwrap();
+        run_git_string(&wt1, &["add", "."], false).unwrap();
+        run_git_string(&wt1, &["commit", "-m", "feat: add auth module"], false).unwrap();
+
+        // Also modify an existing file & add an untracked file without committing
+        fs::write(wt1.join("readme.md"), "# Demo\n- Login ready\n").unwrap();
+        fs::write(wt1.join("notes.txt"), "agent draft\n").unwrap();
+
+        let wts = list_worktrees(root).unwrap();
+        let wt_feat = wts
+            .iter()
+            .find(|w| w.branch.as_deref() == Some("feat/login"))
+            .expect("feat/login worktree");
+        assert_eq!(wt_feat.ahead_of_main, 1);
+        assert_eq!(wt_feat.dirty_count, 2);
+        assert!(!wt_feat.is_merged);
+
+        // status_vs_base should unify committed (auth.rs) + dirty (readme.md) + untracked (notes.txt)
+        let (mb, vs_files) = status_vs_base(&wt1, "main").unwrap();
+        let paths: Vec<&str> = vs_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["auth.rs", "readme.md", "notes.txt"]);
+
+        let readme_f = vs_files.iter().find(|f| f.path == "readme.md").unwrap();
+        let pair = read_working_diff_contents_against(&wt1, &mb, readme_f).unwrap();
+        assert_eq!(pair.old_text, "# Demo\n");
+        assert!(pair.new_text.contains("Login ready"));
+
+        // Squash & Merge with auto-commit dirty + cleanup
+        let outcome = merge_worktree_into_base(
+            root,
+            &wt1,
+            Some("feat/login"),
+            "main",
+            WorktreeMergeStrategy::Squash,
+            "feat(login): add login module",
+            true,
+            true,
+        )
+        .unwrap();
+        match outcome {
+            WorktreeMergeOutcome::Merged {
+                cleaned_up,
+                cleanup_warning,
+                ..
+            } => {
+                assert!(cleaned_up, "cleanup warning: {cleanup_warning:?}");
+            }
+            other => panic!("expected Merged, got {other:?}"),
+        }
+        assert!(!wt1.exists());
+        assert!(root.join("auth.rs").exists());
+        assert!(root.join("notes.txt").exists());
+        assert!(fs::read_to_string(root.join("readme.md")).unwrap().contains("Login ready"));
+
+        // 2. Conflict worktree -> Conflict detected + abort_merge cleanly resets main without deleting wt2
+        let wt2_parent = TempDir::new().unwrap();
+        let wt2 = wt2_parent.path().join("wt-conflict");
+        run_git_string(
+            root,
+            &["worktree", "add", "-b", "fix/conflict", wt2.to_str().unwrap()],
+            false,
+        )
+        .unwrap();
+
+        fs::write(wt2.join("shared.rs"), "pub fn version() -> i32 {\n    99\n}\n").unwrap();
+        run_git_string(&wt2, &["add", "."], false).unwrap();
+        run_git_string(&wt2, &["commit", "-m", "bump to 99"], false).unwrap();
+
+        // Advance main on the same line
+        fs::write(root.join("shared.rs"), "pub fn version() -> i32 {\n    2\n}\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "bump to 2 on main"], false).unwrap();
+
+        let conflict_out = merge_worktree_into_base(
+            root,
+            &wt2,
+            Some("fix/conflict"),
+            "main",
+            WorktreeMergeStrategy::Squash,
+            "fix: conflicting version",
+            false,
+            true,
+        )
+        .unwrap();
+        match conflict_out {
+            WorktreeMergeOutcome::Conflict {
+                conflicted_files,
+                rebased_aborted,
+            } => {
+                assert!(!rebased_aborted);
+                assert_eq!(conflicted_files, vec!["shared.rs".to_string()]);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        // Source worktree must NOT be deleted on conflict
+        assert!(wt2.exists());
+        assert!(is_merge_in_progress(root));
+
+        abort_merge(root).unwrap();
+        assert!(!is_merge_in_progress(root));
+        assert!(status(root).unwrap().is_empty());
     }
 }

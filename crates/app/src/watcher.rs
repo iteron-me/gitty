@@ -44,6 +44,9 @@ fn should_ignore_path(repo_root: &Path, path: &Path) -> bool {
             || s.ends_with("/MERGE_HEAD")
             || s.contains("/refs/")
             || s.ends_with("/packed-refs")
+            || s == ".git/worktrees"
+            || s.starts_with(".git/worktrees/")
+            || s.contains("/.git/worktrees")
         {
             return false;
         }
@@ -98,6 +101,10 @@ pub fn start_repo_watcher(
     watcher.watch(&canonical_root, RecursiveMode::Recursive)?;
     if let Some(gitdir) = linked_gitdir {
         let _ = watcher.watch(&gitdir, RecursiveMode::NonRecursive);
+        // Also watch `<common_git_dir>/worktrees` so sibling worktree creation/removal is detected live.
+        if let Some(worktrees_dir) = gitdir.parent() {
+            let _ = watcher.watch(worktrees_dir, RecursiveMode::NonRecursive);
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));

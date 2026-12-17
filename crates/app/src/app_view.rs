@@ -16,17 +16,19 @@ use jetdiff_diff_engine::{DiffOptions, SideRow, compute_diff};
 use jetdiff_git_core::{
     AuthorInfo, BlameLine, BranchList, ChangedFile, CheckState, CommitEntry, FileStatus,
     FileTreeNode, LogFilter, MultiCommitFile, PartialFileCommit, RepoInfo, StashEntry, SubRepoInfo,
-    WorktreeInfo, add_file_to_git, build_file_tree, checkout_branch, checkout_remote_branch,
-    collect_dir_keys, collect_node_paths, commit_partial, compute_group_check_state,
-    create_and_checkout_branch, delete_file_from_repo, discover_repo_root, discover_sub_repos,
-    fetch, file_patch_text, git_blame, git_log, last_commit_message, list_authors, list_branches,
-    list_stashes, list_top_level_dirs, list_tracked_files, list_worktrees,
-    multi_commit_changed_files, pull, push,
-    read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents, repo_info,
-    revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
-    stash_push, status, write_working_file_on_disk,
+    WorktreeInfo, WorktreeMergeOutcome, WorktreeMergeStrategy, abort_merge, add_file_to_git,
+    build_file_tree, checkout_branch, checkout_remote_branch, collect_dir_keys,
+    collect_node_paths, commit_partial, compute_group_check_state, create_and_checkout_branch,
+    default_worktree_merge_message, delete_file_from_repo, discover_repo_root, discover_sub_repos,
+    fetch, file_patch_text, git_blame, git_log, is_merge_in_progress, last_commit_message,
+    list_authors, list_branches, list_stashes, list_top_level_dirs, list_tracked_files,
+    list_worktrees, merge_worktree_into_base, multi_commit_changed_files, prune_worktrees, pull,
+    push, read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents,
+    read_working_diff_contents_against, remove_worktree, repo_info, revert_hunk_on_disk,
+    rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop, stash_push, status,
+    status_vs_base, write_working_file_on_disk,
 };
-use jetdiff_syntax::highlight_file;
+use jetdiff_syntax::{highlight_file, is_fast_inline_highlight};
 use jetdiff_theme::{JetBrainsDarkTheme, UI_FONT_FAMILY, icons, metrics};
 
 use crate::ai_commit::{
@@ -247,6 +249,32 @@ enum ConfirmAction {
         file: ChangedFile,
         hunk_id: usize,
     },
+    RemoveWorktree {
+        main_root: PathBuf,
+        wt: WorktreeInfo,
+        delete_branch: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangesScope {
+    /// Normal working tree vs HEAD (staging & commit workflow).
+    Working,
+    /// Worktree review mode: working tree vs `merge-base(main, HEAD)` (branch commits + uncommitted edits).
+    BranchReview,
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeMergeModal {
+    source_wt: WorktreeInfo,
+    target_wt: WorktreeInfo,
+    target_branch: String,
+    strategy: WorktreeMergeStrategy,
+    cleanup_after_merge: bool,
+    auto_commit_dirty: bool,
+    merging: bool,
+    ai_generating: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +317,18 @@ pub struct JetDiffApp {
     repo_info: Option<RepoInfo>,
     worktrees: Vec<WorktreeInfo>,
     worktree_menu_open: bool,
+    wt_dropdown_scroll: ScrollHandle,
+    changes_scope: ChangesScope,
+    changes_scope_user_pinned: bool,
+    branch_review_base_branch: Option<String>,
+    branch_review_base_commit: Option<String>,
+    branch_review_files: Vec<ChangedFile>,
+    branch_review_tree: Vec<FileTreeNode>,
+    merge_in_progress: bool,
+    wt_merge_modal: Option<WorktreeMergeModal>,
+    wt_merge_message_input: Entity<TextInput>,
+    wt_last_merge_strategy: WorktreeMergeStrategy,
+    wt_merge_ai_gen: u64,
     branch_menu_open: bool,
     branch_new_mode: bool,
     branch_filter_input: Entity<TextInput>,
@@ -513,6 +553,9 @@ impl JetDiffApp {
             TextInput::new("Write a review comment for your AI agent…", true, cx)
                 .with_borderless(true)
         });
+        let wt_merge_message_input = cx.new(|cx| {
+            TextInput::new("Commit message for merged changes…", true, cx).with_borderless(true)
+        });
         let ai_config = load_ai_config();
         let ai_draft_provider = ai_config.provider;
         let ai_draft_language = ai_config.language;
@@ -733,6 +776,18 @@ impl JetDiffApp {
             repo_info: None,
             worktrees: Vec::new(),
             worktree_menu_open: false,
+            wt_dropdown_scroll: ScrollHandle::new(),
+            changes_scope: ChangesScope::Working,
+            changes_scope_user_pinned: false,
+            branch_review_base_branch: None,
+            branch_review_base_commit: None,
+            branch_review_files: Vec::new(),
+            branch_review_tree: Vec::new(),
+            merge_in_progress: false,
+            wt_merge_modal: None,
+            wt_merge_message_input,
+            wt_last_merge_strategy: WorktreeMergeStrategy::Squash,
+            wt_merge_ai_gen: 0,
             branch_menu_open: false,
             branch_new_mode: false,
             branch_filter_input,
@@ -1113,6 +1168,14 @@ impl JetDiffApp {
 
                 app.repo_root = Some(root);
                 app.worktree_menu_open = false;
+                app.changes_scope = ChangesScope::Working;
+                app.changes_scope_user_pinned = false;
+                app.branch_review_base_branch = None;
+                app.branch_review_base_commit = None;
+                app.branch_review_files.clear();
+                app.branch_review_tree.clear();
+                app.merge_in_progress = false;
+                app.wt_merge_modal = None;
                 app.review_popover_open = false;
                 app.review_draft = None;
                 app.review_comments.clear();
@@ -1207,11 +1270,34 @@ impl JetDiffApp {
         keys
     }
 
+    fn is_branch_review_mode(&self) -> bool {
+        self.changes_scope == ChangesScope::BranchReview && self.branch_review_base_commit.is_some()
+    }
+
+    fn current_worktree(&self) -> Option<&WorktreeInfo> {
+        let root = self.repo_root.as_ref()?;
+        self.worktrees.iter().find(|w| &w.path == root)
+    }
+
+    fn main_worktree(&self) -> Option<&WorktreeInfo> {
+        self.worktrees.iter().find(|w| w.is_main && !w.is_bare)
+    }
+
     /// Return all changed file keys in the exact top-to-bottom visual order displayed
     /// in the left Commit sidebar (Tree mode: Changes tree -> Unversioned tree with dirs
     /// before files; Flat mode: tracked -> unversioned; Multi-repo: per-repo order).
     fn ordered_commit_file_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
+        if self.is_branch_review_mode() {
+            if self.tree_view_mode {
+                collect_tree_file_keys("", &self.branch_review_tree, &mut keys);
+            } else {
+                for f in &self.branch_review_files {
+                    keys.push(f.path.clone());
+                }
+            }
+            return keys;
+        }
         if self.sub_repos.len() <= 1 {
             if self.tree_view_mode {
                 collect_tree_file_keys("", &self.changes_tree, &mut keys);
@@ -1271,6 +1357,11 @@ impl JetDiffApp {
 
     fn selected_file_and_repo(&self) -> Option<(PathBuf, String, ChangedFile)> {
         let key = self.selected_file_path.as_deref()?;
+        if self.is_branch_review_mode() {
+            let root = self.repo_root.clone()?;
+            let file = self.branch_review_files.iter().find(|f| f.path == key)?;
+            return Some((root, String::new(), file.clone()));
+        }
         let (repo_rel, rel_path) = split_file_key(key);
         let root = self.repo_root_for_rel(repo_rel)?;
         let file = if repo_rel.is_empty() {
@@ -1401,55 +1492,93 @@ impl JetDiffApp {
             .map(|r| r.rel_path.clone())
             .collect();
 
+        let refresh_wt_meta = target_repo_rel.is_none();
+        let root_for_meta = self.repo_root.clone();
         self.status_gen = self.status_gen.wrapping_add(1);
         let epoch = self.status_gen;
 
         cx.spawn(async move |this, cx| {
-            let updates = cx
+            let (updates, wt_meta) = cx
                 .background_executor()
                 .spawn(async move {
-                    let results: Vec<(String, Vec<ChangedFile>)> = if targets.len() == 1 {
-                        let sr = &targets[0];
-                        let mut fs = status(&sr.root).unwrap_or_default();
-                        if sr.is_root && !sub_rel_set.is_empty() {
-                            fs.retain(|f| {
-                                !(f.status.is_unversioned()
-                                    && sub_rel_set.contains(f.path.trim_end_matches('/')))
-                            });
-                        }
-                        vec![(sr.rel_path.clone(), fs)]
-                    } else {
-                        std::thread::scope(|s| {
-                            let handles: Vec<_> = targets
+                    let (results, wt_meta) = std::thread::scope(|s| {
+                        let h_wt = s.spawn(move || {
+                            if !refresh_wt_meta {
+                                return None;
+                            }
+                            let root = root_for_meta?;
+                            let worktrees = list_worktrees(&root).unwrap_or_default();
+                            let merge_act = is_merge_in_progress(&root);
+                            let linked_base = worktrees
                                 .iter()
-                                .map(|sr| {
-                                    let sub_rel_ref = &sub_rel_set;
-                                    s.spawn(move || {
-                                        let mut fs = status(&sr.root).unwrap_or_default();
-                                        if sr.is_root && !sub_rel_ref.is_empty() {
-                                            fs.retain(|f| {
-                                                !(f.status.is_unversioned()
-                                                    && sub_rel_ref
-                                                        .contains(f.path.trim_end_matches('/')))
-                                            });
-                                        }
-                                        (sr.rel_path.clone(), fs)
-                                    })
+                                .find(|w| w.path == root)
+                                .filter(|w| !w.is_main)
+                                .and_then(|_| {
+                                    worktrees
+                                        .iter()
+                                        .find(|w| w.is_main && !w.is_bare)
+                                        .and_then(|m| m.branch.clone())
+                                });
+                            let br_rev = linked_base.and_then(|base_br| {
+                                let (mb, files) = status_vs_base(&root, &base_br).ok()?;
+                                Some((base_br, mb, files))
+                            });
+                            Some((worktrees, merge_act, br_rev))
+                        });
+
+                        let handles: Vec<_> = targets
+                            .iter()
+                            .map(|sr| {
+                                let sub_rel_ref = &sub_rel_set;
+                                s.spawn(move || {
+                                    let mut fs = status(&sr.root).unwrap_or_default();
+                                    if sr.is_root && !sub_rel_ref.is_empty() {
+                                        fs.retain(|f| {
+                                            !(f.status.is_unversioned()
+                                                && sub_rel_ref
+                                                    .contains(f.path.trim_end_matches('/')))
+                                        });
+                                    }
+                                    (sr.rel_path.clone(), fs)
                                 })
-                                .collect();
-                            handles
-                                .into_iter()
-                                .filter_map(|h| h.join().ok())
-                                .collect()
-                        })
-                    };
-                    results.into_iter().collect::<HashMap<String, Vec<ChangedFile>>>()
+                            })
+                            .collect();
+                        let res: Vec<(String, Vec<ChangedFile>)> = handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect();
+                        let meta = h_wt.join().ok().flatten();
+                        (res, meta)
+                    });
+                    (
+                        results.into_iter().collect::<HashMap<String, Vec<ChangedFile>>>(),
+                        wt_meta,
+                    )
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                if app.meta_gen != epoch {
+                if app.status_gen != epoch {
                     return;
+                }
+                if let Some((worktrees, merge_act, br_rev)) = wt_meta {
+                    app.worktrees = worktrees;
+                    app.merge_in_progress = merge_act;
+                    match br_rev {
+                        Some((base_br, base_commit, files)) => {
+                            app.branch_review_base_branch = Some(base_br);
+                            app.branch_review_base_commit = Some(base_commit);
+                            app.branch_review_tree = build_file_tree(&files, true);
+                            app.branch_review_files = files;
+                        }
+                        None => {
+                            app.branch_review_base_branch = None;
+                            app.branch_review_base_commit = None;
+                            app.branch_review_files.clear();
+                            app.branch_review_tree.clear();
+                            app.changes_scope = ChangesScope::Working;
+                        }
+                    }
                 }
                 app.apply_sub_repo_status_updates(updates, reload_selected_diff, cx);
             });
@@ -1562,60 +1691,82 @@ impl JetDiffApp {
                         .map(|r| r.root.clone())
                         .unwrap_or_else(|| root.clone());
 
-                    let (sub_results, branches, top_dirs, tracked_files) = std::thread::scope(|s| {
-                        let sub_handles: Vec<_> = sub_repos
-                            .iter()
-                            .map(|sr| {
-                                let sub_rel_ref = &sub_rel_set;
-                                s.spawn(move || {
-                                    let mut fs = status(&sr.root).unwrap_or_default();
-                                    if sr.is_root && !sub_rel_ref.is_empty() {
-                                        fs.retain(|f| {
-                                            !(f.status.is_unversioned()
-                                                && sub_rel_ref
-                                                    .contains(f.path.trim_end_matches('/')))
-                                        });
-                                    }
-                                    let stashes: Vec<RepoStashEntry> = list_stashes(&sr.root)
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .map(|entry| RepoStashEntry {
-                                            repo_rel: sr.rel_path.clone(),
-                                            repo_name: sr.name.clone(),
-                                            repo_root: sr.root.clone(),
-                                            entry,
-                                        })
-                                        .collect();
-                                    (sr.rel_path.clone(), fs, stashes)
+                    let (sub_results, branches, top_dirs, tracked_files, merge_active, branch_review) =
+                        std::thread::scope(|s| {
+                            let sub_handles: Vec<_> = sub_repos
+                                .iter()
+                                .map(|sr| {
+                                    let sub_rel_ref = &sub_rel_set;
+                                    s.spawn(move || {
+                                        let mut fs = status(&sr.root).unwrap_or_default();
+                                        if sr.is_root && !sub_rel_ref.is_empty() {
+                                            fs.retain(|f| {
+                                                !(f.status.is_unversioned()
+                                                    && sub_rel_ref
+                                                        .contains(f.path.trim_end_matches('/')))
+                                            });
+                                        }
+                                        let stashes: Vec<RepoStashEntry> = list_stashes(&sr.root)
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|entry| RepoStashEntry {
+                                                repo_rel: sr.rel_path.clone(),
+                                                repo_name: sr.name.clone(),
+                                                repo_root: sr.root.clone(),
+                                                entry,
+                                            })
+                                            .collect();
+                                        (sr.rel_path.clone(), fs, stashes)
+                                    })
                                 })
-                            })
-                            .collect();
+                                .collect();
 
-                        let h_branches = s.spawn(|| {
-                            list_branches(&log_root).unwrap_or(BranchList {
+                            let h_branches = s.spawn(|| {
+                                list_branches(&log_root).unwrap_or(BranchList {
+                                    current: Some(info.branch.clone()),
+                                    local: Vec::new(),
+                                    remote: Vec::new(),
+                                    tags: Vec::new(),
+                                })
+                            });
+                            let h_dirs = s.spawn(|| list_top_level_dirs(&log_root));
+                            let h_tracked = s.spawn(|| list_tracked_files(&log_root));
+                            let root_for_merge = root.clone();
+                            let h_merge = s.spawn(move || is_merge_in_progress(&root_for_merge));
+
+                            let linked_base_branch = worktrees
+                                .iter()
+                                .find(|w| w.path == root)
+                                .filter(|w| !w.is_main)
+                                .and_then(|_| {
+                                    worktrees
+                                        .iter()
+                                        .find(|w| w.is_main && !w.is_bare)
+                                        .and_then(|m| m.branch.clone())
+                                });
+                            let root_for_br = root.clone();
+                            let h_branch_rev = s.spawn(move || {
+                                let base_br = linked_base_branch?;
+                                let (mb, files) = status_vs_base(&root_for_br, &base_br).ok()?;
+                                Some((base_br, mb, files))
+                            });
+
+                            let sub_res: Vec<_> = sub_handles
+                                .into_iter()
+                                .filter_map(|h| h.join().ok())
+                                .collect();
+                            let br = h_branches.join().unwrap_or(BranchList {
                                 current: Some(info.branch.clone()),
                                 local: Vec::new(),
                                 remote: Vec::new(),
                                 tags: Vec::new(),
-                            })
+                            });
+                            let dirs = h_dirs.join().unwrap_or_default();
+                            let tracked = h_tracked.join().unwrap_or_default();
+                            let merge_act = h_merge.join().unwrap_or(false);
+                            let br_rev = h_branch_rev.join().ok().flatten();
+                            (sub_res, br, dirs, tracked, merge_act, br_rev)
                         });
-                        let h_dirs = s.spawn(|| list_top_level_dirs(&log_root));
-                        let h_tracked = s.spawn(|| list_tracked_files(&log_root));
-
-                        let sub_res: Vec<_> = sub_handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect();
-                        let br = h_branches.join().unwrap_or(BranchList {
-                            current: Some(info.branch.clone()),
-                            local: Vec::new(),
-                            remote: Vec::new(),
-                            tags: Vec::new(),
-                        });
-                        let dirs = h_dirs.join().unwrap_or_default();
-                        let tracked = h_tracked.join().unwrap_or_default();
-                        (sub_res, br, dirs, tracked)
-                    });
 
                     let mut sub_files_map: HashMap<String, Vec<ChangedFile>> = HashMap::new();
                     let mut all_stashes: Vec<RepoStashEntry> = Vec::new();
@@ -1636,6 +1787,8 @@ impl JetDiffApp {
                         top_dirs,
                         tracked_files,
                         log_root,
+                        merge_active,
+                        branch_review,
                     ))
                 })
                 .await;
@@ -1656,10 +1809,34 @@ impl JetDiffApp {
                         top_dirs,
                         tracked_files,
                         log_root,
+                        merge_active,
+                        branch_review,
                     )) => {
                         app.repo_info = Some(info);
                         app.sync_reviews_for_current_branch();
                         app.worktrees = worktrees;
+                        app.merge_in_progress = merge_active;
+                        match branch_review {
+                            Some((base_br, base_commit, files)) => {
+                                app.branch_review_base_branch = Some(base_br);
+                                app.branch_review_base_commit = Some(base_commit);
+                                app.branch_review_tree = build_file_tree(&files, true);
+                                app.branch_review_files = files;
+                                if !app.changes_scope_user_pinned
+                                    && root_files.is_empty()
+                                    && !app.branch_review_files.is_empty()
+                                {
+                                    app.changes_scope = ChangesScope::BranchReview;
+                                }
+                            }
+                            None => {
+                                app.branch_review_base_branch = None;
+                                app.branch_review_base_commit = None;
+                                app.branch_review_files.clear();
+                                app.branch_review_tree.clear();
+                                app.changes_scope = ChangesScope::Working;
+                            }
+                        }
                         app.branches = branches;
                         app.log_top_level_dirs = top_dirs;
                         app.log_tracked_dirs = extract_tracked_dirs(&tracked_files);
@@ -1732,19 +1909,22 @@ impl JetDiffApp {
                         app.changed_files = root_files;
                         app.rebuild_file_trees();
 
+                        let active_ordered = app.ordered_commit_file_keys();
+                        let active_set: HashSet<&str> =
+                            active_ordered.iter().map(String::as_str).collect();
                         let still_exists = app
                             .selected_file_path
-                            .as_ref()
-                            .is_some_and(|k| new_keys.contains(k));
+                            .as_deref()
+                            .is_some_and(|k| active_set.contains(k));
 
                         let next_sel = if still_exists {
                             app.selected_file_path.clone()
                         } else if let Some(init_f) = app.initial_select_file.take()
-                            && new_keys.contains(&init_f)
+                            && active_set.contains(init_f.as_str())
                         {
                             Some(init_f)
                         } else {
-                            first_key
+                            active_ordered.into_iter().next().or(first_key)
                         };
 
                         let changed_selection = next_sel != app.selected_file_path;
@@ -1802,12 +1982,17 @@ impl JetDiffApp {
             self.changes_tree.clear();
             self.unversioned_tree.clear();
         }
-        let dirty_keys: HashSet<String> = self.all_changed_file_keys().into_iter().collect();
-        self.selected_file_keys.retain(|k| dirty_keys.contains(k));
+        let mut active_review_keys: HashSet<String> =
+            self.all_changed_file_keys().into_iter().collect();
+        for f in &self.branch_review_files {
+            active_review_keys.insert(f.path.clone());
+        }
+        self.selected_file_keys
+            .retain(|k| active_review_keys.contains(k));
         // Automatically prune AI review notes for files that are now clean (committed / rolled back)
         if self.review_loaded_branch.is_some()
             && !self.review_comments.is_empty()
-            && prune_clean_file_comments(&mut self.review_comments, &dirty_keys)
+            && prune_clean_file_comments(&mut self.review_comments, &active_review_keys)
         {
             if self.review_comments.is_empty() {
                 self.review_popover_open = false;
@@ -1891,12 +2076,19 @@ impl JetDiffApp {
             context_lines: 3,
         };
         let expanded = self.expanded_folds.clone();
+        let diff_base_rev = self
+            .is_branch_review_mode()
+            .then(|| self.branch_review_base_commit.clone())
+            .flatten();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let pair = read_working_diff_contents(&root, &file)?;
+                    let pair = match diff_base_rev.as_deref() {
+                        Some(base) => read_working_diff_contents_against(&root, base, &file)?,
+                        None => read_working_diff_contents(&root, &file)?,
+                    };
                     let (diff, left_hl, right_hl) = if pair.is_binary {
                         (compute_diff("", "", opts, &expanded), Vec::new(), Vec::new())
                     } else {
@@ -2905,6 +3097,59 @@ impl JetDiffApp {
                 })
                 .detach();
             }
+            ConfirmAction::RemoveWorktree {
+                main_root,
+                wt,
+                delete_branch,
+            } => {
+                let wt_label = wt.short_label();
+                let wt_path = wt.path.clone();
+                let force = wt.dirty_count > 0 || wt.is_missing;
+                let branch_del = delete_branch
+                    .then(|| wt.branch.clone())
+                    .flatten();
+                let viewing_removed = self.repo_root.as_ref() == Some(&wt_path);
+                let main_for_switch = main_root.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if wt.is_missing {
+                                prune_worktrees(&main_root)?;
+                                if let Some(b) = branch_del.as_deref() {
+                                    let _ = remove_worktree(&main_root, &wt_path, true, Some(b));
+                                }
+                                Ok(())
+                            } else {
+                                remove_worktree(&main_root, &wt_path, force, branch_del.as_deref())
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(()) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: false,
+                                    message: format!("Removed worktree “{wt_label}”"),
+                                });
+                                if viewing_removed {
+                                    app.open_repository_path(main_for_switch, cx);
+                                } else {
+                                    app.refresh_repo_async(false, cx);
+                                }
+                            }
+                            Err(err) => {
+                                app.status_banner = Some(StatusBanner {
+                                    is_error: true,
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
     }
 
@@ -3270,12 +3515,13 @@ impl JetDiffApp {
         ));
         let path_for_hl = loaded.pair.path.clone();
         let line_count = new_diff.new_line_count;
-        if line_count <= 220 {
+        let run_inline_hl = line_count <= 220 && is_fast_inline_highlight(&path_for_hl);
+        if run_inline_hl {
             let new_hl = Arc::new(highlight_file(&path_for_hl, &new_text));
             loaded.right_highlights = new_hl;
         }
         loaded.update_diff(new_diff);
-        if line_count > 220 {
+        if !run_inline_hl {
             let selected_key = self.selected_file_path.clone().unwrap_or_default();
             self.live_hl_gen = self.live_hl_gen.wrapping_add(1);
             let epoch = self.live_hl_gen;
@@ -3904,10 +4150,11 @@ impl JetDiffApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 14] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 15] {
         [
             &self.commit_input,
             &self.review_input,
+            &self.wt_merge_message_input,
             &self.stash_message_input,
             &self.diff_search_input,
             &self.log_search_input,
@@ -6032,6 +6279,23 @@ impl JetDiffApp {
             .gap(px(4.0))
             .min_w_0();
 
+        let wt_count = self.worktrees.len();
+        let has_linked_wts = wt_count > 1;
+        let in_linked_wt = has_linked_wts && self.current_worktree().is_some_and(|w| !w.is_main);
+        let active_linked_count = if has_linked_wts {
+            self.worktrees
+                .iter()
+                .filter(|w| !w.is_main && !w.is_missing && (w.dirty_count > 0 || w.ahead_of_main > 0))
+                .count()
+        } else {
+            0
+        };
+        let repo_btn_tooltip = if has_linked_wts {
+            format!("Switch Worktrees ({wt_count}) or Repositories")
+        } else {
+            "Switch / Open Repository".to_string()
+        };
+
         left = left
             .child(
                 div()
@@ -6041,20 +6305,26 @@ impl JetDiffApp {
                     .rounded(px(6.0))
                     .bg(if self.worktree_menu_open {
                         theme.button_hover
+                    } else if in_linked_wt {
+                        theme.border_focus.opacity(0.14)
                     } else {
                         gpui::transparent_black()
                     })
-                    .hover(|s| s.bg(theme.button_hover))
+                    .hover(|s| {
+                        s.bg(if in_linked_wt {
+                            theme.border_focus.opacity(0.22)
+                        } else {
+                            theme.button_hover
+                        })
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            crate::ui_helpers::GittyTooltip::new(
-                                "Switch / Open Repository",
-                                Some("⌘O"),
-                            )
+                    .tooltip(move |_, cx| {
+                        let tip = repo_btn_tooltip.clone();
+                        cx.new(move |_| {
+                            crate::ui_helpers::GittyTooltip::new(tip, Some("⌘O"))
                         })
                         .into()
                     })
@@ -6064,6 +6334,7 @@ impl JetDiffApp {
                             this.worktree_menu_open = !this.worktree_menu_open;
                             this.branch_menu_open = false;
                             this.branch_new_mode = false;
+                            this.review_popover_open = false;
                             this.context_menu = None;
                             cx.notify();
                             cx.stop_propagation();
@@ -6071,9 +6342,17 @@ impl JetDiffApp {
                     )
                     .child(
                         svg()
-                            .data(icons::FOLDER)
+                            .data(if in_linked_wt {
+                                icons::GIT_GRAPH
+                            } else {
+                                icons::FOLDER
+                            })
                             .size(px(13.5))
-                            .text_color(theme.text_secondary),
+                            .text_color(if in_linked_wt {
+                                theme.border_focus
+                            } else {
+                                theme.text_secondary
+                            }),
                     )
                     .child(
                         div()
@@ -6082,6 +6361,42 @@ impl JetDiffApp {
                             .text_color(theme.text_bright)
                             .child(active_name),
                     )
+                    .when(has_linked_wts, |el| {
+                        el.child(
+                            div()
+                                .h(px(16.0))
+                                .px(px(5.0))
+                                .rounded_full()
+                                .bg(if in_linked_wt || active_linked_count > 0 {
+                                    theme.border_focus.opacity(0.18)
+                                } else {
+                                    theme.surface_elevated
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if in_linked_wt || active_linked_count > 0 {
+                                            theme.border_focus
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(wt_count.to_string()),
+                                )
+                                .when(active_linked_count > 0, |dot_el| {
+                                    dot_el.child(
+                                        div()
+                                            .w(px(4.5))
+                                            .h(px(4.5))
+                                            .rounded_full()
+                                            .bg(theme.border_focus),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         svg()
                             .data(icons::CHEVRON_DOWN)
@@ -6156,47 +6471,6 @@ impl JetDiffApp {
                             .text_color(theme.text_muted),
                     ),
             );
-
-        // Quick worktree pills ONLY when linked worktrees exist
-        if self.worktrees.len() > 1 {
-            let mut wt_strip = div().flex().items_center().gap(px(3.0));
-            for (idx, wt) in self.worktrees.iter().take(4).enumerate() {
-                let is_cur = self.repo_root.as_ref() == Some(&wt.path);
-                let wt_path = wt.path.clone();
-                let label = wt.branch.clone().unwrap_or_else(|| wt.display_name());
-                wt_strip = wt_strip.child(
-                    div()
-                        .id(SharedString::from(format!("wt-pill-{idx}")))
-                        .h(px(22.0))
-                        .px(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(if is_cur {
-                            theme.list_selected
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| s.bg(theme.list_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.5))
-                        .text_color(if is_cur {
-                            theme.text_bright
-                        } else {
-                            theme.text_secondary
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_repository_path(wt_path.clone(), cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(label),
-                );
-            }
-            left = left.child(wt_strip);
-        }
 
         // Unified Top-Left Controls: [Repo / Branch] | [Changes (N) | Log] | [↓ Pull  ↑ Push]
         // Leaving the entire right half of the titlebar open for natural macOS drag & double-click zoom!
@@ -6889,6 +7163,247 @@ impl JetDiffApp {
                 .overflow_hidden()
                 .child(sidebar_tabs)
                 .child(self.render_stash_sidebar_body(cx))
+                .into_any_element();
+        }
+
+        // Optional Merge-in-Progress Conflict Banner (appears on main worktree after a conflict)
+        let merge_banner: Option<AnyElement> = if self.merge_in_progress {
+            let conflict_n = self
+                .changed_files
+                .iter()
+                .filter(|f| f.status == FileStatus::Conflicted)
+                .count();
+            let msg = if conflict_n > 0 {
+                format!(
+                    "Merge conflict ({conflict_n} file{})",
+                    if conflict_n == 1 { "" } else { "s" }
+                )
+            } else {
+                "Merge in progress".to_string()
+            };
+            Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(gpui::rgba(0xd9434f24))
+                    .border_b_1()
+                    .border_color(gpui::rgba(0xd9434f55))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.git_deleted)
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .id("abort-merge-btn")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(gpui::rgb(0xd9434f))
+                            .hover(|s| s.bg(gpui::rgb(0xe5535f)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::white())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.abort_current_merge_async(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Abort Merge"),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        // Optional Worktree Scope Toggle Bar (only inside a linked non-main worktree)
+        let wt_scope_bar: Option<AnyElement> =
+            self.branch_review_base_branch.as_ref().map(|base_br| {
+                let in_review = self.is_branch_review_mode();
+                let working_count = self.total_changed_file_count();
+                let review_count = self.branch_review_files.len();
+
+                div()
+                    .h(px(34.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(theme.toolbar_bg)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(24.0))
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(if theme.is_dark {
+                                theme.editor_bg
+                            } else {
+                                gpui::rgb(0xe8ebf2).into()
+                            })
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("scope-working-btn")
+                                    .flex_1()
+                                    .h(px(20.0))
+                                    .px(px(6.5))
+                                    .rounded(px(4.5))
+                                    .bg(if !in_review {
+                                        theme.button_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        if !in_review {
+                                            s.bg(theme.button_bg)
+                                        } else {
+                                            s.bg(theme.list_hover)
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .whitespace_nowrap()
+                                    .font_weight(if !in_review {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if !in_review {
+                                        theme.text_bright
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| {
+                                            crate::ui_helpers::GittyTooltip::new(
+                                                "Uncommitted files in this worktree (commit to this branch)",
+                                                None,
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.switch_changes_scope(ChangesScope::Working, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(format!("Uncommitted ({working_count})")),
+                            )
+                            .child({
+                                let review_tab_label = if base_br.len() <= 8 {
+                                    format!("All vs {base_br} ({review_count})")
+                                } else {
+                                    format!("vs {base_br} ({review_count})")
+                                };
+                                let review_tip = format!(
+                                    "All files changed since {base_br} (committed + uncommitted)"
+                                );
+                                div()
+                                    .id("scope-branch-review-btn")
+                                    .flex_1()
+                                    .h(px(20.0))
+                                    .px(px(6.5))
+                                    .rounded(px(4.5))
+                                    .bg(if in_review {
+                                        theme.button_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        if in_review {
+                                            s.bg(theme.button_bg)
+                                        } else {
+                                            s.bg(theme.list_hover)
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .whitespace_nowrap()
+                                    .font_weight(if in_review {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if in_review {
+                                        theme.text_bright
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .tooltip(move |_, cx| {
+                                        let tip = review_tip.clone();
+                                        cx.new(move |_| {
+                                            crate::ui_helpers::GittyTooltip::new(tip, None)
+                                        })
+                                        .into()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.switch_changes_scope(
+                                                ChangesScope::BranchReview,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(review_tab_label)
+                            }),
+                    )
+                    .into_any_element()
+            });
+
+        if self.is_branch_review_mode() {
+            let mut sidebar = div()
+                .w(px(self.sidebar_width))
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme.panel_bg)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(sidebar_tabs);
+            if let Some(b) = merge_banner {
+                sidebar = sidebar.child(b);
+            }
+            if let Some(s) = wt_scope_bar {
+                sidebar = sidebar.child(s);
+            }
+            return sidebar
+                .child(self.render_branch_review_sidebar_body(cx))
                 .into_any_element();
         }
 
@@ -7995,7 +8510,7 @@ impl JetDiffApp {
                     ),
             );
 
-        div()
+        let mut sidebar = div()
             .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
@@ -8003,7 +8518,14 @@ impl JetDiffApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(sidebar_tabs)
+            .child(sidebar_tabs);
+        if let Some(b) = merge_banner {
+            sidebar = sidebar.child(b);
+        }
+        if let Some(s) = wt_scope_bar {
+            sidebar = sidebar.child(s);
+        }
+        sidebar
             .child(toolbar)
             .child(tree_container)
             .child(commit_box)
@@ -8897,31 +9419,40 @@ impl JetDiffApp {
                     });
                 }
             }),
-            on_toggle_hunk_commit: Some(Arc::new({
-                let e = entity.clone();
-                move |hunk_id, _, cx| {
-                    e.update(cx, |this, cx| this.toggle_hunk_for_commit(hunk_id, cx));
-                }
-            })),
-            on_revert_hunk: Some(Arc::new({
-                let e = entity.clone();
-                move |hunk_id, _, cx| {
-                    e.update(cx, |this, cx| {
-                        if let Some((repo_root, file_key, file)) = this.selected_file_and_repo() {
-                            // Instant one-click revert (zero modal friction, ⌘Z to undo!)
-                            this.execute_confirmed_action(
-                                ConfirmAction::RevertHunk {
-                                    repo_root,
-                                    file_key,
-                                    file,
-                                    hunk_id,
-                                },
-                                cx,
-                            );
-                        }
-                    });
-                }
-            })),
+            on_toggle_hunk_commit: if self.is_branch_review_mode() {
+                None
+            } else {
+                Some(Arc::new({
+                    let e = entity.clone();
+                    move |hunk_id, _, cx| {
+                        e.update(cx, |this, cx| this.toggle_hunk_for_commit(hunk_id, cx));
+                    }
+                }))
+            },
+            on_revert_hunk: if self.is_branch_review_mode() {
+                None
+            } else {
+                Some(Arc::new({
+                    let e = entity.clone();
+                    move |hunk_id, _, cx| {
+                        e.update(cx, |this, cx| {
+                            if let Some((repo_root, file_key, file)) = this.selected_file_and_repo()
+                            {
+                                // Instant one-click revert (zero modal friction, ⌘Z to undo!)
+                                this.execute_confirmed_action(
+                                    ConfirmAction::RevertHunk {
+                                        repo_root,
+                                        file_key,
+                                        file,
+                                        hunk_id,
+                                    },
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                }))
+            },
             on_code_mouse_down: Some(Arc::new({
                 let e = entity.clone();
                 move |is_right, line_idx, col, click_count, shift, window, cx| {
@@ -9113,6 +9644,33 @@ impl JetDiffApp {
             }),
         });
 
+        let diff_left_label_owned = if self.is_branch_review_mode() {
+            format!(
+                "{} (base)",
+                self.branch_review_base_branch
+                    .as_deref()
+                    .unwrap_or("main")
+            )
+        } else {
+            "HEAD".to_string()
+        };
+        let diff_header_subtitle = if self.is_branch_review_mode() {
+            self.branch_review_base_branch
+                .as_ref()
+                .map(|b| format!("vs {b}"))
+        } else {
+            self.selected_file_path
+                .as_deref()
+                .map(split_file_key)
+                .and_then(|(repo_rel, _)| {
+                    if repo_rel.is_empty() {
+                        None
+                    } else {
+                        Some(repo_rel.to_string())
+                    }
+                })
+        };
+
         render_diff_pane(DiffRenderProps {
             id_prefix: "commit",
             loaded: self.diff_loaded.as_ref(),
@@ -9130,7 +9688,7 @@ impl JetDiffApp {
             left_scroll: &self.diff_left_scroll,
             right_scroll: &self.diff_right_scroll,
             unified_scroll: &self.diff_unified_scroll,
-            left_label: "HEAD",
+            left_label: &diff_left_label_owned,
             right_label: "Working Tree",
             editable,
             right_editor_focus: Some(&self.right_editor_focus),
@@ -9146,17 +9704,7 @@ impl JetDiffApp {
             search_query: &search_query,
             search_hits: &self.diff_search_hits,
             active_search_idx: self.diff_search_idx,
-            header_subtitle: self
-                .selected_file_path
-                .as_deref()
-                .map(split_file_key)
-                .and_then(|(repo_rel, _)| {
-                    if repo_rel.is_empty() {
-                        None
-                    } else {
-                        Some(repo_rel.to_string())
-                    }
-                }),
+            header_subtitle: diff_header_subtitle,
             file_position: {
                 let keys = self.ordered_commit_file_keys();
                 self.selected_file_path
@@ -9720,43 +10268,221 @@ impl JetDiffApp {
         let mut items = Vec::new();
 
         if self.worktrees.len() > 1 {
+            let has_missing = self.worktrees.iter().any(|w| w.is_missing);
+            let main_root = self
+                .main_worktree()
+                .map(|m| m.path.clone())
+                .or_else(|| self.repo_root.clone());
+
             items.push(
                 div()
                     .px(px(10.0))
                     .py(px(4.0))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_muted)
-                    .child("LINKED WORKTREES")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(format!("WORKTREES ({})", self.worktrees.len())),
+                    )
+                    .when(has_missing, |el| {
+                        el.child(
+                            div()
+                                .id("wt-prune-btn")
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(theme.button_bg)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(|s| s.bg(theme.button_hover))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.prune_worktrees_async(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Prune Missing"),
+                        )
+                    })
                     .into_any_element(),
             );
+
             for (wi, wt) in self.worktrees.iter().enumerate() {
                 let is_cur = self.repo_root.as_ref() == Some(&wt.path);
                 let path = wt.path.clone();
-                let branch = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
+                let label = wt.short_label();
                 let path_str = shorten_home_path(&wt.path);
+                let wt_for_rm = wt.clone();
+                let main_for_rm = main_root.clone();
+
+                let mut badges = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+                if wt.is_main {
+                    badges = badges.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.badge_branch_bg)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.badge_branch_fg)
+                            .child("Main"),
+                    );
+                }
+                if wt.is_missing {
+                    badges = badges.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(gpui::rgba(0xd9434f24))
+                            .text_size(px(10.0))
+                            .text_color(theme.git_deleted)
+                            .child("Missing"),
+                    );
+                } else {
+                    if wt.dirty_count > 0 {
+                        badges = badges.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.git_modified.opacity(0.18))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.git_modified)
+                                .child(format!("{} uncommitted", wt.dirty_count)),
+                        );
+                    }
+                    if !wt.is_main && wt.ahead_of_main > 0 {
+                        badges = badges.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.border_focus.opacity(0.18))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.border_focus)
+                                .child(format!(
+                                    "{} commit{}",
+                                    wt.ahead_of_main,
+                                    if wt.ahead_of_main == 1 { "" } else { "s" }
+                                )),
+                        );
+                    } else if !wt.is_main && wt.is_merged {
+                        badges = badges.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.git_added.opacity(0.18))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.git_added)
+                                .child("Merged"),
+                        );
+                    }
+                }
+
+                let mut bottom_row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(path_str),
+                    );
+
+                if !wt.is_main
+                    && let Some(m_root) = main_for_rm
+                {
+                    bottom_row = bottom_row.child(
+                        div()
+                            .id(SharedString::from(format!("wt-drop-rm-{wi}")))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(gpui::rgba(0xd9434f28)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.worktree_menu_open = false;
+                                    let del_br = wt_for_rm.branch.is_some();
+                                    this.confirm_modal = Some(ConfirmAction::RemoveWorktree {
+                                        main_root: m_root.clone(),
+                                        wt: wt_for_rm.clone(),
+                                        delete_branch: del_br,
+                                    });
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::TRASH)
+                                    .size(px(11.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    );
+                }
+
                 items.push(
                     div()
                         .id(SharedString::from(format!("wt-drop-{wi}")))
                         .mx(px(4.0))
                         .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(5.0))
+                        .py(px(6.5))
+                        .rounded(px(6.0))
                         .bg(if is_cur {
                             theme.list_selected
                         } else {
                             gpui::transparent_black()
                         })
-                        .hover(|s| s.bg(theme.list_hover))
+                        .hover(|s| {
+                            s.bg(if is_cur {
+                                theme.list_selected
+                            } else {
+                                theme.button_hover
+                            })
+                        })
                         .cursor_pointer()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
+                        .gap(px(3.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.worktree_menu_open = false;
-                                this.open_repository_path(path.clone(), cx);
+                                if !wt_is_missing_path(&path) {
+                                    this.open_repository_path(path.clone(), cx);
+                                } else {
+                                    this.status_banner = Some(StatusBanner {
+                                        is_error: true,
+                                        message: "Worktree directory is missing on disk — click Prune Missing to clean up.".to_string(),
+                                    });
+                                    cx.notify();
+                                }
                                 cx.stop_propagation();
                             }),
                         )
@@ -9765,28 +10491,44 @@ impl JetDiffApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text_bright)
-                                        .child(wt.display_name()),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            svg()
+                                                .data(icons::BRANCH)
+                                                .size(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_color(if is_cur {
+                                                    theme.border_focus
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .font_weight(if is_cur {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.text_bright)
+                                                .child(label),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.badge_branch_fg)
-                                        .child(branch),
-                                ),
+                                .child(badges),
                         )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme.text_muted)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(path_str),
-                        )
+                        .child(bottom_row)
                         .into_any_element(),
                 );
             }
@@ -9921,9 +10663,12 @@ impl JetDiffApp {
             .absolute()
             .top(px(metrics::TOP_BAR_HEIGHT + 2.0))
             .left(px(76.0))
-            .w(px(320.0))
-            .py(px(4.0))
-            .rounded(px(7.0))
+            .w(px(410.0))
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.wt_dropdown_scroll)
+            .py(px(5.0))
+            .rounded(px(8.0))
             .bg(theme.surface_elevated)
             .border_1()
             .border_color(theme.border_strong)
@@ -10966,6 +11711,27 @@ impl JetDiffApp {
                 ),
                 "Revert Hunk",
             ),
+            ConfirmAction::RemoveWorktree {
+                wt, delete_branch, ..
+            } => {
+                let mut desc = format!(
+                    "Remove linked worktree \"{}\" at {}?",
+                    wt.short_label(),
+                    shorten_home_path(&wt.path)
+                );
+                if wt.dirty_count > 0 {
+                    desc.push_str(&format!(
+                        "\n\nWarning: {} uncommitted change(s) in this worktree will be permanently discarded.",
+                        wt.dirty_count
+                    ));
+                }
+                if *delete_branch
+                    && let Some(b) = &wt.branch
+                {
+                    desc.push_str(&format!("\nLocal branch \"{b}\" will also be deleted."));
+                }
+                ("Remove Worktree", desc, "Remove")
+            }
         };
 
         Some(
@@ -11275,13 +12041,16 @@ impl Render for JetDiffApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExecuteCommit, window, cx| {
-                if this.ai_settings_open {
+                if this.wt_merge_modal.is_some() {
+                    this.execute_worktree_merge(window, cx);
+                } else if this.ai_settings_open {
                     this.save_ai_settings(window, cx);
                 } else if this.review_draft.is_some()
                     && this.review_input.focus_handle(cx).is_focused(window)
                 {
                     this.save_review_draft(window, cx);
-                } else if this.active_view == ActiveView::Commit {
+                } else if this.active_view == ActiveView::Commit && !this.is_branch_review_mode()
+                {
                     this.trigger_commit(false, window, cx);
                 }
             }))
@@ -11309,6 +12078,9 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &EscapeAction, window, cx| {
                 if this.confirm_modal.is_some() {
                     this.confirm_modal = None;
+                } else if this.wt_merge_modal.is_some() {
+                    this.wt_merge_modal = None;
+                    window.focus(&this.focus_handle, cx);
                 } else if this.ai_settings_open {
                     this.ai_settings_open = false;
                     this.ai_generate_after_save = false;
@@ -11434,6 +12206,9 @@ impl Render for JetDiffApp {
         if let Some(ai_modal) = self.render_ai_settings_modal(cx) {
             root = root.child(ai_modal);
         }
+        if let Some(wt_modal) = self.render_worktree_merge_modal(cx) {
+            root = root.child(wt_modal);
+        }
         if let Some(toast) = self.render_floating_toast(cx) {
             root = root.child(toast);
         }
@@ -11532,6 +12307,7 @@ impl JetDiffApp {
                         repo_label: None,
                         file: file.clone(),
                         selected_hunks: self.partial_hunk_selections.get(&key).cloned(),
+                        base_rev: None,
                     });
                 }
             }
@@ -11560,6 +12336,7 @@ impl JetDiffApp {
                         repo_label,
                         file: file.clone(),
                         selected_hunks: self.partial_hunk_selections.get(&key).cloned(),
+                        base_rev: None,
                     });
                 }
             }
@@ -12356,6 +13133,1485 @@ impl JetDiffApp {
                                 ),
                         ),
                 )
+                .into_any_element(),
+        )
+    }
+
+    // ─── Worktree Review vs Base & Merge Workflow ────────────────────────────
+
+    fn switch_changes_scope(&mut self, scope: ChangesScope, cx: &mut Context<Self>) {
+        if self.changes_scope == scope {
+            return;
+        }
+        self.save_inline_edits(cx);
+        self.changes_scope = scope;
+        self.changes_scope_user_pinned = true;
+        self.expanded_folds.clear();
+        let ordered = self.ordered_commit_file_keys();
+        let still_exists = self
+            .selected_file_path
+            .as_deref()
+            .is_some_and(|k| ordered.iter().any(|x| x == k));
+        if !still_exists {
+            self.selected_file_path = ordered.into_iter().next();
+        }
+        self.selected_file_keys.clear();
+        if let Some(sel) = &self.selected_file_path {
+            self.selected_file_keys.insert(sel.clone());
+            self.load_selected_commit_diff_async(cx);
+        } else {
+            self.diff_loaded = None;
+            self.active_hunk = None;
+            self.code_editor = None;
+        }
+        cx.notify();
+    }
+
+    fn render_branch_review_sidebar_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let entity = cx.entity().clone();
+        let base_br = self
+            .branch_review_base_branch
+            .as_deref()
+            .unwrap_or("main")
+            .to_string();
+        let cur_wt = self.current_worktree().cloned();
+
+        // Compact tree/flat + expand/collapse + refresh toolbar
+        let view_switch = div()
+            .h(px(26.0))
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(if theme.is_dark {
+                theme.editor_bg
+            } else {
+                gpui::rgb(0xe8ebf2).into()
+            })
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                icon_button(
+                    "wt-rev-mode-tree",
+                    icons::TREE,
+                    self.tree_view_mode,
+                    "Tree View",
+                    None,
+                    &theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tree_view_mode = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_button(
+                    "wt-rev-mode-list",
+                    icons::LIST,
+                    !self.tree_view_mode,
+                    "Flat List",
+                    None,
+                    &theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tree_view_mode = false;
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let toolbar = div()
+            .h(px(metrics::SUB_TOOLBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.toolbar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(view_switch)
+                    .child(
+                        icon_button(
+                            "wt-rev-expand",
+                            icons::EXPAND_ALL,
+                            false,
+                            "Expand All Folders",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.collapsed_dirs.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "wt-rev-collapse",
+                            icons::COLLAPSE_ALL,
+                            false,
+                            "Collapse All Folders",
+                            None,
+                            &theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let mut keys = Vec::new();
+                                collect_dir_keys(&this.branch_review_tree, &mut keys);
+                                for k in keys {
+                                    this.collapsed_dirs.insert(k);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                icon_button(
+                    "wt-rev-refresh",
+                    icons::REFRESH,
+                    false,
+                    "Refresh Worktree Diff",
+                    Some("⌘R"),
+                    &theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.refresh_repo_async(true, cx)),
+                ),
+            );
+
+        // Flatten review tree rows
+        enum ReviewRow {
+            Dir {
+                name: String,
+                full_path: String,
+                file_count: usize,
+                depth: usize,
+                collapsed: bool,
+            },
+            File {
+                display_name: String,
+                file: ChangedFile,
+                depth: usize,
+            },
+        }
+        fn flatten_review_nodes(
+            nodes: &[FileTreeNode],
+            depth: usize,
+            collapsed: &HashSet<String>,
+            out: &mut Vec<ReviewRow>,
+        ) {
+            for node in nodes {
+                match node {
+                    FileTreeNode::Directory {
+                        name,
+                        full_path,
+                        children,
+                        file_count,
+                    } => {
+                        let is_col = collapsed.contains(full_path);
+                        out.push(ReviewRow::Dir {
+                            name: name.clone(),
+                            full_path: full_path.clone(),
+                            file_count: *file_count,
+                            depth,
+                            collapsed: is_col,
+                        });
+                        if !is_col {
+                            flatten_review_nodes(children, depth + 1, collapsed, out);
+                        }
+                    }
+                    FileTreeNode::File { name, file } => {
+                        out.push(ReviewRow::File {
+                            display_name: name.clone(),
+                            file: file.clone(),
+                            depth,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut rows: Vec<ReviewRow> = Vec::new();
+        if self.tree_view_mode {
+            flatten_review_nodes(&self.branch_review_tree, 0, &self.collapsed_dirs, &mut rows);
+        } else {
+            for f in &self.branch_review_files {
+                rows.push(ReviewRow::File {
+                    display_name: f.path.clone(),
+                    file: f.clone(),
+                    depth: 0,
+                });
+            }
+        }
+
+        let mut file_review_counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for c in &self.review_comments {
+            if c.status != ReviewStatus::Updated {
+                let entry = file_review_counts.entry(c.file_path.clone()).or_insert((0, 0));
+                entry.1 += 1;
+                if c.status == ReviewStatus::Pending {
+                    entry.0 += 1;
+                }
+            }
+        }
+        let file_review_counts = Arc::new(file_review_counts);
+        let selected_path = self.selected_file_path.clone();
+
+        let tree_area: AnyElement = if rows.is_empty() {
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .p(px(16.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(format!("No differences relative to {base_br}."))
+                .into_any_element()
+        } else {
+            let rows_arc = Arc::new(rows);
+            let row_count = rows_arc.len();
+            let list = uniform_list("wt-review-tree-list", row_count, move |range, _, _| {
+                range
+                    .map(|idx| match &rows_arc[idx] {
+                        ReviewRow::Dir {
+                            name,
+                            full_path,
+                            file_count,
+                            depth,
+                            collapsed,
+                        } => {
+                            let indent = 6.0 + *depth as f32 * 13.0;
+                            let dir_key = full_path.clone();
+                            let e_dir = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let dk = dir_key.clone();
+                                            e_dir.update(cx, |this, cx| {
+                                                if !this.collapsed_dirs.remove(&dk) {
+                                                    this.collapsed_dirs.insert(dk);
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tree_chevron(*collapsed, &theme))
+                                        .child(folder_icon(*collapsed, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_secondary)
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(file_count.to_string()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        ReviewRow::File {
+                            display_name,
+                            file,
+                            depth,
+                        } => {
+                            let indent = 6.0 + *depth as f32 * 13.0 + 10.0;
+                            let is_sel = selected_path.as_deref() == Some(file.path.as_str());
+                            let status_color = file_status_color(file.status, &theme);
+                            let path_sel = file.path.clone();
+                            let e_sel = entity.clone();
+                            div()
+                                .h(px(metrics::TREE_ROW_HEIGHT))
+                                .w_full()
+                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_sel {
+                                            theme.list_selected
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if is_sel {
+                                                theme.list_selected
+                                            } else {
+                                                theme.list_hover
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .overflow_hidden()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let ps = path_sel.clone();
+                                            e_sel.update(cx, |this, cx| {
+                                                this.select_commit_file_key(ps, cx);
+                                            });
+                                        })
+                                        .child(file_type_icon(&file.path, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(13.0))
+                                                .text_color(if is_sel {
+                                                    theme.text_bright
+                                                } else {
+                                                    status_color
+                                                })
+                                                .child(display_name.clone()),
+                                        )
+                                        .when_some(
+                                            file_review_counts.get(file.path.as_str()).copied(),
+                                            |el, (pending_n, active_n)| {
+                                                let has_pending = pending_n > 0;
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(4.5))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(if has_pending {
+                                                            theme.border_focus.opacity(0.18)
+                                                        } else {
+                                                            theme.surface_elevated
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(2.5))
+                                                        .child(
+                                                            svg()
+                                                                .data(icons::SPARKLES)
+                                                                .size(px(10.5))
+                                                                .text_color(if has_pending {
+                                                                    theme.border_focus
+                                                                } else {
+                                                                    theme.text_muted
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if has_pending {
+                                                                    theme.border_focus
+                                                                } else {
+                                                                    theme.text_muted
+                                                                })
+                                                                .child(active_n.to_string()),
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(status_color)
+                                                .child(file.status.short_label()),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .collect()
+            })
+            .track_scroll(&self.file_tree_scroll)
+            .size_full();
+
+            div()
+                .flex_1()
+                .min_h(px(60.0))
+                .w_full()
+                .py(px(4.0))
+                .child(list)
+                .into_any_element()
+        };
+
+        // Bottom Worktree Review & Merge Summary Card
+        let wt_label = cur_wt
+            .as_ref()
+            .map(WorktreeInfo::short_label)
+            .unwrap_or_else(|| "worktree".to_string());
+        let ahead = cur_wt.as_ref().map(|w| w.ahead_of_main).unwrap_or(0);
+        let dirty = self.total_changed_file_count();
+        let total_files = self.branch_review_files.len();
+        let can_merge = cur_wt.as_ref().is_some_and(|w| {
+            !w.is_main && !w.is_missing && (w.ahead_of_main > 0 || dirty > 0)
+        });
+
+        let mut summary_parts = Vec::new();
+        if ahead > 0 {
+            summary_parts.push(format!(
+                "+{ahead} commit{}",
+                if ahead == 1 { "" } else { "s" }
+            ));
+        }
+        if dirty > 0 {
+            summary_parts.push(format!("{dirty} uncommitted"));
+        }
+        summary_parts.push(format!(
+            "{total_files} file{}",
+            if total_files == 1 { "" } else { "s" }
+        ));
+        let summary_text = summary_parts.join(" · ");
+
+        let footer = div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme.panel_bg)
+            .border_t_1()
+            .border_color(theme.border)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                svg()
+                                    .data(icons::GIT_GRAPH)
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(theme.border_focus),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_bright)
+                                    .child(format!("{wt_label} → {base_br}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(summary_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("wt-footer-merge-btn")
+                            .flex_1()
+                            .h(px(31.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(if can_merge {
+                                theme.button_primary
+                            } else {
+                                theme.button_bg
+                            })
+                            .hover(|s| {
+                                if can_merge {
+                                    s.bg(theme.button_primary_hover)
+                                } else {
+                                    s.bg(theme.button_bg)
+                                }
+                            })
+                            .when(can_merge, |el| el.cursor_pointer())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_merge {
+                                gpui::white()
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if can_merge
+                                        && let Some(wt) = cur_wt.clone()
+                                    {
+                                        this.open_worktree_merge_modal(wt, window, cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!("Merge into {base_br}…")),
+                    )
+                    .when(dirty > 0, |el| {
+                        el.child(
+                            div()
+                                .id("wt-footer-working-btn")
+                                .h(px(31.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(theme.button_bg)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(|s| s.bg(theme.button_hover))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.switch_changes_scope(ChangesScope::Working, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Commit"),
+                        )
+                    }),
+            );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(tree_area)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn open_worktree_merge_modal(
+        &mut self,
+        source_wt: WorktreeInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_wt) = self.main_worktree().cloned() else {
+            self.status_banner = Some(StatusBanner {
+                is_error: true,
+                message: "Cannot locate the main worktree for this repository.".to_string(),
+            });
+            cx.notify();
+            return;
+        };
+        let target_branch = target_wt
+            .branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let strategy = self.wt_last_merge_strategy;
+        let auto_commit_dirty = source_wt.dirty_count > 0;
+
+        let src_path = source_wt.path.clone();
+        let src_label = source_wt.short_label();
+        let tgt_br_clone = target_branch.clone();
+
+        self.wt_merge_modal = Some(WorktreeMergeModal {
+            source_wt,
+            target_wt,
+            target_branch,
+            strategy,
+            cleanup_after_merge: true,
+            auto_commit_dirty,
+            merging: false,
+            ai_generating: false,
+            error: None,
+        });
+        self.wt_merge_message_input
+            .update(cx, |i, cx| i.set_text(String::new(), cx));
+
+        let fh = self.wt_merge_message_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+
+        // Populate default commit message asynchronously from branch log
+        cx.spawn(async move |this, cx| {
+            let default_msg = cx
+                .background_executor()
+                .spawn(async move {
+                    default_worktree_merge_message(&src_path, &tgt_br_clone, &src_label)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.wt_merge_modal.is_some()
+                    && app.wt_merge_message_input.read(cx).text().trim().is_empty()
+                {
+                    app.wt_merge_message_input
+                        .update(cx, |i, cx| i.set_text(default_msg, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_wt_merge_ai_message(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.wt_merge_modal.as_mut() else {
+            return;
+        };
+        if modal.ai_generating {
+            self.wt_merge_ai_gen = self.wt_merge_ai_gen.wrapping_add(1);
+            modal.ai_generating = false;
+            cx.notify();
+            return;
+        }
+        if resolve_backend(&self.ai_config, &self.ai_detected).is_none() {
+            modal.error = Some("No AI backend configured. Open AI Commit settings first.".into());
+            cx.notify();
+            return;
+        }
+        let src_path = modal.source_wt.path.clone();
+        let target_branch = modal.target_branch.clone();
+        let cfg = self.ai_config.clone();
+        let detected = self.ai_detected.clone();
+        self.wt_merge_ai_gen = self.wt_merge_ai_gen.wrapping_add(1);
+        let epoch = self.wt_merge_ai_gen;
+        modal.ai_generating = true;
+        modal.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (mb, files) = status_vs_base(&src_path, &target_branch)?;
+                    if files.is_empty() {
+                        anyhow::bail!("No changes found relative to {target_branch}.");
+                    }
+                    let targets: Vec<CommitDiffTarget> = files
+                        .into_iter()
+                        .map(|file| CommitDiffTarget {
+                            repo_root: src_path.clone(),
+                            repo_label: None,
+                            file,
+                            selected_hunks: None,
+                            base_rev: Some(mb.clone()),
+                        })
+                        .collect();
+                    generate_commit_message(&src_path, &targets, &cfg, &detected)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.wt_merge_ai_gen != epoch {
+                    return;
+                }
+                if let Some(m) = &mut app.wt_merge_modal {
+                    m.ai_generating = false;
+                    match res {
+                        Ok((msg, _backend)) => {
+                            app.wt_merge_message_input
+                                .update(cx, |i, cx| i.set_text(msg, cx));
+                        }
+                        Err(e) => {
+                            m.error = Some(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute_worktree_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.wt_merge_modal.as_mut() else {
+            return;
+        };
+        if modal.merging {
+            return;
+        }
+        if modal.target_wt.dirty_count > 0 {
+            modal.error = Some(format!(
+                "Main worktree ({}) has uncommitted changes. Commit or stash them first.",
+                modal.target_branch
+            ));
+            cx.notify();
+            return;
+        }
+        if modal.source_wt.dirty_count > 0 && !modal.auto_commit_dirty {
+            modal.error = Some(
+                "Source worktree has uncommitted changes. Enable auto-commit or commit them first."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let message = self.wt_merge_message_input.read(cx).text().trim().to_string();
+        if modal.strategy != WorktreeMergeStrategy::RebaseFastForward && message.is_empty() {
+            modal.error = Some("Please enter a commit message.".to_string());
+            let fh = self.wt_merge_message_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return;
+        }
+
+        let main_path = modal.target_wt.path.clone();
+        let source_path = modal.source_wt.path.clone();
+        let source_branch = modal.source_wt.branch.clone();
+        let source_label = modal.source_wt.short_label();
+        let target_branch = modal.target_branch.clone();
+        let strategy = modal.strategy;
+        let auto_commit_dirty = modal.auto_commit_dirty;
+        let cleanup_after_merge = modal.cleanup_after_merge;
+
+        self.wt_last_merge_strategy = strategy;
+        modal.merging = true;
+        modal.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let main_for_bg = main_path.clone();
+            let target_br_bg = target_branch.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    merge_worktree_into_base(
+                        &main_for_bg,
+                        &source_path,
+                        source_branch.as_deref(),
+                        &target_br_bg,
+                        strategy,
+                        &message,
+                        auto_commit_dirty,
+                        cleanup_after_merge,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(WorktreeMergeOutcome::Merged {
+                        commit_hash,
+                        cleaned_up,
+                        cleanup_warning,
+                    }) => {
+                        app.wt_merge_modal = None;
+                        let mut banner = format!(
+                            "Merged “{source_label}” into {target_branch} ({commit_hash})"
+                        );
+                        if cleaned_up {
+                            banner.push_str(" · worktree removed");
+                        } else if let Some(warn) = cleanup_warning {
+                            banner.push_str(&format!(" · cleanup skipped: {warn}"));
+                        }
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: banner,
+                        });
+                        // Switch to main worktree so user sees the updated main branch cleanly
+                        app.open_repository_path(main_path, cx);
+                    }
+                    Ok(WorktreeMergeOutcome::Conflict {
+                        conflicted_files,
+                        rebased_aborted,
+                    }) => {
+                        app.wt_merge_modal = None;
+                        let files_str = conflicted_files
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if rebased_aborted {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!(
+                                    "Rebase conflict in {files_str} (rebased aborted — try Squash & Merge or resolve manually)"
+                                ),
+                            });
+                            app.refresh_repo_async(true, cx);
+                        } else {
+                            app.status_banner = Some(StatusBanner {
+                                is_error: true,
+                                message: format!(
+                                    "Merge conflict in {files_str} — source worktree kept safe. Resolve or click Abort Merge."
+                                ),
+                            });
+                            // Switch to main worktree so conflicted files & Abort Merge banner are immediately visible
+                            app.open_repository_path(main_path, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(m) = &mut app.wt_merge_modal {
+                            m.merging = false;
+                            m.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn abort_current_merge_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { abort_merge(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.merge_in_progress = false;
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: "Aborted merge and restored working tree".to_string(),
+                        });
+                        app.refresh_repo_async(true, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn prune_worktrees_async(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .main_worktree()
+            .map(|w| w.path.clone())
+            .or_else(|| self.repo_root.clone())
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { prune_worktrees(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: "Pruned missing worktree entries".to_string(),
+                        });
+                        app.refresh_repo_async(false, cx);
+                    }
+                    Err(err) => {
+                        app.status_banner = Some(StatusBanner {
+                            is_error: true,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_worktree_merge_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.wt_merge_modal.as_ref()?;
+        let theme = self.theme;
+        let source_label = modal.source_wt.short_label();
+        let target_branch = modal.target_branch.clone();
+        let main_dirty = modal.target_wt.dirty_count;
+        let source_dirty = modal.source_wt.dirty_count;
+        let ahead = modal.source_wt.ahead_of_main;
+        let main_path_for_switch = modal.target_wt.path.clone();
+        let needs_msg = modal.strategy != WorktreeMergeStrategy::RebaseFastForward;
+        let can_submit = !modal.merging
+            && main_dirty == 0
+            && (source_dirty == 0 || modal.auto_commit_dirty);
+
+        // Strategy segmented pills
+        let mut strategy_row = div()
+            .p(px(2.5))
+            .rounded(px(7.0))
+            .bg(theme.input_bg)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(3.0));
+
+        for strat in [
+            WorktreeMergeStrategy::Squash,
+            WorktreeMergeStrategy::MergeCommit,
+            WorktreeMergeStrategy::RebaseFastForward,
+        ] {
+            let selected = modal.strategy == strat;
+            let id = match strat {
+                WorktreeMergeStrategy::Squash => "wt-strat-squash",
+                WorktreeMergeStrategy::MergeCommit => "wt-strat-merge",
+                WorktreeMergeStrategy::RebaseFastForward => "wt-strat-rebase",
+            };
+            strategy_row = strategy_row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        theme.list_selected
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        theme.border_focus.opacity(0.6)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        if selected {
+                            s.bg(theme.list_selected)
+                        } else {
+                            s.bg(theme.button_hover)
+                        }
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(m) = &mut this.wt_merge_modal {
+                                m.strategy = strat;
+                                m.error = None;
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(strat.label()),
+            );
+        }
+
+        let mut card = div()
+            .id("wt-merge-card")
+            .w(px(452.0))
+            .p(px(16.0))
+            .rounded(px(11.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                svg()
+                                    .data(icons::GIT_GRAPH)
+                                    .size(px(14.0))
+                                    .text_color(theme.border_focus),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_bright)
+                                    .child(format!("Merge into {target_branch}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("wt-merge-close")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.wt_merge_modal = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            )
+            // Source -> Target summary pill
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_bright)
+                            .child(format!("{source_label}  →  {target_branch}")),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child({
+                                let mut parts = Vec::new();
+                                if ahead > 0 {
+                                    parts.push(format!(
+                                        "{ahead} commit{}",
+                                        if ahead == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                if source_dirty > 0 {
+                                    parts.push(format!("{source_dirty} uncommitted"));
+                                }
+                                parts.join(" · ")
+                            }),
+                    ),
+            );
+
+        // Main worktree dirty blocker
+        if main_dirty > 0 {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(gpui::rgba(0xd9434f20))
+                    .border_1()
+                    .border_color(gpui::rgba(0xd9434f55))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(theme.git_deleted)
+                            .child(format!(
+                                "Main worktree ({target_branch}) has {main_dirty} uncommitted change(s). Commit or stash them first."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("wt-merge-goto-main")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(theme.button_bg)
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_bright)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.wt_merge_modal = None;
+                                    this.open_repository_path(main_path_for_switch.clone(), cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Switch to Main"),
+                    ),
+            );
+        }
+
+        // Source worktree dirty toggle
+        if source_dirty > 0 {
+            let chk_state = if modal.auto_commit_dirty {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            };
+            card = card.child(
+                div()
+                    .id("wt-merge-auto-commit")
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(7.0))
+                    .bg(theme.git_modified.opacity(0.12))
+                    .border_1()
+                    .border_color(theme.git_modified.opacity(0.35))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(m) = &mut this.wt_merge_modal {
+                                m.auto_commit_dirty = !m.auto_commit_dirty;
+                                m.error = None;
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(checkbox_visual(chk_state, &theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "Auto-commit {source_dirty} uncommitted change(s) in {source_label} before merging"
+                            )),
+                    ),
+            );
+        }
+
+        // Strategy selector + plain description
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(strategy_row)
+                .child(
+                    div()
+                        .px(px(2.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(modal.strategy.description()),
+                ),
+        );
+
+        // Commit message box (Squash & MergeCommit)
+        if needs_msg {
+            let ai_busy = modal.ai_generating;
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child("Commit message"),
+                            )
+                            .child(
+                                div()
+                                    .id("wt-merge-ai-btn")
+                                    .h(px(21.0))
+                                    .px(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(if ai_busy {
+                                        theme.border_focus.opacity(0.20)
+                                    } else {
+                                        theme.button_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if ai_busy {
+                                        theme.border_focus
+                                    } else {
+                                        theme.border_strong
+                                    })
+                                    .hover(|s| s.bg(theme.button_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_wt_merge_ai_message(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .data(icons::SPARKLES)
+                                            .size(px(11.0))
+                                            .text_color(theme.border_focus),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_bright)
+                                            .child(if ai_busy { "Generating…" } else { "AI" }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(7.0))
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .overflow_hidden()
+                            .child(self.wt_merge_message_input.clone()),
+                    ),
+            );
+        }
+
+        // Cleanup checkbox
+        let cleanup_state = if modal.cleanup_after_merge {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        };
+        card = card.child(
+            div()
+                .id("wt-merge-cleanup-toggle")
+                .px(px(2.0))
+                .py(px(2.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(m) = &mut this.wt_merge_modal {
+                            m.cleanup_after_merge = !m.cleanup_after_merge;
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(checkbox_visual(cleanup_state, &theme))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_secondary)
+                        .child("Remove worktree & delete branch after merge"),
+                ),
+        );
+
+        // Inline error message
+        if let Some(err) = &modal.error {
+            card = card.child(
+                div()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(gpui::rgba(0xd9434f20))
+                    .text_size(px(11.5))
+                    .text_color(theme.git_deleted)
+                    .child(err.clone()),
+            );
+        }
+
+        // Footer buttons
+        let submit_label = if modal.merging {
+            "Merging…"
+        } else {
+            modal.strategy.label()
+        };
+        card = card
+            .child(div().h(px(1.0)).w_full().bg(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("wt-merge-cancel")
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(theme.button_bg)
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .hover(|s| s.bg(theme.button_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.wt_merge_modal = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("wt-merge-submit")
+                            .h(px(28.0))
+                            .px(px(14.0))
+                            .rounded(px(6.0))
+                            .bg(if can_submit {
+                                theme.button_primary
+                            } else {
+                                theme.button_bg
+                            })
+                            .hover(|s| {
+                                if can_submit {
+                                    s.bg(theme.button_primary_hover)
+                                } else {
+                                    s.bg(theme.button_bg)
+                                }
+                            })
+                            .when(can_submit, |el| el.cursor_pointer())
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_submit {
+                                gpui::white()
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if can_submit {
+                                        this.execute_worktree_merge(window, cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(submit_label),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("wt-merge-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000072))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if !this.wt_merge_modal.as_ref().is_some_and(|m| m.merging) {
+                            this.wt_merge_modal = None;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -13715,6 +15971,10 @@ fn shorten_home_path(p: &std::path::Path) -> String {
         }
     }
     s.into_owned()
+}
+
+fn wt_is_missing_path(p: &std::path::Path) -> bool {
+    !p.exists()
 }
 
 pub fn normalize_optional_initial_path(raw: Option<PathBuf>) -> Option<PathBuf> {

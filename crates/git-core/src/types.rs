@@ -60,6 +60,21 @@ pub struct WorktreeInfo {
     pub is_detached: bool,
     pub is_bare: bool,
     pub is_main: bool,
+    /// Number of uncommitted/untracked files in this worktree's working tree.
+    #[serde(default)]
+    pub dirty_count: usize,
+    /// Commits ahead of the main worktree's current branch (`0` for main worktree).
+    #[serde(default)]
+    pub ahead_of_main: usize,
+    /// Commits behind the main worktree's current branch (`0` for main worktree).
+    #[serde(default)]
+    pub behind_main: usize,
+    /// True when the worktree folder no longer exists on disk (prunable).
+    #[serde(default)]
+    pub is_missing: bool,
+    /// True when this linked worktree has no unmerged commits and no dirty files relative to main.
+    #[serde(default)]
+    pub is_merged: bool,
 }
 
 impl WorktreeInfo {
@@ -75,6 +90,65 @@ impl WorktreeInfo {
             None => folder.to_string(),
         }
     }
+
+    pub fn short_label(&self) -> String {
+        if let Some(b) = &self.branch {
+            b.clone()
+        } else if self.is_detached {
+            let short = &self.head[..self.head.len().min(7)];
+            if short.is_empty() {
+                "detached".to_string()
+            } else {
+                format!("detached@{short}")
+            }
+        } else {
+            self.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("worktree")
+                .to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorktreeMergeStrategy {
+    #[default]
+    Squash,
+    MergeCommit,
+    RebaseFastForward,
+}
+
+impl WorktreeMergeStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Squash => "Squash & Merge",
+            Self::MergeCommit => "Merge Commit",
+            Self::RebaseFastForward => "Rebase & FF",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Squash => "Combines all changes into one clean commit on the target branch.",
+            Self::MergeCommit => "Preserves branch commits and creates a merge commit.",
+            Self::RebaseFastForward => "Replays commits linearly onto the target branch.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeMergeOutcome {
+    Merged {
+        commit_hash: String,
+        cleaned_up: bool,
+        cleanup_warning: Option<String>,
+    },
+    Conflict {
+        conflicted_files: Vec<String>,
+        /// True if conflict occurred during rebase inside source worktree (already aborted).
+        rebased_aborted: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

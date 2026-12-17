@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use jetdiff_diff_engine::{DiffOptions, SideRow, compute_diff};
-use jetdiff_git_core::{ChangedFile, FileStatus, read_working_diff_contents};
+use jetdiff_git_core::{ChangedFile, FileStatus, read_working_diff_contents_against};
 use serde::{Deserialize, Serialize};
 
 const MAX_TOTAL_DIFF_BYTES: usize = 10_000;
@@ -146,6 +146,8 @@ pub struct CommitDiffTarget {
     pub repo_label: Option<String>,
     pub file: ChangedFile,
     pub selected_hunks: Option<HashSet<usize>>,
+    /// Base revision to diff against (`None` defaults to `"HEAD"`).
+    pub base_rev: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -469,7 +471,9 @@ pub fn build_commit_prompt(
             continue;
         }
 
-        let Ok(pair) = read_working_diff_contents(&target.repo_root, &target.file) else {
+        let base = target.base_rev.as_deref().unwrap_or("HEAD");
+        let Ok(pair) = read_working_diff_contents_against(&target.repo_root, base, &target.file)
+        else {
             file_stat_lines.push(format!("{tag} {display_path}"));
             continue;
         };
