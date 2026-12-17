@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use gpui::{
@@ -115,8 +115,14 @@ pub struct LogRenderProps<'a> {
     pub selected_date: DateRangePreset,
     pub query_input: &'a Entity<TextInput>,
     pub path_input: &'a Entity<TextInput>,
-    pub path_query: &'a str,
+    /// Active path/file filter currently applied to `git log` (committed filter).
+    pub path_filter: &'a str,
+    pub path_filter_is_dir: bool,
+    /// Live search text typed inside the `Paths` popover.
+    pub path_search_query: &'a str,
     pub top_level_dirs: &'a [String],
+    pub tracked_dirs: &'a [String],
+    pub tracked_files: &'a [String],
     pub open_filter_menu: Option<LogFilterMenu>,
     pub commits: &'a Arc<Vec<CommitEntry>>,
     pub loading: bool,
@@ -132,6 +138,97 @@ pub struct LogRenderProps<'a> {
     pub maximized_diff: bool,
     pub theme: JetBrainsDarkTheme,
     pub callbacks: LogCallbacks,
+}
+
+/// Extract all unique parent directory paths (sorted) from `git ls-files` tracked file paths.
+pub fn extract_tracked_dirs(files: &[String]) -> Vec<String> {
+    let mut dirs: BTreeSet<&str> = BTreeSet::new();
+    for f in files {
+        let mut idx = 0;
+        while let Some(rel) = f[idx..].find('/') {
+            let slash = idx + rel;
+            if slash > 0 {
+                dirs.insert(&f[..slash]);
+            }
+            idx = slash + 1;
+        }
+    }
+    dirs.into_iter().map(str::to_string).collect()
+}
+
+/// Filter folders (at any depth) and tracked repository files by case-insensitive tokens,
+/// prioritizing exact/prefix basename matches so users can jump straight to any folder or file's history.
+pub fn filter_repo_paths<'a>(
+    query: &str,
+    top_dirs: &'a [String],
+    all_dirs: &'a [String],
+    files: &'a [String],
+    limit: usize,
+) -> Vec<(&'a str, bool)> {
+    let trimmed = query.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return top_dirs
+            .iter()
+            .take(limit)
+            .map(|d| (d.as_str(), true))
+            .collect();
+    }
+
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let full_lower = trimmed.to_ascii_lowercase();
+
+    let mut scored: Vec<(u8, u8, usize, &'a str, bool)> = Vec::new();
+    let search_dirs = if all_dirs.is_empty() { top_dirs } else { all_dirs };
+    for d in search_dirs {
+        let dl = d.to_ascii_lowercase();
+        if !tokens.iter().all(|t| dl.contains(t.as_str())) {
+            continue;
+        }
+        let base_lower = dl.rsplit('/').next().unwrap_or(&dl);
+        let tier = if dl == full_lower || base_lower == full_lower {
+            0
+        } else if base_lower.starts_with(&full_lower) {
+            1
+        } else if tokens.iter().all(|t| base_lower.contains(t.as_str())) {
+            2
+        } else {
+            3
+        };
+        // Prefer directory slightly over file on identical tier & length (0 vs 1)
+        scored.push((tier, 0, d.len(), d.as_str(), true));
+    }
+    for f in files {
+        let fl = f.to_ascii_lowercase();
+        if !tokens.iter().all(|t| fl.contains(t.as_str())) {
+            continue;
+        }
+        let base_lower = fl.rsplit('/').next().unwrap_or(&fl);
+        let tier = if fl == full_lower || base_lower == full_lower {
+            0
+        } else if base_lower.starts_with(&full_lower) {
+            1
+        } else if tokens.iter().all(|t| base_lower.contains(t.as_str())) {
+            2
+        } else {
+            3
+        };
+        scored.push((tier, 1, f.len(), f.as_str(), false));
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.2.cmp(&b.2))
+            .then(a.1.cmp(&b.1))
+            .then(a.3.cmp(b.3))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, path, is_dir)| (path, is_dir))
+        .collect()
 }
 
 /// Paint one row of the topological Commit Graph using GPUI vector paths.
@@ -277,15 +374,21 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
     } else {
         format!("Date: {}", props.selected_date.short_label())
     };
-    let paths_chip_label = if props.path_query.trim().is_empty() {
+    let active_path = props.path_filter.trim();
+    let paths_chip_label = if active_path.is_empty() {
         "Paths".to_string()
     } else {
-        format!("Paths: {}", props.path_query.trim())
+        let base = active_path.rsplit('/').next().unwrap_or(active_path);
+        if props.path_filter_is_dir {
+            format!("Dir: {base}")
+        } else {
+            format!("File: {base}")
+        }
     };
     let any_filter_active = props.selected_branch.is_some()
         || !props.selected_authors.is_empty()
         || props.selected_date != DateRangePreset::All
-        || !props.path_query.trim().is_empty();
+        || !active_path.is_empty();
 
     let render_filter_chip = |id: &'static str,
                               label: String,
@@ -456,17 +559,35 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 Some(clear_cb)
             },
         ))
-        .child(render_filter_chip(
-            "log-chip-paths",
-            paths_chip_label,
-            !props.path_query.trim().is_empty(),
-            LogFilterMenu::Paths,
-            if props.path_query.trim().is_empty() {
-                None
-            } else {
-                Some(callbacks.on_clear_path.clone())
-            },
-        ));
+        .child({
+            let mut paths_chip = render_filter_chip(
+                "log-chip-paths",
+                paths_chip_label,
+                !active_path.is_empty(),
+                LogFilterMenu::Paths,
+                if active_path.is_empty() {
+                    None
+                } else {
+                    Some(callbacks.on_clear_path.clone())
+                },
+            );
+            if !active_path.is_empty() {
+                let full_tip = active_path.to_string();
+                let tip_title = if props.path_filter_is_dir {
+                    "Directory History"
+                } else {
+                    "File History (follows renames)"
+                };
+                paths_chip = paths_chip.tooltip(move |_, cx| {
+                    let p = full_tip.clone();
+                    cx.new(move |_| {
+                        crate::ui_helpers::GittyTooltip::with_detail(tip_title.to_string(), p)
+                    })
+                    .into()
+                });
+            }
+            paths_chip
+        });
 
     if any_filter_active {
         filter_bar = filter_bar.child(
@@ -496,15 +617,18 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 .py(px(5.0))
                 .flex()
                 .flex_col()
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-            for repo in props.sub_repos {
+            for (idx, repo) in props.sub_repos.iter().enumerate() {
                 let active = repo.rel_path == props.active_log_repo_rel;
                 let rel = repo.rel_path.clone();
                 let sel_cb = callbacks.on_select_log_repo.clone();
                 menu = menu.child(
                     div()
+                        .id(SharedString::from(format!("log-repo-item-{idx}")))
                         .h(px(28.0))
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .mx(px(4.0))
                         .rounded(px(5.0))
@@ -513,13 +637,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                         } else {
                             gpui::transparent_black()
                         })
-                        .hover(|s| {
-                            s.bg(if active {
-                                theme.list_selected
-                            } else {
-                                theme.list_hover
-                            })
-                        })
+                        .hover(|s| s.bg(theme.list_selected))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -570,6 +688,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(props.author_search_input.clone());
 
@@ -579,10 +698,12 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 let tcb = callbacks.on_toggle_author.clone();
                 menu = menu.child(
                     div()
+                        .id("log-user-me")
                         .h(px(26.0))
+                        .flex_shrink_0()
                         .px(px(6.0))
                         .rounded(px(4.0))
-                        .hover(|s| s.bg(theme.list_hover))
+                        .hover(|s| s.bg(theme.list_selected))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -629,10 +750,12 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 let tcb = callbacks.on_toggle_author.clone();
                 list_box = list_box.child(
                     div()
+                        .id(SharedString::from(format!("log-user-item-{shown}")))
                         .h(px(25.0))
+                        .flex_shrink_0()
                         .px(px(6.0))
                         .rounded(px(4.0))
-                        .hover(|s| s.bg(theme.list_hover))
+                        .hover(|s| s.bg(theme.list_selected))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -707,6 +830,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 .py(px(5.0))
                 .flex()
                 .flex_col()
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
             for preset in DateRangePreset::ALL_PRESETS {
@@ -716,6 +840,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                     div()
                         .id(SharedString::from(format!("log-date-{}", preset.short_label())))
                         .h(px(27.0))
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .mx(px(4.0))
                         .rounded(px(6.0))
@@ -724,13 +849,7 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                         } else {
                             gpui::transparent_black()
                         })
-                        .hover(|s| {
-                            s.bg(if active {
-                                theme.list_selected
-                            } else {
-                                theme.list_hover
-                            })
-                        })
+                        .hover(|s| s.bg(theme.list_selected))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -750,12 +869,21 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
             Some(menu.into_any_element())
         }
         Some(LogFilterMenu::Paths) => {
+            let search_q = props.path_search_query.trim();
+            let matches = filter_repo_paths(
+                search_q,
+                props.top_level_dirs,
+                props.tracked_dirs,
+                props.tracked_files,
+                40,
+            );
+
             let mut menu = div()
                 .id("log-popover-paths")
                 .absolute()
                 .top(px(40.0))
-                .left(px(if has_sub_repos { 485.0 } else { 410.0 }))
-                .w(px(255.0))
+                .left(px(if has_sub_repos { 460.0 } else { 385.0 }))
+                .w(px(360.0))
                 .bg(theme.surface_elevated)
                 .border_1()
                 .border_color(theme.border_strong)
@@ -765,51 +893,109 @@ pub fn render_log_view(props: LogRenderProps<'_>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(props.path_input.clone());
 
-            if !props.top_level_dirs.is_empty() {
-                let mut dirs_box = div()
-                    .id("log-paths-dirs")
-                    .max_h(px(200.0))
+            let hint_text = if search_q.is_empty() {
+                if props.tracked_files.is_empty() {
+                    "Folders".to_string()
+                } else {
+                    format!(
+                        "Folders · type to search {} folders & {} files",
+                        props.tracked_dirs.len(),
+                        props.tracked_files.len()
+                    )
+                }
+            } else if matches.is_empty() {
+                format!("No matches for \"{search_q}\" · Enter to filter raw path")
+            } else {
+                format!("{} matches · Enter to view history", matches.len())
+            };
+            menu = menu.child(
+                div()
+                    .px(px(6.0))
+                    .text_size(px(10.5))
+                    .text_color(theme.text_muted)
+                    .child(hint_text),
+            );
+
+            if !matches.is_empty() {
+                let mut results_box = div()
+                    .id("log-paths-results")
+                    .max_h(px(280.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(1.0));
-                for d in props.top_level_dirs {
-                    let active = props.path_query.trim() == d;
-                    let dir_name = d.clone();
+                for (idx, (path_str, is_dir)) in matches.into_iter().enumerate() {
+                    let active = active_path == path_str;
+                    let target_path = path_str.to_string();
+                    let tip_path = target_path.clone();
                     let pcb = callbacks.on_set_path_quick.clone();
-                    dirs_box = dirs_box.child(
-                        div()
-                            .h(px(25.0))
-                            .px(px(6.0))
-                            .rounded(px(4.0))
-                            .bg(if active {
-                                theme.list_selected
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme.list_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.5))
-                            .text_color(if active {
-                                theme.text_bright
-                            } else {
-                                theme.text_primary
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                pcb(dir_name.clone(), window, cx);
-                                cx.stop_propagation();
-                            })
-                            .child(folder_icon(true, &theme))
-                            .child(d.clone()),
-                    );
+                    let (dir_part, name_part) = match path_str.rsplit_once('/') {
+                        Some((d, f)) => (Some(d.to_string()), f.to_string()),
+                        None => (None, path_str.to_string()),
+                    };
+
+                    let mut row = div()
+                        .id(SharedString::from(format!("log-path-item-{idx}")))
+                        .h(px(26.0))
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .rounded(px(4.5))
+                        .bg(if active {
+                            theme.list_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.list_selected))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .tooltip(move |_, cx| {
+                            let p = tip_path.clone();
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(p, None))
+                                .into()
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            pcb(target_path.clone(), window, cx);
+                            cx.stop_propagation();
+                        })
+                        .child(if is_dir {
+                            folder_icon(true, &theme)
+                        } else {
+                            file_type_icon(path_str, &theme)
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.5))
+                                .text_color(if active {
+                                    theme.text_bright
+                                } else {
+                                    theme.text_primary
+                                })
+                                .whitespace_nowrap()
+                                .child(name_part),
+                        );
+                    if let Some(dp) = dir_part {
+                        row = row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(dp),
+                        );
+                    }
+                    results_box = results_box.child(row);
                 }
-                menu = menu.child(dirs_box);
+                menu = menu.child(results_box);
             }
             Some(menu.into_any_element())
         }
@@ -1493,5 +1679,42 @@ fn collect_flat_log_rows(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_repo_paths_supports_nested_dirs_and_files() {
+        let top_dirs = vec!["crates".to_string(), "docs".to_string()];
+        let files = vec![
+            "crates/app/src/app_view.rs".to_string(),
+            "crates/app/src/diff_pane.rs".to_string(),
+            "docs/app_view_notes.md".to_string(),
+            "Cargo.toml".to_string(),
+        ];
+        let all_dirs = extract_tracked_dirs(&files);
+        assert_eq!(
+            all_dirs,
+            vec!["crates", "crates/app", "crates/app/src", "docs"]
+        );
+
+        // Empty query returns top-level folders
+        let empty = filter_repo_paths("", &top_dirs, &all_dirs, &files, 10);
+        assert_eq!(empty, vec![("crates", true), ("docs", true)]);
+
+        // Searching a nested folder name ranks that folder first
+        let nested_dir = filter_repo_paths("src", &top_dirs, &all_dirs, &files, 10);
+        assert_eq!(nested_dir[0], ("crates/app/src", true));
+
+        // Exact filename ranks first
+        let exact = filter_repo_paths("app_view.rs", &top_dirs, &all_dirs, &files, 10);
+        assert_eq!(exact[0], ("crates/app/src/app_view.rs", false));
+
+        // Multi-token path + filename query matches cleanly
+        let multi = filter_repo_paths("app diff", &top_dirs, &all_dirs, &files, 10);
+        assert_eq!(multi, vec![("crates/app/src/diff_pane.rs", false)]);
     }
 }

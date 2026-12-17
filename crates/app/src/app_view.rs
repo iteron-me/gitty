@@ -20,7 +20,8 @@ use jetdiff_git_core::{
     collect_dir_keys, collect_node_paths, commit_partial, compute_group_check_state,
     create_and_checkout_branch, delete_file_from_repo, discover_repo_root, discover_sub_repos,
     fetch, file_patch_text, git_blame, git_log, last_commit_message, list_authors, list_branches,
-    list_stashes, list_top_level_dirs, list_worktrees, multi_commit_changed_files, pull, push,
+    list_stashes, list_top_level_dirs, list_tracked_files, list_worktrees,
+    multi_commit_changed_files, pull, push,
     read_commit_diff_contents, read_stash_file_contents, read_working_diff_contents, repo_info,
     revert_hunk_on_disk, rollback_file, stash_apply, stash_changed_files, stash_drop, stash_pop,
     stash_push, status, write_working_file_on_disk,
@@ -38,7 +39,8 @@ use crate::diff_pane::{
     side_by_side_display_row_for_line,
 };
 use crate::log_pane::{
-    DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, render_log_view,
+    DateRangePreset, LogCallbacks, LogFilterMenu, LogRenderProps, extract_tracked_dirs,
+    filter_repo_paths, render_log_view,
 };
 use crate::review::{
     ReviewAnchor, ReviewComment, ReviewDraft, ReviewStatus, detect_updated_comments_for_file,
@@ -403,9 +405,16 @@ pub struct JetDiffApp {
     log_author_input: Entity<TextInput>,
     log_selected_date: DateRangePreset,
     log_top_level_dirs: Vec<String>,
+    log_tracked_dirs: Vec<String>,
+    log_tracked_files: Vec<String>,
     log_open_filter_menu: Option<LogFilterMenu>,
     log_query_input: Entity<TextInput>,
     log_path_input: Entity<TextInput>,
+    /// Committed file/folder path filter applied to `git log` (supports `--follow` for files).
+    log_path_filter: String,
+    log_path_filter_is_dir: bool,
+    /// When filtering by a single file, auto-open & keep locked on that file's Diff across commits.
+    log_auto_open_history_file: bool,
     log_commits: Arc<Vec<CommitEntry>>,
     log_loading: bool,
     log_selected_indices: Vec<usize>,
@@ -479,7 +488,7 @@ impl JetDiffApp {
         let log_search_input = cx.new(|cx| TextInput::new("Find in diff…", false, cx));
         let log_author_input = cx.new(|cx| TextInput::new("Search users…", false, cx));
         let log_query_input = cx.new(|cx| TextInput::new("Text or hash…", false, cx));
-        let log_path_input = cx.new(|cx| TextInput::new("Filter by path…", false, cx));
+        let log_path_input = cx.new(|cx| TextInput::new("Search files or folders…", false, cx));
         let branch_filter_input = cx.new(|cx| TextInput::new("Filter branches…", false, cx));
         let branch_new_input = cx.new(|cx| TextInput::new("New branch name…", false, cx));
         let review_input = cx.new(|cx| {
@@ -585,18 +594,50 @@ impl JetDiffApp {
             },
         ));
 
-        for inp in [&log_query_input, &log_path_input] {
-            subscriptions.push(cx.subscribe_in(
-                inp,
-                window,
-                |this, _, event: &TextInputEvent, _window, cx| match event {
-                    TextInputEvent::Changed | TextInputEvent::Submit => {
-                        this.load_log_async(cx);
+        subscriptions.push(cx.subscribe_in(
+            &log_query_input,
+            window,
+            |this, _, event: &TextInputEvent, _window, cx| match event {
+                TextInputEvent::Changed | TextInputEvent::Submit => {
+                    this.load_log_async(cx);
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &log_path_input,
+            window,
+            |this, inp, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => {
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    let typed = inp.read(cx).text().trim().to_string();
+                    if typed.is_empty() {
+                        this.apply_log_path_filter(String::new(), cx);
+                    } else {
+                        let chosen = filter_repo_paths(
+                            &typed,
+                            &this.log_top_level_dirs,
+                            &this.log_tracked_dirs,
+                            &this.log_tracked_files,
+                            1,
+                        )
+                        .first()
+                        .map(|(p, _)| (*p).to_string())
+                        .unwrap_or(typed);
+                        this.apply_log_path_filter(chosen, cx);
                     }
-                    _ => {}
-                },
-            ));
-        }
+                    window.focus(&this.focus_handle, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.log_open_filter_menu = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &branch_filter_input,
@@ -767,9 +808,14 @@ impl JetDiffApp {
             log_author_input,
             log_selected_date: DateRangePreset::All,
             log_top_level_dirs: Vec::new(),
+            log_tracked_dirs: Vec::new(),
+            log_tracked_files: Vec::new(),
             log_open_filter_menu: None,
             log_query_input,
             log_path_input,
+            log_path_filter: String::new(),
+            log_path_filter_is_dir: false,
+            log_auto_open_history_file: false,
             log_commits: Arc::new(Vec::new()),
             log_loading: false,
             log_selected_indices: Vec::new(),
@@ -1041,6 +1087,12 @@ impl JetDiffApp {
                 app.log_selected_authors.clear();
                 app.log_selected_date = DateRangePreset::All;
                 app.log_open_filter_menu = None;
+                app.log_path_filter.clear();
+                app.log_path_filter_is_dir = false;
+                app.log_auto_open_history_file = false;
+                app.log_tracked_dirs.clear();
+                app.log_tracked_files.clear();
+                app.log_path_input.update(cx, |i, cx| i.clear(cx));
                 app.log_last_clicked_idx = None;
                 app.log_multi_files.clear();
                 app.selected_file_path = None;
@@ -1403,7 +1455,7 @@ impl JetDiffApp {
                         .map(|r| r.root.clone())
                         .unwrap_or_else(|| root.clone());
 
-                    let (sub_results, branches, top_dirs) = std::thread::scope(|s| {
+                    let (sub_results, branches, top_dirs, tracked_files) = std::thread::scope(|s| {
                         let sub_handles: Vec<_> = sub_repos
                             .iter()
                             .map(|sr| {
@@ -1441,6 +1493,7 @@ impl JetDiffApp {
                             })
                         });
                         let h_dirs = s.spawn(|| list_top_level_dirs(&log_root));
+                        let h_tracked = s.spawn(|| list_tracked_files(&log_root));
 
                         let sub_res: Vec<_> = sub_handles
                             .into_iter()
@@ -1453,7 +1506,8 @@ impl JetDiffApp {
                             tags: Vec::new(),
                         });
                         let dirs = h_dirs.join().unwrap_or_default();
-                        (sub_res, br, dirs)
+                        let tracked = h_tracked.join().unwrap_or_default();
+                        (sub_res, br, dirs, tracked)
                     });
 
                     let mut sub_files_map: HashMap<String, Vec<ChangedFile>> = HashMap::new();
@@ -1473,6 +1527,7 @@ impl JetDiffApp {
                         all_stashes,
                         branches,
                         top_dirs,
+                        tracked_files,
                         log_root,
                     ))
                 })
@@ -1492,6 +1547,7 @@ impl JetDiffApp {
                         all_stashes,
                         branches,
                         top_dirs,
+                        tracked_files,
                         log_root,
                     )) => {
                         app.repo_info = Some(info);
@@ -1499,6 +1555,8 @@ impl JetDiffApp {
                         app.worktrees = worktrees;
                         app.branches = branches;
                         app.log_top_level_dirs = top_dirs;
+                        app.log_tracked_dirs = extract_tracked_dirs(&tracked_files);
+                        app.log_tracked_files = tracked_files;
                         if need_authors {
                             app.load_log_authors_async(log_root, cx);
                         }
@@ -4046,6 +4104,15 @@ impl JetDiffApp {
     // ─── Log View Async Methods ──────────────────────────────────────────────
 
     fn switch_log_repo(&mut self, rel: String, cx: &mut Context<Self>) {
+        self.switch_log_repo_with_path(rel, None, cx);
+    }
+
+    fn switch_log_repo_with_path(
+        &mut self,
+        rel: String,
+        initial_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.log_repo_rel = rel;
         self.log_selected_branch = None;
         self.log_selected_authors.clear();
@@ -4054,7 +4121,22 @@ impl JetDiffApp {
         self.log_selected_file = None;
         self.log_diff_loaded = None;
         self.log_open_filter_menu = None;
+        self.log_tracked_dirs.clear();
+        self.log_tracked_files.clear();
         self.log_path_input.update(cx, |i, cx| i.clear(cx));
+        if let Some(p) = initial_path {
+            let trimmed = p.trim().trim_end_matches('/').to_string();
+            let is_dir = self
+                .active_log_repo_root()
+                .is_some_and(|r| r.join(&trimmed).is_dir());
+            self.log_path_filter_is_dir = is_dir;
+            self.log_auto_open_history_file = !trimmed.is_empty() && !is_dir;
+            self.log_path_filter = trimmed;
+        } else {
+            self.log_path_filter.clear();
+            self.log_path_filter_is_dir = false;
+            self.log_auto_open_history_file = false;
+        }
 
         let Some(log_root) = self.active_log_repo_root() else {
             return;
@@ -4071,7 +4153,8 @@ impl JetDiffApp {
                     });
                     let (authors, git_me) = list_authors(&log_root);
                     let top_dirs = list_top_level_dirs(&log_root);
-                    (branches, authors, git_me, top_dirs)
+                    let tracked_files = list_tracked_files(&log_root);
+                    (branches, authors, git_me, top_dirs, tracked_files)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -4079,11 +4162,35 @@ impl JetDiffApp {
                 app.log_authors = meta.1;
                 app.log_git_me = meta.2;
                 app.log_top_level_dirs = meta.3;
+                app.log_tracked_dirs = extract_tracked_dirs(&meta.4);
+                app.log_tracked_files = meta.4;
                 app.load_log_async(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn apply_log_path_filter(&mut self, path: String, cx: &mut Context<Self>) {
+        let trimmed = path.trim().trim_end_matches('/').to_string();
+        let is_dir = !trimmed.is_empty()
+            && (self
+                .active_log_repo_root()
+                .is_some_and(|r| r.join(&trimmed).is_dir())
+                || self.log_tracked_dirs.binary_search(&trimmed).is_ok());
+        self.log_path_filter = trimmed.clone();
+        self.log_path_filter_is_dir = is_dir;
+        self.log_auto_open_history_file = !trimmed.is_empty() && !is_dir;
+        self.log_open_filter_menu = None;
+        self.log_path_input.update(cx, |i, cx| i.clear(cx));
+        self.log_selected_indices.clear();
+        self.log_last_clicked_idx = None;
+        if is_dir || trimmed.is_empty() {
+            self.log_selected_file = None;
+            self.log_diff_loaded = None;
+        }
+        self.load_log_async(cx);
+        cx.notify();
     }
 
     fn load_log_async(&mut self, cx: &mut Context<Self>) {
@@ -4100,7 +4207,7 @@ impl JetDiffApp {
             authors: self.log_selected_authors.iter().cloned().collect(),
             since: self.log_selected_date.git_since().map(str::to_string),
             query: self.log_query_input.read(cx).text().to_string(),
-            path: self.log_path_input.read(cx).text().to_string(),
+            path: self.log_path_filter.clone(),
             limit: 400,
         };
 
@@ -4210,9 +4317,14 @@ impl JetDiffApp {
                     app.log_commit_tree = build_file_tree(&files, true);
                     app.log_commit_files = files;
                     app.log_multi_files = multi_files;
-                    if app.log_selected_indices.len() >= 2 || app.log_diff_loaded.is_some() {
-                        if let Some(first) = app.log_commit_files.first().cloned() {
-                            app.select_log_file(first, cx);
+                    if app.log_auto_open_history_file
+                        || app.log_selected_indices.len() >= 2
+                        || app.log_diff_loaded.is_some()
+                    {
+                        if let Some(target) =
+                            pick_history_target_file(&app.log_commit_files, &app.log_path_filter)
+                        {
+                            app.select_log_file(target, cx);
                         } else {
                             app.log_selected_file = None;
                             app.log_diff_loaded = None;
@@ -4480,6 +4592,9 @@ impl JetDiffApp {
         self.log_selected_date = DateRangePreset::All;
         self.log_query_input.update(cx, |i, cx| i.clear(cx));
         self.log_path_input.update(cx, |i, cx| i.clear(cx));
+        self.log_path_filter.clear();
+        self.log_path_filter_is_dir = false;
+        self.log_auto_open_history_file = false;
         self.log_author_input.update(cx, |i, cx| i.clear(cx));
         self.pending_jump_commit_hash = Some(hash.clone());
 
@@ -4507,19 +4622,28 @@ impl JetDiffApp {
         rel_path: String,
         cx: &mut Context<Self>,
     ) {
+        let trimmed = rel_path.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
         self.active_view = ActiveView::Log;
         self.log_diff_maximized = false;
         self.log_open_filter_menu = None;
         self.log_selected_branch = None;
         self.log_selected_authors.clear();
         self.log_selected_date = DateRangePreset::All;
+        self.log_selected_indices.clear();
+        self.log_last_clicked_idx = None;
         self.log_query_input.update(cx, |i, cx| i.clear(cx));
-        self.log_path_input
-            .update(cx, |i, cx| i.set_text(rel_path, cx));
+        self.log_path_input.update(cx, |i, cx| i.clear(cx));
+        self.log_author_input.update(cx, |i, cx| i.clear(cx));
 
         if self.log_repo_rel != repo_rel {
-            self.switch_log_repo(repo_rel, cx);
+            self.switch_log_repo_with_path(repo_rel, Some(trimmed), cx);
         } else {
+            self.log_path_filter = trimmed;
+            self.log_path_filter_is_dir = false;
+            self.log_auto_open_history_file = true;
             self.load_log_async(cx);
         }
         cx.notify();
@@ -8381,6 +8505,16 @@ impl JetDiffApp {
                 }
             }),
             on_toggle_blame: None,
+            on_show_file_history: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        if let Some((repo_rel, _, file)) = this.selected_stash_file.clone() {
+                            this.show_file_history_in_log(repo_rel, file.path, cx);
+                        }
+                    });
+                }
+            })),
             on_click_blame_commit: None,
             on_toggle_search: Arc::new(|_, _| {}),
             on_toggle_maximize: Arc::new({
@@ -8569,6 +8703,17 @@ impl JetDiffApp {
                 let e = entity.clone();
                 move |_, cx| {
                     e.update(cx, |this, cx| this.toggle_blame(cx));
+                }
+            })),
+            on_show_file_history: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        if let Some((_, file_key, file)) = this.selected_file_and_repo() {
+                            let (repo_rel, _) = split_file_key(&file_key);
+                            this.show_file_history_in_log(repo_rel.to_string(), file.path, cx);
+                        }
+                    });
                 }
             })),
             on_click_blame_commit: Some(Arc::new({
@@ -8993,6 +9138,17 @@ impl JetDiffApp {
                         e.update(cx, |this, cx| this.toggle_blame(cx));
                     }
                 })),
+                on_show_file_history: Some(Arc::new({
+                    let e = entity.clone();
+                    move |_, cx| {
+                        e.update(cx, |this, cx| {
+                            if let Some(file) = this.log_selected_file.clone() {
+                                let repo_rel = this.log_repo_rel.clone();
+                                this.show_file_history_in_log(repo_rel, file.path, cx);
+                            }
+                        });
+                    }
+                })),
                 on_click_blame_commit: Some(Arc::new({
                     let e = entity.clone();
                     move |hash, _, cx| {
@@ -9098,6 +9254,7 @@ impl JetDiffApp {
                             this.log_selected_file = None;
                             this.log_diff_loaded = None;
                             this.log_diff_maximized = false;
+                            this.log_auto_open_history_file = false;
                             cx.notify();
                         });
                     }
@@ -9252,10 +9409,7 @@ impl JetDiffApp {
                 let e = entity.clone();
                 move |path, _, cx| {
                     e.update(cx, |this, cx| {
-                        this.log_path_input.update(cx, |i, cx| i.set_text(path, cx));
-                        this.log_open_filter_menu = None;
-                        this.load_log_async(cx);
-                        cx.notify();
+                        this.apply_log_path_filter(path, cx);
                     });
                 }
             }),
@@ -9263,10 +9417,7 @@ impl JetDiffApp {
                 let e = entity.clone();
                 move |_, cx| {
                     e.update(cx, |this, cx| {
-                        this.log_path_input.update(cx, |i, cx| i.clear(cx));
-                        this.log_open_filter_menu = None;
-                        this.load_log_async(cx);
-                        cx.notify();
+                        this.apply_log_path_filter(String::new(), cx);
                     });
                 }
             }),
@@ -9281,6 +9432,7 @@ impl JetDiffApp {
                                 window.focus(&fh, cx);
                             }
                             Some(LogFilterMenu::Paths) => {
+                                this.log_path_input.update(cx, |i, cx| i.clear(cx));
                                 let fh = this.log_path_input.focus_handle(cx);
                                 window.focus(&fh, cx);
                             }
@@ -9298,6 +9450,11 @@ impl JetDiffApp {
                         this.log_selected_authors.clear();
                         this.log_selected_date = DateRangePreset::All;
                         this.log_open_filter_menu = None;
+                        this.log_path_filter.clear();
+                        this.log_path_filter_is_dir = false;
+                        this.log_auto_open_history_file = false;
+                        this.log_selected_indices.clear();
+                        this.log_last_clicked_idx = None;
                         this.log_author_input.update(cx, |i, cx| i.clear(cx));
                         this.log_query_input.update(cx, |i, cx| i.clear(cx));
                         this.log_path_input.update(cx, |i, cx| i.clear(cx));
@@ -9390,8 +9547,12 @@ impl JetDiffApp {
             selected_date: self.log_selected_date,
             query_input: &self.log_query_input,
             path_input: &self.log_path_input,
-            path_query: &path_query,
+            path_filter: &self.log_path_filter,
+            path_filter_is_dir: self.log_path_filter_is_dir,
+            path_search_query: &path_query,
             top_level_dirs: &self.log_top_level_dirs,
+            tracked_dirs: &self.log_tracked_dirs,
+            tracked_files: &self.log_tracked_files,
             open_filter_menu: self.log_open_filter_menu,
             commits: &self.log_commits,
             loading: self.log_loading,
@@ -9630,6 +9791,7 @@ impl JetDiffApp {
             .shadow_lg()
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(items);
 
@@ -9945,6 +10107,7 @@ impl JetDiffApp {
             .shadow_lg()
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -10226,6 +10389,7 @@ impl JetDiffApp {
             .shadow_lg()
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
@@ -10488,7 +10652,7 @@ impl JetDiffApp {
                 .child(
                     menu_item(
                         "ctx-file-history",
-                        icons::GIT_GRAPH,
+                        icons::HISTORY,
                         "Show File History".to_string(),
                         None,
                         None,
@@ -11717,6 +11881,7 @@ impl JetDiffApp {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -12495,9 +12660,65 @@ pub fn normalize_optional_initial_path(raw: Option<PathBuf>) -> Option<PathBuf> 
     Some(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
+fn pick_history_target_file(files: &[ChangedFile], path_filter: &str) -> Option<ChangedFile> {
+    let trimmed = path_filter.trim();
+    if trimmed.is_empty() {
+        return files.first().cloned();
+    }
+    if let Some(exact) = files.iter().find(|f| f.path == trimmed) {
+        return Some(exact.clone());
+    }
+    if let Some(renamed) = files
+        .iter()
+        .find(|f| f.old_path.as_deref() == Some(trimmed))
+    {
+        return Some(renamed.clone());
+    }
+    let target_base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if let Some(by_base) = files
+        .iter()
+        .find(|f| f.path.rsplit('/').next().unwrap_or(&f.path) == target_base)
+    {
+        return Some(by_base.clone());
+    }
+    files.first().cloned()
+}
+
 #[cfg(test)]
 mod cli_install_tests {
     use super::*;
+
+    #[test]
+    fn pick_history_target_matches_exact_rename_and_basename() {
+        let mk = |path: &str, old: Option<&str>| ChangedFile {
+            path: path.to_string(),
+            old_path: old.map(str::to_string),
+            status: FileStatus::Modified,
+        };
+        let files = vec![
+            mk("README.md", None),
+            mk("crates/app/src/app_view.rs", None),
+            mk("crates/app/src/new_diff.rs", Some("crates/app/src/diff.rs")),
+        ];
+        assert_eq!(
+            pick_history_target_file(&files, "crates/app/src/app_view.rs")
+                .unwrap()
+                .path,
+            "crates/app/src/app_view.rs"
+        );
+        assert_eq!(
+            pick_history_target_file(&files, "crates/app/src/diff.rs")
+                .unwrap()
+                .path,
+            "crates/app/src/new_diff.rs"
+        );
+        assert_eq!(
+            pick_history_target_file(&files, "old_dir/app_view.rs")
+                .unwrap()
+                .path,
+            "crates/app/src/app_view.rs"
+        );
+    }
 
     #[test]
     fn detects_missing_dangling_and_valid_cli_symlinks() {

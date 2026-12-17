@@ -472,6 +472,7 @@ pub struct DiffCallbacks {
     pub on_toggle_fold: UiCallback,
     pub on_toggle_ignore_ws: UiCallback,
     pub on_toggle_blame: Option<UiCallback>,
+    pub on_show_file_history: Option<UiCallback>,
     pub on_click_blame_commit: Option<BlameClickCallback>,
     pub on_toggle_search: UiCallback,
     pub on_toggle_maximize: UiCallback,
@@ -917,6 +918,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
     let on_fold = callbacks.on_toggle_fold.clone();
     let on_ws = callbacks.on_toggle_ignore_ws.clone();
     let on_blame = callbacks.on_toggle_blame.clone();
+    let on_file_history = callbacks.on_show_file_history.clone();
     let on_search = callbacks.on_toggle_search.clone();
     let on_max = callbacks.on_toggle_maximize.clone();
 
@@ -1254,6 +1256,25 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 &theme,
             )
             .on_mouse_down(MouseButton::Left, move |_, window, cx| blame_cb(window, cx)),
+        );
+    }
+
+    if let Some(history_cb) = on_file_history
+        && props.loaded.is_some()
+    {
+        right_controls = right_controls.child(
+            icon_button(
+                format!("{pfx}-file-history"),
+                icons::HISTORY,
+                false,
+                "Show File History",
+                None,
+                &theme,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                history_cb(window, cx);
+                cx.stop_propagation();
+            }),
         );
     }
 

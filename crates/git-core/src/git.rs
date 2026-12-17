@@ -1026,9 +1026,18 @@ pub fn git_log(repo_root: &Path, filter: &LogFilter) -> Result<Vec<CommitEntry>>
         args.push("HEAD".into());
     }
 
+    let trimmed_path = filter.path.trim();
+    if !trimmed_path.is_empty()
+        && !trimmed_path.contains('*')
+        && !trimmed_path.contains('?')
+        && !repo_root.join(trimmed_path).is_dir()
+    {
+        args.push("--follow".into());
+    }
+
     args.push("--".into());
-    if !filter.path.trim().is_empty() {
-        args.push(filter.path.trim().to_string());
+    if !trimmed_path.is_empty() {
+        args.push(trimmed_path.to_string());
     }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1424,6 +1433,20 @@ pub fn list_top_level_dirs(repo_root: &Path) -> Vec<String> {
     }
     dirs.sort();
     dirs
+}
+
+/// List all tracked files in the repository (`git ls-files -z`), preserving Unicode filenames.
+pub fn list_tracked_files(repo_root: &Path) -> Vec<String> {
+    let Ok(raw) = run_git_string(repo_root, &["ls-files", "-z"], true) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    files
 }
 
 // ─── Quick File Actions (Add to Git, Delete, Copy Patch) ─────────────────────
@@ -2216,5 +2239,40 @@ fn three() { println!(\"3-NEW\"); }
 
         checkout_branch(root, &default_branch).unwrap();
         assert_eq!(repo_info(root).unwrap().branch, default_branch);
+    }
+
+    #[test]
+    fn test_single_file_history_follows_renames_and_lists_tracked_files() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/old_name.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "add old_name"], false).unwrap();
+
+        fs::rename(root.join("src/old_name.rs"), root.join("src/new_name.rs")).unwrap();
+        fs::write(
+            root.join("src/new_name.rs"),
+            "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n",
+        )
+        .unwrap();
+        run_git_string(root, &["add", "-A"], false).unwrap();
+        run_git_string(root, &["commit", "-m", "rename to new_name"], false).unwrap();
+
+        let tracked = list_tracked_files(root);
+        assert_eq!(tracked, vec!["src/new_name.rs".to_string()]);
+
+        let commits = git_log(
+            root,
+            &LogFilter {
+                path: "src/new_name.rs".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].subject, "rename to new_name");
+        assert_eq!(commits[1].subject, "add old_name");
     }
 }
