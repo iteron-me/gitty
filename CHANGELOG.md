@@ -2,6 +2,18 @@
 
 All notable changes to **Gitty** are documented in this file.
 
+## [v0.0.7]
+
+- **AI Commit Message Generator**:
+  - Added one-click **`✦ AI`** split trigger in the Commit Box to generate commit messages directly from currently checked files and partial hunk selections, referencing recent repository commit style while skipping lockfiles and binary noise.
+  - Added a configurable **AI Commit Settings** modal supporting **`Auto`** (with automatic fallback across detected backends and subprocess timeouts), local CLIs (**Claude**, **Codex**, **Gemini**), and **Custom OpenAI-Compatible API** (with one-click **OpenAI**, **DeepSeek**, and **Ollama** presets) plus `Auto / 中文 / EN` language options.
+- **Overhauled Commit Box & Text Input**:
+  - Rebuilt `TextInput` on GPUI's native `TextLayout` for accurate glyph-level clicking and drag-selection across wrapped lines, explicit `\n` newlines, and mixed CJK/ASCII text.
+  - Added window-level drag-selection with smooth edge auto-scroll, crisp GPU vector caret rendering, vertical `↑`/`↓` cursor navigation preserving target column, line-aware `Home`/`End`/`⌘←`/`⌘→`/`⌘⌫`/triple-click shortcuts, and caret-anchored IME positioning.
+- **Diff Navigation & UI Polish**:
+  - Fixed Diff hunk/file stepping (`↓` / `F7`, `← X/N files →`) to strictly follow the left sidebar's visual tree order and guard rapid clicks during async Diff loads.
+  - Restored the native arrow cursor across Commit, Stash, and Log sidebar/list rows.
+
 ## [v0.0.6]
 
 - **Single-File & Directory History**:
