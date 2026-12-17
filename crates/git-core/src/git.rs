@@ -813,9 +813,17 @@ fn read_git_path_text(repo_root: &Path, name: &str) -> Option<String> {
 }
 
 /// Returns true when `repo_root` has an active merge/rebase/cherry-pick/revert or unmerged conflict.
+/// Git considers a rebase active only while `.git/rebase-merge` or `.git/rebase-apply` exists;
+/// a leftover standalone `.git/REBASE_HEAD` file does NOT indicate an active rebase (matches Git's `wt-status.c`).
+fn is_rebase_in_progress(repo_root: &Path) -> bool {
+    git_path_exists(repo_root, "rebase-merge") || git_path_exists(repo_root, "rebase-apply")
+}
+
+/// Returns `true` if the repository currently has an in-progress merge, rebase, cherry-pick,
+/// revert, or any unmerged index conflict entries.
 pub fn is_merge_in_progress(repo_root: &Path) -> bool {
     if git_path_exists(repo_root, "MERGE_HEAD")
-        || git_path_exists(repo_root, "REBASE_HEAD")
+        || is_rebase_in_progress(repo_root)
         || git_path_exists(repo_root, "CHERRY_PICK_HEAD")
         || git_path_exists(repo_root, "REVERT_HEAD")
     {
@@ -840,8 +848,12 @@ fn detect_incoming_merge_label(repo_root: &Path) -> String {
             }
         }
     }
-    // 2. Try describing MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD
+    // 2. Try describing MERGE_HEAD / REBASE_HEAD (only when rebase is active) / CHERRY_PICK_HEAD / REVERT_HEAD
+    let rebase_active = is_rebase_in_progress(repo_root);
     for head_ref in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if head_ref == "REBASE_HEAD" && !rebase_active {
+            continue;
+        }
         if git_path_exists(repo_root, head_ref) {
             if let Ok(name) = run_git_string(
                 repo_root,
@@ -953,7 +965,7 @@ pub fn resolve_conflict_side(repo_root: &Path, rel_path: &str, use_ours: bool) -
 pub fn abort_merge(repo_root: &Path) -> Result<()> {
     if git_path_exists(repo_root, "MERGE_HEAD") {
         run_git_string(repo_root, &["merge", "--abort"], false)?;
-    } else if git_path_exists(repo_root, "REBASE_HEAD") {
+    } else if is_rebase_in_progress(repo_root) {
         run_git_string(repo_root, &["rebase", "--abort"], false)?;
     } else if git_path_exists(repo_root, "CHERRY_PICK_HEAD") {
         run_git_string(repo_root, &["cherry-pick", "--abort"], false)?;
@@ -2399,7 +2411,7 @@ pub fn rebase_head_onto(repo_root: &Path, onto_ref: &str) -> Result<GitOpOutcome
         return Ok(GitOpOutcome::Clean);
     }
     let conflicts = unmerged_conflict_files(repo_root);
-    if !conflicts.is_empty() || git_path_exists(repo_root, "REBASE_HEAD") {
+    if !conflicts.is_empty() || is_rebase_in_progress(repo_root) {
         return Ok(GitOpOutcome::Conflicts(conflicts));
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -4704,5 +4716,32 @@ fn three() { println!(\"3-NEW\"); }
                 "expected target_branch '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_stale_rebase_head_does_not_report_merge_in_progress() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run_git_string(root, &["add", "."], false).unwrap();
+        run_git_string(root, &["commit", "-m", "init"], false).unwrap();
+
+        let head_oid = run_git_string(root, &["rev-parse", "HEAD"], true)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Simulate a stale `.git/REBASE_HEAD` left behind without `rebase-merge/` or `rebase-apply/`.
+        fs::write(root.join(".git").join("REBASE_HEAD"), format!("{head_oid}\n")).unwrap();
+        assert!(
+            !is_merge_in_progress(root),
+            "stale REBASE_HEAD without rebase-merge/rebase-apply must not report merge in progress"
+        );
+
+        // When `.git/rebase-merge` exists, rebase IS genuinely in progress.
+        fs::create_dir_all(root.join(".git").join("rebase-merge")).unwrap();
+        assert!(is_merge_in_progress(root));
+        fs::remove_dir_all(root.join(".git").join("rebase-merge")).unwrap();
+        assert!(!is_merge_in_progress(root));
     }
 }
