@@ -5,10 +5,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, Entity, FocusHandle, FontStyle, FontWeight, Image,
-    ImageFormat, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathBuilder,
-    Pixels, Point, ScrollEvent, SharedString, StyledText, TextRun, UniformListScrollHandle, Window,
-    canvas, div, fill, img, point, prelude::*, px, size, svg, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, CursorStyle, Entity, FocusHandle, FontStyle,
+    FontWeight, Image, ImageFormat, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
+    StyledText, TextRun, UniformListScrollHandle, Window, canvas, div, fill, img, point,
+    prelude::*, px, size, svg, uniform_list,
 };
 use jetdiff_diff_engine::{
     CellKind, DiffCell, DiffHunk, FileDiff, HunkKind, SideRow, UnifiedLineKind, UnifiedRow,
@@ -37,6 +38,66 @@ pub struct SearchHit {
     pub range: Range<usize>,
 }
 
+/// Fast deterministic 128-bit content fingerprint `(old_len, old_h1, new_len, new_h1, old_h2, new_h2)`
+/// used to safely short-circuit unchanged diff/highlight reloads without stale-cache risk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentFingerprint {
+    old_len: usize,
+    old_h1: u64,
+    old_h2: u64,
+    new_len: usize,
+    new_h1: u64,
+    new_h2: u64,
+}
+
+impl ContentFingerprint {
+    pub fn compute(old_text: &str, new_text: &str) -> Self {
+        let (old_h1, old_h2) = dual_fnv_hash(old_text.as_bytes());
+        let (new_h1, new_h2) = dual_fnv_hash(new_text.as_bytes());
+        Self {
+            old_len: old_text.len(),
+            old_h1,
+            old_h2,
+            new_len: new_text.len(),
+            new_h1,
+            new_h2,
+        }
+    }
+}
+
+fn dual_fnv_hash(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b).wrapping_add(0x9e37_79b9);
+    }
+    (h1, h2)
+}
+
+fn estimate_max_line_display_cols(old_text: &str, new_text: &str) -> usize {
+    let measure = |text: &str| {
+        text.lines()
+            .map(|line| {
+                line.chars()
+                    .map(|ch| {
+                        if ch == '\t' {
+                            4
+                        } else if ch.is_ascii() {
+                            1
+                        } else {
+                            2
+                        }
+                    })
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    measure(old_text).max(measure(new_text))
+}
+
 /// Immutable snapshot of a loaded file diff + background tree-sitter syntax highlights
 /// (or decoded raster images for Side-by-Side image comparison).
 #[derive(Clone)]
@@ -50,6 +111,8 @@ pub struct LoadedDiff {
     pub new_image: Option<Arc<Image>>,
     pub old_image_dims: Option<(u32, u32)>,
     pub new_image_dims: Option<(u32, u32)>,
+    pub max_line_cols: usize,
+    pub content_fingerprint: ContentFingerprint,
 }
 
 impl LoadedDiff {
@@ -60,6 +123,12 @@ impl LoadedDiff {
         right_highlights: Arc<FileHighlights>,
     ) -> Self {
         let hunks_arc = Arc::new(diff.hunks.clone());
+        let max_line_cols = if pair.is_binary {
+            0
+        } else {
+            estimate_max_line_display_cols(&pair.old_text, &pair.new_text)
+        };
+        let content_fingerprint = ContentFingerprint::compute(&pair.old_text, &pair.new_text);
         let img_fmt = image_format_for_path(&pair.path);
         let old_image_dims = pair.old_image_bytes.as_deref().and_then(sniff_image_dims);
         let new_image_dims = pair.new_image_bytes.as_deref().and_then(sniff_image_dims);
@@ -83,6 +152,8 @@ impl LoadedDiff {
             new_image,
             old_image_dims,
             new_image_dims,
+            max_line_cols,
+            content_fingerprint,
         }
     }
 
@@ -93,6 +164,12 @@ impl LoadedDiff {
     pub fn update_diff(&mut self, new_diff: Arc<FileDiff>) {
         self.hunks_arc = Arc::new(new_diff.hunks.clone());
         self.diff = new_diff;
+        if !self.pair.is_binary {
+            self.max_line_cols =
+                estimate_max_line_display_cols(&self.pair.old_text, &self.pair.new_text);
+            self.content_fingerprint =
+                ContentFingerprint::compute(&self.pair.old_text, &self.pair.new_text);
+        }
     }
 }
 
@@ -264,10 +341,15 @@ impl PaneRect {
 pub struct DiffPaneLayoutCache {
     left_rect: Rc<Cell<PaneRect>>,
     right_rect: Rc<Cell<PaneRect>>,
+    unified_rect: Rc<Cell<PaneRect>>,
+    h_scroll_x: Rc<Cell<f32>>,
     right_plan: Rc<RefCell<Option<Arc<InlineDisplayPlan>>>>,
 }
 
 impl DiffPaneLayoutCache {
+    pub fn reset_h_scroll(&self) {
+        self.h_scroll_x.set(0.0);
+    }
     /// Compute the left-pane split ratio `[0.20, 0.80]` from a window X coordinate
     /// when dragging either the left or right vertical divider line of the center gutter.
     pub fn compute_split_ratio(&self, edge: SplitDragEdge, window_x: Pixels) -> Option<f32> {
@@ -405,6 +487,7 @@ impl DiffPaneLayoutCache {
                 rect.x,
                 is_right,
                 blame_enabled,
+                self.h_scroll_x.get(),
                 window_pos.x,
             )
         };
@@ -500,6 +583,7 @@ pub struct DiffCallbacks {
     pub on_open_external: Option<UiCallback>,
     pub on_quick_look: Option<UiCallback>,
     pub on_reveal_in_finder: Option<UiCallback>,
+    pub on_copy_path: Option<BlameClickCallback>,
 }
 
 pub struct DiffRenderProps<'a> {
@@ -1089,13 +1173,32 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
             None => (None, path.clone()),
         };
 
+        let path_copy = path.clone();
+        let copy_path_cb = callbacks.on_copy_path.clone();
         let mut crumb = div()
+            .id(SharedString::from(format!("{pfx}-header-copy-path")))
+            .px(px(4.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .hover(|s| s.bg(theme.list_hover))
+            .cursor_pointer()
             .flex()
             .items_center()
             .min_w_0()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(12.0));
+            .text_size(px(12.0))
+            .tooltip(|_, cx| {
+                cx.new(|_| crate::ui_helpers::GittyTooltip::new("Click to copy file path", None))
+                    .into()
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                if let Some(cb) = &copy_path_cb {
+                    cb(path_copy.clone(), window, cx);
+                }
+                cx.stop_propagation();
+            });
 
         if let Some(d) = dir_part {
             crumb = crumb.child(div().text_color(theme.text_muted).child(d));
@@ -1564,6 +1667,7 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 props.blame_loading,
                 props.blame_lines.cloned(),
                 props.search_query,
+                props.search_hits,
                 props.search_hits.get(props.active_search_idx),
                 props.review.as_ref(),
                 theme,
@@ -1585,9 +1689,11 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
                 line_height,
                 props.active_hunk,
                 props.unified_scroll,
+                props.layout_cache,
                 props.blame_enabled,
                 props.blame_lines.cloned(),
                 props.search_query,
+                props.search_hits,
                 props.search_hits.get(props.active_search_idx),
                 props.review.as_ref(),
                 theme,
@@ -1685,6 +1791,7 @@ fn render_jetbrains_dual_pane(
     blame_loading: bool,
     blame_lines: Option<Arc<Vec<BlameLine>>>,
     search_query: &str,
+    search_hits: &[SearchHit],
     active_search_hit: Option<&SearchHit>,
     review: Option<&DiffReviewProps<'_>>,
     theme: JetBrainsDarkTheme,
@@ -1834,11 +1941,13 @@ fn render_jetbrains_dual_pane(
     let left_md = on_code_mouse_down.clone();
     let left_ctx = on_code_context_menu.clone();
     let left_rect_row = layout_cache.left_rect.clone();
+    let h_scroll_cell_l = layout_cache.h_scroll_x.clone();
     let id_prefix_left = id_prefix.to_string();
     let left_list = uniform_list(
         SharedString::from(format!("{id_prefix}-sbs-left")),
         left_count,
         move |range, _window, _cx| {
+            let h_scroll_x = h_scroll_cell_l.get();
             range
                 .map(|row_idx| {
                     let row = &diff_left.left_rows[row_idx];
@@ -1854,10 +1963,12 @@ fn render_jetbrains_dual_pane(
                         &left_hl,
                         font_size,
                         line_height,
+                        h_scroll_x,
                         active_hunk,
                         None,
                         left_selection,
                         &left_rect_row,
+                        &h_scroll_cell_l,
                         false,
                         false,
                         None,
@@ -1897,6 +2008,10 @@ fn render_jetbrains_dual_pane(
     let diff_for_left_sync = diff.clone();
     let plan_for_left_sync = right_plan.clone();
     let left_rect_paint = layout_cache.left_rect.clone();
+    let left_rect_scroll = layout_cache.left_rect.clone();
+    let right_rect_scroll_l = layout_cache.right_rect.clone();
+    let h_scroll_left_ev = layout_cache.h_scroll_x.clone();
+    let max_line_cols = loaded.max_line_cols;
     let left_bounds_tracker = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), _window, _cx| {
@@ -1912,7 +2027,13 @@ fn render_jetbrains_dual_pane(
         .min_w_0()
         .h_full()
         .bg(theme.editor_bg)
-        .on_scroll(move |_ev: &ScrollEvent, window, _cx| {
+        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
+            let pane_w = left_rect_scroll
+                .get()
+                .width
+                .min(right_rect_scroll_l.get().width.max(200.0));
+            let max_h = max_h_scroll_px(max_line_cols, font_size, pane_w, metrics::LINE_NUMBER_WIDTH + 18.0);
+            apply_h_scroll_event(ev, line_height, &h_scroll_left_ev, max_h);
             sync_opposite_scroll(
                 &ls_for_left,
                 &rs_for_left,
@@ -1934,6 +2055,7 @@ fn render_jetbrains_dual_pane(
     let right_md = on_code_mouse_down;
     let right_ctx = on_code_context_menu;
     let right_rect_row = layout_cache.right_rect.clone();
+    let h_scroll_cell_r = layout_cache.h_scroll_x.clone();
     let id_prefix_right = id_prefix.to_string();
     let right_blame_lines = blame_lines;
     let right_blame_bounds = blame_time_bounds(right_blame_lines.as_deref().map(Vec::as_slice));
@@ -1944,6 +2066,7 @@ fn render_jetbrains_dual_pane(
         SharedString::from(format!("{id_prefix}-sbs-right")),
         right_display_count,
         move |range, _window, _cx| {
+            let h_scroll_x = h_scroll_cell_r.get();
             range
                 .map(|disp_idx| match right_plan_list.items[disp_idx] {
                     DisplayRowItem::Spacer => div()
@@ -1969,10 +2092,12 @@ fn render_jetbrains_dual_pane(
                             &right_hl,
                             font_size,
                             line_height,
+                            h_scroll_x,
                             active_hunk,
                             right_caret,
                             right_selection,
                             &right_rect_row,
+                            &h_scroll_cell_r,
                             blame_enabled,
                             blame_loading,
                             right_blame_lines.as_deref().map(Vec::as_slice),
@@ -2012,7 +2137,22 @@ fn render_jetbrains_dual_pane(
     let rs_for_right = right_scroll.clone();
     let diff_for_right_sync = diff.clone();
     let plan_for_right_sync = right_plan.clone();
-    let right_rect_paint = layout_cache.right_rect;
+    let right_rect_paint = layout_cache.right_rect.clone();
+    let right_rect_scroll = layout_cache.right_rect.clone();
+    let h_scroll_right_ev = layout_cache.h_scroll_x.clone();
+    let h_scroll_now = layout_cache.h_scroll_x.get();
+    let right_inset = metrics::LINE_NUMBER_WIDTH
+        + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
+        + 18.0;
+    let right_max_h_now = max_h_scroll_px(
+        max_line_cols,
+        font_size,
+        layout_cache.right_rect.get().width.max(240.0),
+        right_inset,
+    );
+    if h_scroll_now > right_max_h_now && right_max_h_now >= 0.0 {
+        layout_cache.h_scroll_x.set(right_max_h_now);
+    }
     let right_bounds_tracker = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, cx| {
@@ -2032,7 +2172,14 @@ fn render_jetbrains_dual_pane(
         .h_full()
         .overflow_hidden()
         .bg(theme.editor_bg)
-        .on_scroll(move |_ev: &ScrollEvent, window, _cx| {
+        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
+            let max_h = max_h_scroll_px(
+                max_line_cols,
+                font_size,
+                right_rect_scroll.get().width.max(240.0),
+                right_inset,
+            );
+            apply_h_scroll_event(ev, line_height, &h_scroll_right_ev, max_h);
             sync_opposite_scroll(
                 &rs_for_right,
                 &ls_for_right,
@@ -2045,6 +2192,15 @@ fn render_jetbrains_dual_pane(
         })
         .child(right_bounds_tracker)
         .child(right_list);
+
+    if let Some(h_bar) = render_h_scroll_indicator(
+        layout_cache.h_scroll_x.get(),
+        right_max_h_now,
+        right_inset,
+        &theme,
+    ) {
+        right_pane = right_pane.child(h_bar);
+    }
 
     // Mount inline review comment cards & active composer into the reserved ViewZone gaps
     let right_y_now = read_scroll_y(right_scroll);
@@ -2359,6 +2515,19 @@ fn render_jetbrains_dual_pane(
         ));
     }
 
+    let overview_gutter = render_sbs_overview_gutter(
+        id_prefix,
+        &loaded.hunks_arc,
+        &right_plan,
+        search_hits,
+        right_display_count,
+        line_height,
+        left_scroll,
+        right_scroll,
+        &diff,
+        &theme,
+    );
+
     container
         .child(
             div()
@@ -2369,11 +2538,13 @@ fn render_jetbrains_dual_pane(
                 .overflow_hidden()
                 .child(left_pane)
                 .child(center_gutter)
-                .child(right_pane),
+                .child(right_pane)
+                .child(overview_gutter),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn col_for_window_x(
     window: &Window,
     line_text: &str,
@@ -2381,6 +2552,7 @@ fn col_for_window_x(
     pane_origin_x: f32,
     is_right: bool,
     blame_enabled: bool,
+    h_scroll_x: f32,
     window_x: Pixels,
 ) -> usize {
     if line_text.is_empty() {
@@ -2396,7 +2568,7 @@ fn col_for_window_x(
         10.0
     };
     let text_origin_x = pane_origin_x + left_inset;
-    let local_x = (f32::from(window_x) - text_origin_x).max(0.0);
+    let local_x = (f32::from(window_x) - text_origin_x + h_scroll_x.max(0.0)).max(0.0);
     let run = TextRun {
         len: line_text.len(),
         font: code_font(FontWeight::NORMAL, FontStyle::Normal),
@@ -2593,10 +2765,12 @@ fn render_side_row(
     highlights: &FileHighlights,
     font_size: f32,
     line_height: f32,
+    h_scroll_x: f32,
     active_hunk: Option<usize>,
     caret: Option<TextPos>,
     selection: Option<(TextPos, TextPos)>,
     pane_rect: &Rc<Cell<PaneRect>>,
+    h_scroll_cell: &Rc<Cell<f32>>,
     blame_enabled: bool,
     blame_loading: bool,
     blame_lines: Option<&[BlameLine]>,
@@ -2682,6 +2856,7 @@ fn render_side_row(
                 highlights,
                 font_size,
                 line_height,
+                h_scroll_x,
                 is_active,
                 caret_col,
                 line_sel.as_ref(),
@@ -2699,6 +2874,7 @@ fn render_side_row(
                 el = el.cursor(CursorStyle::IBeam);
                 if let Some(md_cb) = on_mouse_down.cloned() {
                     let rect_cell = pane_rect.clone();
+                    let h_cell = h_scroll_cell.clone();
                     let line_txt = cell.text.clone();
                     el = el.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                         let col = col_for_window_x(
@@ -2708,6 +2884,7 @@ fn render_side_row(
                             rect_cell.get().x,
                             is_right,
                             blame_enabled,
+                            h_cell.get(),
                             ev.position.x,
                         );
                         md_cb(
@@ -2757,6 +2934,7 @@ fn render_code_cell(
     highlights: &FileHighlights,
     font_size: f32,
     line_height: f32,
+    h_scroll_x: f32,
     is_active_hunk: bool,
     caret_col: Option<usize>,
     line_sel: Option<&crate::code_editor::LineSelection>,
@@ -2834,6 +3012,12 @@ fn render_code_cell(
         .text_size(px(font_size))
         .line_height(px(line_height));
 
+    let mut shifted = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .ml(px(-h_scroll_x.max(0.0)));
+
     if !cell.text.is_empty() {
         let runs = build_code_runs(
             &cell.text,
@@ -2845,22 +3029,25 @@ fn render_code_cell(
             sel_range,
             theme,
         );
-        code_box = code_box.child(StyledText::new(cell.text.clone()).with_runs(runs));
+        shifted = shifted.child(StyledText::new(cell.text.clone()).with_runs(runs));
     }
 
     if extends_eol {
-        code_box = code_box.child(
+        shifted = shifted.child(
             div()
-                .h_full()
+                .h(px(line_height))
                 .w(px(if cell.text.is_empty() { 10.0 } else { 8.0 }))
                 .flex_shrink_0()
                 .bg(theme.code_selection_bg),
         );
     }
 
+    code_box = code_box.child(shifted);
+
     if let Some(col) = caret_col {
         let line_txt = cell.text.clone();
         let caret_color = theme.code_caret;
+        let h_shift = h_scroll_x.max(0.0);
         let caret_canvas = canvas(
             move |_bounds, _window, _cx| (),
             move |bounds, (), window, _cx| {
@@ -2884,14 +3071,16 @@ fn render_code_cell(
                     );
                     shaped.x_for_index(c)
                 };
-                let caret_bounds = Bounds::new(
-                    point(
-                        bounds.origin.x + px(code_pl) + caret_x,
-                        bounds.origin.y + px(2.0),
-                    ),
-                    size(px(1.8), (bounds.size.height - px(4.0)).max(px(12.0))),
-                );
-                window.paint_quad(fill(caret_bounds, caret_color));
+                let draw_x = bounds.origin.x + px(code_pl) + caret_x - px(h_shift);
+                if draw_x + px(2.0) >= bounds.origin.x
+                    && draw_x <= bounds.origin.x + bounds.size.width
+                {
+                    let caret_bounds = Bounds::new(
+                        point(draw_x, bounds.origin.y + px(2.0)),
+                        size(px(1.8), (bounds.size.height - px(4.0)).max(px(12.0))),
+                    );
+                    window.paint_quad(fill(caret_bounds, caret_color));
+                }
             },
         )
         .absolute()
@@ -3013,9 +3202,11 @@ fn render_unified_list(
     line_height: f32,
     active_hunk: Option<usize>,
     scroll_handle: &UniformListScrollHandle,
+    layout_cache: DiffPaneLayoutCache,
     blame_enabled: bool,
     blame_lines: Option<Arc<Vec<BlameLine>>>,
     search_query: &str,
+    search_hits: &[SearchHit],
     active_search_hit: Option<&SearchHit>,
     review: Option<&DiffReviewProps<'_>>,
     theme: JetBrainsDarkTheme,
@@ -3046,8 +3237,10 @@ fn render_unified_list(
     let on_line_comment = review.map(|r| r.on_start_line_comment.clone());
     let plan_list = plan.clone();
 
+    let h_scroll_unified_list = layout_cache.h_scroll_x.clone();
     let list_id = SharedString::from(format!("{id_prefix}-unified-list"));
     let list = uniform_list(list_id, display_count, move |range, _window, _cx| {
+        let h_scroll_x = h_scroll_unified_list.get();
         range
             .map(|disp_idx| match plan_list.items[disp_idx] {
                 DisplayRowItem::Spacer => div()
@@ -3279,7 +3472,12 @@ fn render_unified_list(
                                     .pr(px(8.0))
                                     .text_size(px(font_size))
                                     .line_height(px(line_height))
-                                    .child(StyledText::new(text.clone()).with_runs(runs)),
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .ml(px(-h_scroll_x.max(0.0)))
+                                            .child(StyledText::new(text.clone()).with_runs(runs)),
+                                    ),
                             );
 
                         let urow = if let (Some(ln), Some(ctx_cb)) =
@@ -3308,16 +3506,58 @@ fn render_unified_list(
     .size_full();
 
     let scroll_y_now = read_scroll_y(scroll_handle);
+    let unified_rect_paint = layout_cache.unified_rect.clone();
+    let unified_rect_scroll = layout_cache.unified_rect.clone();
+    let h_scroll_unified_ev = layout_cache.h_scroll_x.clone();
+    let unified_inset = metrics::LINE_NUMBER_WIDTH * 2.0
+        + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
+        + 26.0;
+    let max_line_cols = loaded.max_line_cols;
+    let unified_max_h_now = max_h_scroll_px(
+        max_line_cols,
+        font_size,
+        layout_cache.unified_rect.get().width.max(320.0),
+        unified_inset,
+    );
+    if layout_cache.h_scroll_x.get() > unified_max_h_now {
+        layout_cache.h_scroll_x.set(unified_max_h_now);
+    }
+    let unified_bounds_tracker = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), _window, _cx| {
+            unified_rect_paint.set(PaneRect::from_bounds(bounds));
+        },
+    )
+    .absolute()
+    .inset_0();
     let mut list_wrap = div()
         .relative()
         .flex_1()
         .min_h_0()
-        .w_full()
+        .min_w_0()
+        .h_full()
         .overflow_hidden()
-        .on_scroll(|_ev: &ScrollEvent, window, _cx| {
+        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
+            let max_h = max_h_scroll_px(
+                max_line_cols,
+                font_size,
+                unified_rect_scroll.get().width.max(320.0),
+                unified_inset,
+            );
+            apply_h_scroll_event(ev, line_height, &h_scroll_unified_ev, max_h);
             window.refresh();
         })
+        .child(unified_bounds_tracker)
         .child(list);
+
+    if let Some(h_bar) = render_h_scroll_indicator(
+        layout_cache.h_scroll_x.get(),
+        unified_max_h_now,
+        unified_inset,
+        &theme,
+    ) {
+        list_wrap = list_wrap.child(h_bar);
+    }
 
     if let Some(rev) = review {
         let sh_card = scroll_handle.clone();
@@ -3359,7 +3599,375 @@ fn render_unified_list(
             &theme,
         ));
     }
-    container.child(list_wrap).into_any_element()
+    let overview_gutter = render_unified_overview_gutter(
+        id_prefix,
+        &loaded.hunks_arc,
+        &plan,
+        search_hits,
+        display_count,
+        line_height,
+        scroll_handle,
+        &theme,
+    );
+
+    container
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .overflow_hidden()
+                .child(list_wrap)
+                .child(overview_gutter),
+        )
+        .into_any_element()
+}
+
+const OVERVIEW_GUTTER_WIDTH: f32 = 10.0;
+
+fn max_h_scroll_px(max_line_cols: usize, font_size: f32, pane_width: f32, left_inset: f32) -> f32 {
+    if max_line_cols == 0 {
+        return 0.0;
+    }
+    let est_content_w = max_line_cols as f32 * font_size * 0.62 + 48.0;
+    let avail_w = (pane_width - left_inset).max(120.0);
+    (est_content_w - avail_w).max(0.0)
+}
+
+fn apply_h_scroll_delta(cur: f32, raw_dx: f32, max_h: f32) -> f32 {
+    if max_h <= 0.0 {
+        return 0.0;
+    }
+    (cur - raw_dx).clamp(0.0, max_h)
+}
+
+fn apply_h_scroll_event(
+    ev: &ScrollEvent,
+    line_height: f32,
+    h_scroll: &Cell<f32>,
+    max_h: f32,
+) -> bool {
+    let delta = ev.delta.pixel_delta(px(line_height));
+    let dx: f32 = delta.x.into();
+    let dy: f32 = delta.y.into();
+    let raw_dx = if ev.modifiers.shift && dx.abs() < 0.01 {
+        dy
+    } else {
+        dx
+    };
+    if raw_dx.abs() <= 0.01 {
+        return false;
+    }
+    let cur = h_scroll.get();
+    let next = apply_h_scroll_delta(cur, raw_dx, max_h);
+    if (next - cur).abs() > 0.1 {
+        h_scroll.set(next);
+        true
+    } else {
+        false
+    }
+}
+
+fn render_h_scroll_indicator(
+    h_scroll_x: f32,
+    max_h: f32,
+    left_inset: f32,
+    theme: &JetBrainsDarkTheme,
+) -> Option<AnyElement> {
+    if max_h <= 4.0 || h_scroll_x <= 0.5 {
+        return None;
+    }
+    let ratio = (h_scroll_x / max_h).clamp(0.0, 1.0);
+    let thumb_color = theme.text_muted.opacity(0.45);
+    Some(
+        canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds, (), window, _cx| {
+                let track_w = (f32::from(bounds.size.width) - left_inset - 8.0).max(40.0);
+                let thumb_w = (track_w * (track_w / (track_w + max_h))).clamp(28.0, track_w);
+                let travel = (track_w - thumb_w).max(0.0);
+                let x = f32::from(bounds.origin.x) + left_inset + ratio * travel;
+                let y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 5.0;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), px(y)), size(px(thumb_w), px(3.0))),
+                    thumb_color,
+                ));
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
+fn overview_ratio_to_scroll_y(
+    click_y: f32,
+    track_top: f32,
+    track_h: f32,
+    total_rows: usize,
+    line_height: f32,
+    max_scroll_y: f32,
+) -> f32 {
+    if track_h <= 1.0 || total_rows == 0 || max_scroll_y <= 0.0 {
+        return 0.0;
+    }
+    let ratio = ((click_y - track_top) / track_h).clamp(0.0, 1.0);
+    let total_content_h = total_rows as f32 * line_height;
+    let target_center = ratio * total_content_h;
+    let target_top = (target_center - track_h * 0.5).clamp(0.0, max_scroll_y);
+    -target_top
+}
+
+#[derive(Clone, Copy)]
+struct OverviewTick {
+    start_row: f32,
+    end_row: f32,
+    color: gpui::Hsla,
+}
+
+type OverviewJumpCallback = Rc<dyn Fn(f32, &mut Window)>;
+
+#[allow(clippy::too_many_arguments)]
+fn render_sbs_overview_gutter(
+    id_prefix: &str,
+    hunks: &[DiffHunk],
+    right_plan: &Arc<InlineDisplayPlan>,
+    search_hits: &[SearchHit],
+    total_rows: usize,
+    line_height: f32,
+    left_scroll: &UniformListScrollHandle,
+    right_scroll: &UniformListScrollHandle,
+    diff: &Arc<FileDiff>,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let mut ticks = Vec::with_capacity(hunks.len() + search_hits.len().min(128));
+    for h in hunks {
+        let color = match h.kind {
+            HunkKind::Added => theme.diff_added_gutter,
+            HunkKind::Deleted => theme.diff_deleted_gutter,
+            HunkKind::Modified => theme.diff_modified_gutter,
+        };
+        let start_row = right_plan.map_orig_boundary_to_display(h.right_side_rows.start);
+        let end_row = if h.right_side_rows.end > h.right_side_rows.start {
+            right_plan.map_orig_boundary_to_display(h.right_side_rows.end - 1) + 1.0
+        } else {
+            start_row + 1.0
+        };
+        ticks.push(OverviewTick {
+            start_row,
+            end_row,
+            color,
+        });
+    }
+    for hit in search_hits.iter().take(128) {
+        let r = if hit.is_right {
+            right_plan.map_orig_boundary_to_display(hit.row_index)
+        } else {
+            hit.row_index as f32
+        };
+        ticks.push(OverviewTick {
+            start_row: r,
+            end_row: r + 1.0,
+            color: theme.search_match_bg,
+        });
+    }
+
+    let ls = left_scroll.clone();
+    let rs = right_scroll.clone();
+    let d = diff.clone();
+    let p = right_plan.clone();
+    let on_jump: OverviewJumpCallback = Rc::new(move |next_y: f32, window: &mut Window| {
+        set_scroll_y(&rs, next_y);
+        sync_opposite_scroll(&rs, &ls, &d, &p, line_height, false);
+        window.refresh();
+    });
+
+    render_overview_strip(
+        SharedString::from(format!("{id_prefix}-sbs-overview")),
+        ticks,
+        total_rows,
+        line_height,
+        right_scroll,
+        on_jump,
+        theme,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_unified_overview_gutter(
+    id_prefix: &str,
+    hunks: &[DiffHunk],
+    plan: &Arc<InlineDisplayPlan>,
+    search_hits: &[SearchHit],
+    total_rows: usize,
+    line_height: f32,
+    scroll_handle: &UniformListScrollHandle,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let mut ticks = Vec::with_capacity(hunks.len() + search_hits.len().min(128));
+    for h in hunks {
+        let color = match h.kind {
+            HunkKind::Added => theme.diff_added_gutter,
+            HunkKind::Deleted => theme.diff_deleted_gutter,
+            HunkKind::Modified => theme.diff_modified_gutter,
+        };
+        let span = (h.old_lines.len() + h.new_lines.len()).max(1);
+        let start_row = plan.map_orig_boundary_to_display(h.unified_row_start);
+        let end_row = plan.map_orig_boundary_to_display(h.unified_row_start + span - 1) + 1.0;
+        ticks.push(OverviewTick {
+            start_row,
+            end_row,
+            color,
+        });
+    }
+    for hit in search_hits.iter().take(128) {
+        let r = plan.map_orig_boundary_to_display(hit.row_index);
+        ticks.push(OverviewTick {
+            start_row: r,
+            end_row: r + 1.0,
+            color: theme.search_match_bg,
+        });
+    }
+
+    let sh = scroll_handle.clone();
+    let on_jump: OverviewJumpCallback = Rc::new(move |next_y: f32, window: &mut Window| {
+        set_scroll_y(&sh, next_y);
+        window.refresh();
+    });
+
+    render_overview_strip(
+        SharedString::from(format!("{id_prefix}-uni-overview")),
+        ticks,
+        total_rows,
+        line_height,
+        scroll_handle,
+        on_jump,
+        theme,
+    )
+}
+
+fn render_overview_strip(
+    id: SharedString,
+    ticks: Vec<OverviewTick>,
+    total_rows: usize,
+    line_height: f32,
+    scroll_handle: &UniformListScrollHandle,
+    on_jump: OverviewJumpCallback,
+    theme: &JetBrainsDarkTheme,
+) -> AnyElement {
+    let track_rect = Rc::new(Cell::new(PaneRect::default()));
+    let dragging = Rc::new(Cell::new(false));
+    let track_paint = track_rect.clone();
+    let sh_paint = scroll_handle.clone();
+    let thumb_color = theme.text_muted.opacity(0.28);
+
+    let overview_canvas = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            track_paint.set(PaneRect::from_bounds(bounds));
+            let h = f32::from(bounds.size.height);
+            let w = f32::from(bounds.size.width);
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            if h <= 4.0 || total_rows == 0 {
+                return;
+            }
+            let total_f = total_rows as f32;
+
+            // 1. Paint subtle viewport thumb when content overflows vertically
+            let max_y = read_max_scroll_y(&sh_paint).max(0.0);
+            if max_y > 1.0 {
+                let content_h = (total_f * line_height).max(h);
+                let visible_frac = (h / content_h).clamp(0.0, 1.0);
+                let thumb_h = (h * visible_frac).clamp(20.0, h);
+                let scroll_frac = (-read_scroll_y(&sh_paint) / max_y).clamp(0.0, 1.0);
+                let thumb_y = oy + scroll_frac * (h - thumb_h);
+                window.paint_quad(fill(
+                    Bounds::new(point(px(ox + 1.0), px(thumb_y)), size(px((w - 2.0).max(2.0)), px(thumb_h))),
+                    thumb_color,
+                ));
+            }
+
+            // 2. Paint crisp hunk & search ticks
+            let tick_w = (w - 3.0).max(3.0);
+            let tick_x = ox + (w - tick_w) * 0.5;
+            for tick in &ticks {
+                let y0 = oy + (tick.start_row / total_f).clamp(0.0, 1.0) * h;
+                let y1 = oy + (tick.end_row / total_f).clamp(0.0, 1.0) * h;
+                let th = (y1 - y0).max(2.5).min(h - (y0 - oy));
+                if th > 0.0 {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(tick_x), px(y0)), size(px(tick_w), px(th))),
+                        tick.color.opacity(0.85),
+                    ));
+                }
+            }
+        },
+    )
+    .size_full();
+
+    let tr_down = track_rect.clone();
+    let dr_down = dragging.clone();
+    let sh_down = scroll_handle.clone();
+    let jump_down = on_jump.clone();
+
+    let tr_move = track_rect;
+    let dr_move = dragging.clone();
+    let sh_move = scroll_handle.clone();
+    let jump_move = on_jump;
+
+    let dr_up = dragging;
+
+    div()
+        .id(id)
+        .w(px(OVERVIEW_GUTTER_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.editor_bg)
+        .border_l_1()
+        .border_color(theme.border.opacity(0.55))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            dr_down.set(true);
+            let r = tr_down.get();
+            let max_y = read_max_scroll_y(&sh_down).max(0.0);
+            let next_y = overview_ratio_to_scroll_y(
+                f32::from(ev.position.y),
+                r.y,
+                r.height,
+                total_rows,
+                line_height,
+                max_y,
+            );
+            jump_down(next_y, window);
+            cx.stop_propagation();
+        })
+        .on_mouse_move(move |ev: &MouseMoveEvent, window, _cx| {
+            if !dr_move.get() {
+                return;
+            }
+            if !ev.dragging() {
+                dr_move.set(false);
+                return;
+            }
+            let r = tr_move.get();
+            let max_y = read_max_scroll_y(&sh_move).max(0.0);
+            let next_y = overview_ratio_to_scroll_y(
+                f32::from(ev.position.y),
+                r.y,
+                r.height,
+                total_rows,
+                line_height,
+                max_y,
+            );
+            jump_move(next_y, window);
+        })
+        .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _window, _cx| {
+            dr_up.set(false);
+        })
+        .child(overview_canvas)
+        .into_any_element()
 }
 
 fn render_file_level_review_strip(
@@ -4549,5 +5157,28 @@ mod tests {
                 .abs()
                 < 1e-4
         );
+    }
+
+    #[test]
+    fn horizontal_scroll_overview_and_content_fingerprint_helpers() {
+        // Horizontal scroll clamps cleanly within [0, max_h]
+        let max_h = max_h_scroll_px(240, 13.0, 500.0, 60.0);
+        assert!(max_h > 500.0);
+        assert_eq!(apply_h_scroll_delta(0.0, -120.0, max_h), 120.0);
+        assert_eq!(apply_h_scroll_delta(120.0, 500.0, max_h), 0.0);
+        assert_eq!(apply_h_scroll_delta(max_h - 10.0, -100.0, max_h), max_h);
+
+        // Overview gutter ratio maps top/middle/bottom cleanly
+        assert_eq!(overview_ratio_to_scroll_y(100.0, 100.0, 500.0, 200, 20.0, 3500.0), 0.0);
+        assert_eq!(overview_ratio_to_scroll_y(600.0, 100.0, 500.0, 200, 20.0, 3500.0), -3500.0);
+        let mid = overview_ratio_to_scroll_y(350.0, 100.0, 500.0, 200, 20.0, 3500.0);
+        assert!((mid + 1750.0).abs() < 1.0);
+
+        // ContentFingerprint distinguishes even single-byte edits deterministically
+        let a = ContentFingerprint::compute("fn main() {}\n", "fn main() { 1 }\n");
+        let b = ContentFingerprint::compute("fn main() {}\n", "fn main() { 1 }\n");
+        let c = ContentFingerprint::compute("fn main() {}\n", "fn main() { 2 }\n");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

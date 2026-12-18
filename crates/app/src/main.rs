@@ -33,6 +33,7 @@ use jetdiff_theme::register_embedded_fonts;
 use crate::app_view::{
     ActiveView, AddReviewComment, CloseWindow, EscapeAction, ExecuteCommit, FocusCommitMessage,
     JetDiffApp, JumpToSource, LaunchOptions, NewWindow, NextDiff, OpenPushModal, OpenRepository,
+    ToggleShortcutsHelp,
     PrevDiff,
     QuitApp, RedoAction, RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry,
     SwitchToCommit, SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction,
@@ -159,6 +160,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-s", SaveInlineEdits, None),
         KeyBinding::new("cmd-z", UndoAction, None),
         KeyBinding::new("cmd-shift-z", RedoAction, None),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelp, None),
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
@@ -193,6 +195,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-z", UndoAction, None),
         KeyBinding::new("ctrl-shift-z", RedoAction, None),
         KeyBinding::new("ctrl-y", RedoAction, None),
+        KeyBinding::new("ctrl-/", ToggleShortcutsHelp, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
     ]);

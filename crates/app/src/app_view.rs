@@ -52,8 +52,8 @@ use crate::code_editor::{
     word_range_at,
 };
 use crate::diff_pane::{
-    DiffCallbacks, DiffPaneLayoutCache, DiffRenderProps, DiffReviewProps, DiffViewMode, LoadedDiff,
-    SearchHit, SplitDragEdge, compute_search_hits, render_diff_pane,
+    ContentFingerprint, DiffCallbacks, DiffPaneLayoutCache, DiffRenderProps, DiffReviewProps,
+    DiffViewMode, LoadedDiff, SearchHit, SplitDragEdge, compute_search_hits, render_diff_pane,
     side_by_side_display_row_for_line,
 };
 use crate::external_editor::{
@@ -112,6 +112,7 @@ actions!(
         UndoAction,
         RedoAction,
         JumpToSource,
+        ToggleShortcutsHelp,
         QuitApp,
         CloseWindow,
         MinimizeWindow,
@@ -283,6 +284,31 @@ struct ReleaseNotesModalState {
     scroll_handle: ScrollHandle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UiPreferences {
+    code_font_size: f32,
+    sidebar_width: f32,
+    diff_mode: DiffViewMode,
+    fold_unchanged: bool,
+    ignore_whitespace: bool,
+    tree_view_mode: bool,
+    diff_split_ratio: f32,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            code_font_size: metrics::DEFAULT_CODE_FONT_SIZE,
+            sidebar_width: metrics::DEFAULT_SIDEBAR_WIDTH,
+            diff_mode: DiffViewMode::SideBySide,
+            fold_unchanged: false,
+            ignore_whitespace: false,
+            tree_view_mode: true,
+            diff_split_ratio: 0.5,
+        }
+    }
+}
+
 struct GittyConfig {
     exists: bool,
     theme_pref: ThemePreference,
@@ -290,6 +316,7 @@ struct GittyConfig {
     window_geometry: SavedWindowGeometry,
     last_seen_version: Option<String>,
     preferred_editor: ExternalEditorId,
+    ui_prefs: UiPreferences,
 }
 
 #[derive(Debug, Clone)]
@@ -362,10 +389,18 @@ enum ChangesScope {
     Snapshot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SnapshotOrigin {
     CopiedNotes,
     ManualPin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedReviewSnapshot {
+    time_label: String,
+    origin: SnapshotOrigin,
+    branch: String,
+    repo_trees: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -606,6 +641,10 @@ pub struct JetDiffApp {
 
     // Commit Box State
     commit_input: Entity<TextInput>,
+    commit_drafts: HashMap<PathBuf, String>,
+    recent_commit_messages: Vec<String>,
+    commit_history_open: bool,
+    shortcuts_modal_open: bool,
     amend_checked: bool,
     committing: bool,
     committing_push: bool,
@@ -627,6 +666,7 @@ pub struct JetDiffApp {
 
     // Commit Diff State
     diff_loaded: Option<LoadedDiff>,
+    diff_loaded_opts: Option<(DiffOptions, HashSet<usize>)>,
     diff_loading: bool,
     diff_mode: DiffViewMode,
     fold_unchanged: bool,
@@ -802,6 +842,11 @@ impl JetDiffApp {
         let saved_recent_repos = saved_cfg.recent_repos;
         let saved_window_geometry = saved_cfg.window_geometry;
         let saved_preferred_editor = saved_cfg.preferred_editor;
+        let saved_ui_prefs = if opts.persist_window_geometry {
+            saved_cfg.ui_prefs
+        } else {
+            UiPreferences::default()
+        };
         let mut last_seen_version = saved_cfg.last_seen_version.clone();
         let mut release_notes_modal: Option<ReleaseNotesModalState> = None;
         let mut should_persist_version = false;
@@ -858,6 +903,7 @@ impl JetDiffApp {
                 saved_window_geometry,
                 last_seen_version.as_deref(),
                 saved_preferred_editor,
+                saved_ui_prefs,
             );
         }
         let initial_is_dark = theme_pref.resolve_is_dark(window.appearance());
@@ -968,11 +1014,11 @@ impl JetDiffApp {
             &commit_input,
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => this.save_active_commit_draft(cx),
                 TextInputEvent::Submit => this.trigger_commit(false, window, cx),
                 TextInputEvent::Escape => {
                     window.focus(&this.focus_handle, cx);
                 }
-                _ => {}
             },
         ));
 
@@ -1224,7 +1270,7 @@ impl JetDiffApp {
             changed_files: Vec::new(),
             changes_tree: Vec::new(),
             unversioned_tree: Vec::new(),
-            tree_view_mode: true,
+            tree_view_mode: saved_ui_prefs.tree_view_mode,
             collapsed_dirs: HashSet::new(),
             changes_group_collapsed: false,
             unversioned_group_collapsed: false,
@@ -1232,7 +1278,7 @@ impl JetDiffApp {
             partial_hunk_selections: HashMap::new(),
             selected_file_path: None,
             selected_file_keys: HashSet::new(),
-            sidebar_width: metrics::DEFAULT_SIDEBAR_WIDTH,
+            sidebar_width: saved_ui_prefs.sidebar_width,
             dragging_sidebar: false,
             file_tree_scroll: UniformListScrollHandle::new(),
             file_tree_focus,
@@ -1261,6 +1307,14 @@ impl JetDiffApp {
             log_blame_loading: false,
             pending_jump_commit_hash: None,
             commit_input,
+            commit_drafts: if opts.persist_window_geometry {
+                load_commit_drafts()
+            } else {
+                HashMap::new()
+            },
+            recent_commit_messages: Vec::new(),
+            commit_history_open: false,
+            shortcuts_modal_open: false,
             amend_checked: false,
             committing: false,
             committing_push: false,
@@ -1278,14 +1332,15 @@ impl JetDiffApp {
             ai_api_model_input,
             ai_generate_after_save: false,
             diff_loaded: None,
+            diff_loaded_opts: None,
             diff_loading: false,
-            diff_mode: DiffViewMode::SideBySide,
-            fold_unchanged: false,
-            ignore_whitespace: false,
+            diff_mode: saved_ui_prefs.diff_mode,
+            fold_unchanged: saved_ui_prefs.fold_unchanged,
+            ignore_whitespace: saved_ui_prefs.ignore_whitespace,
             expanded_folds: HashSet::new(),
             active_hunk: None,
             diff_maximized: false,
-            code_font_size: metrics::DEFAULT_CODE_FONT_SIZE,
+            code_font_size: saved_ui_prefs.code_font_size,
             diff_left_scroll: UniformListScrollHandle::new(),
             diff_right_scroll: UniformListScrollHandle::new(),
             diff_unified_scroll: UniformListScrollHandle::new(),
@@ -1299,7 +1354,7 @@ impl JetDiffApp {
             log_readonly_selection: None,
             commit_diff_layout: DiffPaneLayoutCache::default(),
             log_diff_layout: DiffPaneLayoutCache::default(),
-            diff_split_ratio: 0.5,
+            diff_split_ratio: saved_ui_prefs.diff_split_ratio,
             dragging_diff_split: None,
             hunk_revert_undo: Vec::new(),
             cli_installed: is_gitty_cli_installed(),
@@ -1485,13 +1540,117 @@ impl JetDiffApp {
                 .await;
             let _ = this.update(cx, |app, _| {
                 if app.bounds_save_gen == epoch {
-                    save_gitty_config(
-                        app.theme_pref,
-                        &app.recent_repos,
-                        app.window_geometry,
-                        app.last_seen_version.as_deref(),
-                        app.preferred_editor,
-                    );
+                    app.persist_config();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ui_preferences(&self) -> UiPreferences {
+        UiPreferences {
+            code_font_size: self.code_font_size,
+            sidebar_width: self.sidebar_width,
+            diff_mode: self.diff_mode,
+            fold_unchanged: self.fold_unchanged,
+            ignore_whitespace: self.ignore_whitespace,
+            tree_view_mode: self.tree_view_mode,
+            diff_split_ratio: self.diff_split_ratio,
+        }
+    }
+
+    fn persist_config(&self) {
+        if !self.persist_window_geometry {
+            return;
+        }
+        save_gitty_config(
+            self.theme_pref,
+            &self.recent_repos,
+            self.window_geometry,
+            self.last_seen_version.as_deref(),
+            self.preferred_editor,
+            self.ui_preferences(),
+        );
+    }
+
+    fn save_active_commit_draft(&mut self, cx: &App) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let text = self.commit_input.read(cx).text().to_string();
+        if text.trim().is_empty() {
+            if self.commit_drafts.remove(&root).is_some() && self.persist_window_geometry {
+                save_commit_drafts(&self.commit_drafts);
+            }
+        } else if self.commit_drafts.get(&root).map(String::as_str) != Some(text.as_str()) {
+            self.commit_drafts.insert(root, text);
+            if self.persist_window_geometry {
+                save_commit_drafts(&self.commit_drafts);
+            }
+        }
+    }
+
+    fn clear_active_commit_draft(&mut self) {
+        if let Some(root) = self.repo_root.as_ref()
+            && self.commit_drafts.remove(root).is_some()
+            && self.persist_window_geometry
+        {
+            save_commit_drafts(&self.commit_drafts);
+        }
+    }
+
+    fn restore_commit_draft_for_repo(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        if let Some(draft) = self.commit_drafts.get(root).cloned()
+            && !draft.trim().is_empty()
+        {
+            self.commit_input
+                .update(cx, |inp, cx| inp.set_text(draft, cx));
+        }
+    }
+
+    fn record_recent_commit_message(&mut self, msg: String) {
+        let trimmed = msg.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_commit_messages.retain(|m| m != &trimmed);
+        self.recent_commit_messages.insert(0, trimmed);
+        self.recent_commit_messages.truncate(8);
+    }
+
+    fn load_recent_commit_messages_async(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let target_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let msgs = cx
+                .background_executor()
+                .spawn(async move {
+                    let filter = LogFilter {
+                        limit: 12,
+                        ..Default::default()
+                    };
+                    let entries = git_log(&root, &filter).unwrap_or_default();
+                    let mut out: Vec<String> = Vec::new();
+                    for c in entries {
+                        let s = c.subject.trim().to_string();
+                        if !s.is_empty() && !out.contains(&s) {
+                            out.push(s);
+                            if out.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.repo_root.as_deref() == Some(target_root.as_path()) {
+                    for m in msgs {
+                        if !app.recent_commit_messages.contains(&m) {
+                            app.recent_commit_messages.push(m);
+                        }
+                    }
+                    app.recent_commit_messages.truncate(8);
+                    cx.notify();
                 }
             });
         })
@@ -1541,13 +1700,7 @@ impl JetDiffApp {
         let is_dark = pref.resolve_is_dark(window.appearance());
         JetBrainsDarkTheme::set_active_dark(is_dark);
         self.theme = JetBrainsDarkTheme::for_dark(is_dark);
-        save_gitty_config(
-            self.theme_pref,
-            &self.recent_repos,
-            self.window_geometry,
-            self.last_seen_version.as_deref(),
-            self.preferred_editor,
-        );
+        self.persist_config();
         let my_win_id = window.window_handle().window_id();
         cx.defer(move |cx| {
             for handle in cx.windows() {
@@ -1589,13 +1742,7 @@ impl JetDiffApp {
 
     fn remove_recent_repo(&mut self, target: &PathBuf, cx: &mut Context<Self>) {
         self.recent_repos.retain(|p| p != target);
-        save_gitty_config(
-            self.theme_pref,
-            &self.recent_repos,
-            self.window_geometry,
-            self.last_seen_version.as_deref(),
-            self.preferred_editor,
-        );
+        self.persist_config();
         self.sync_recent_repos_to_other_windows(cx);
         cx.notify();
     }
@@ -1606,6 +1753,7 @@ impl JetDiffApp {
         let current_root = self.repo_root.clone();
         let path_display = path.display().to_string();
 
+        let persist_enabled = self.persist_window_geometry;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -1613,15 +1761,20 @@ impl JetDiffApp {
                     let root = discover_repo_root(&path)?;
                     let common_dir = git_common_dir(&root).unwrap_or_else(|| root.clone());
                     let root_kind = detect_project_kind(&root);
+                    let restored_snapshot = if persist_enabled {
+                        load_valid_persisted_snapshot_for_repo(&root)
+                    } else {
+                        None
+                    };
                     if current_root.as_ref() == Some(&root) {
-                        return anyhow::Ok((root, common_dir, root_kind, None, None));
+                        return anyhow::Ok((root, common_dir, root_kind, restored_snapshot, None, None));
                     }
                     let (tx, rx) = mpsc::channel::<()>();
                     let watcher = start_repo_watcher(root.clone(), move || {
                         let _ = tx.send(());
                     })
                     .ok();
-                    anyhow::Ok((root, common_dir, root_kind, watcher, Some(rx)))
+                    anyhow::Ok((root, common_dir, root_kind, restored_snapshot, watcher, Some(rx)))
                 })
                 .await;
 
@@ -1629,7 +1782,7 @@ impl JetDiffApp {
                 if app.open_gen != epoch {
                     return;
                 }
-                let (root, common_dir, root_kind, new_watcher, new_rx) = match outcome {
+                let (root, common_dir, root_kind, restored_snapshot, new_watcher, new_rx) = match outcome {
                     Ok(v) => v,
                     Err(_) => {
                         let msg = format!(
@@ -1646,13 +1799,7 @@ impl JetDiffApp {
                 app.recent_repos.retain(|p| p != &root);
                 app.recent_repos.insert(0, root.clone());
                 app.recent_repos.truncate(10);
-                save_gitty_config(
-                    app.theme_pref,
-                    &app.recent_repos,
-                    app.window_geometry,
-                    app.last_seen_version.as_deref(),
-                    app.preferred_editor,
-                );
+                app.persist_config();
                 app.sync_recent_repos_to_other_windows(cx);
 
                 if app.repo_root.as_ref() == Some(&root) {
@@ -1665,18 +1812,22 @@ impl JetDiffApp {
                     app.opened_tabs.push(root.clone());
                 }
 
-                app.repo_root = Some(root);
+                app.save_active_commit_draft(cx);
+                app.repo_root = Some(root.clone());
                 app.repo_common_dir = Some(common_dir);
                 app.worktree_menu_open = false;
+                app.commit_history_open = false;
                 app.file_filter_open = false;
                 app.file_filter_input.update(cx, |inp, cx| inp.clear(cx));
+                app.restore_commit_draft_for_repo(&root, cx);
+                app.load_recent_commit_messages_async(root, cx);
                 app.changes_scope = ChangesScope::Working;
                 app.changes_scope_user_pinned = false;
                 app.branch_review_base_branch = None;
                 app.branch_review_base_commit = None;
                 app.branch_review_files.clear();
                 app.branch_review_tree.clear();
-                app.review_snapshot = None;
+                app.review_snapshot = restored_snapshot;
                 app.snapshot_gen = app.snapshot_gen.wrapping_add(1);
                 app.merge_in_progress = false;
                 app.merge_loaded = None;
@@ -1916,6 +2067,18 @@ impl JetDiffApp {
                 match captured {
                     Ok(repo_trees) => {
                         let time_label = chrono::Local::now().format("%H:%M").to_string();
+                        if app.persist_window_geometry {
+                            let branch = app.current_review_branch();
+                            save_persisted_snapshot_for_repo(
+                                &root,
+                                PersistedReviewSnapshot {
+                                    time_label: time_label.clone(),
+                                    origin,
+                                    branch,
+                                    repo_trees: repo_trees.clone(),
+                                },
+                            );
+                        }
                         app.review_snapshot = Some(ReviewSnapshot {
                             time_label: time_label.clone(),
                             origin,
@@ -1963,6 +2126,11 @@ impl JetDiffApp {
     fn clear_review_snapshot(&mut self, cx: &mut Context<Self>) {
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
         self.review_snapshot = None;
+        if self.persist_window_geometry
+            && let Some(root) = self.repo_root.as_deref()
+        {
+            remove_persisted_snapshot_for_repo(root);
+        }
         if self.changes_scope == ChangesScope::Snapshot {
             self.switch_changes_scope(ChangesScope::Working, cx);
         } else {
@@ -2956,6 +3124,23 @@ impl JetDiffApp {
         } else {
             None
         };
+        // Safe early content-equality short-circuit: when reloading the exact same file with
+        // identical diff options & fold state, compare fresh disk+git bytes via 128-bit fingerprint
+        // BEFORE running compute_diff and dual highlight_file passes (zero stale-cache risk!).
+        let prev_short_circuit = self
+            .diff_loaded
+            .as_ref()
+            .filter(|prev| {
+                !prev.pair.is_binary
+                    && prev.pair.path == file.path
+                    && self
+                        .diff_loaded_opts
+                        .as_ref()
+                        .is_some_and(|(o, exp)| *o == opts && *exp == expanded)
+            })
+            .map(|prev| (prev.pair.path.clone(), prev.content_fingerprint));
+        let opts_for_store = opts;
+        let expanded_for_store = expanded.clone();
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2965,6 +3150,13 @@ impl JetDiffApp {
                         Some(base) => read_working_diff_contents_against(&root, base, &file)?,
                         None => read_working_diff_contents(&root, &file)?,
                     };
+                    if !pair.is_binary
+                        && let Some((ref prev_path, prev_fp)) = prev_short_circuit
+                        && *prev_path == pair.path
+                        && ContentFingerprint::compute(&pair.old_text, &pair.new_text) == prev_fp
+                    {
+                        return anyhow::Ok(None);
+                    }
                     let (diff, left_hl, right_hl) = if pair.is_binary {
                         (compute_diff("", "", opts, &expanded), Vec::new(), Vec::new())
                     } else {
@@ -2982,12 +3174,12 @@ impl JetDiffApp {
                             )
                         })
                     };
-                    anyhow::Ok(LoadedDiff::from_parts(
+                    anyhow::Ok(Some(LoadedDiff::from_parts(
                         pair,
                         Arc::new(diff),
                         Arc::new(left_hl),
                         Arc::new(right_hl),
-                    ))
+                    )))
                 })
                 .await;
 
@@ -2996,20 +3188,15 @@ impl JetDiffApp {
                     return;
                 }
                 app.diff_loading = false;
-                if let Ok(loaded) = result {
+                if let Ok(Some(loaded)) = result {
                     let same_file = app
                         .diff_loaded
                         .as_ref()
                         .is_some_and(|prev| prev.pair.path == loaded.pair.path);
-                    let unchanged_content = same_file
-                        && app.diff_loaded.as_ref().is_some_and(|prev| {
-                            prev.pair.old_text == loaded.pair.old_text
-                                && prev.pair.new_text == loaded.pair.new_text
-                        });
-                    if unchanged_content {
-                        cx.notify();
-                        return;
+                    if !same_file {
+                        app.commit_diff_layout.reset_h_scroll();
                     }
+                    app.diff_loaded_opts = Some((opts_for_store, expanded_for_store));
 
                     let prev_cursor = if same_file {
                         app.code_editor.as_ref().map(|e| e.cursor)
@@ -3081,6 +3268,7 @@ impl JetDiffApp {
             context_lines: 3,
         };
         let expanded = self.expanded_folds.clone();
+        self.diff_loaded_opts = Some((opts, expanded.clone()));
         self.diff_gen = self.diff_gen.wrapping_add(1);
         let epoch = self.diff_gen;
 
@@ -3607,6 +3795,9 @@ impl JetDiffApp {
                 }
                 match result {
                     Ok((summaries, committed_rels)) => {
+                        let committed_msg = app.commit_input.read(cx).text().trim().to_string();
+                        app.record_recent_commit_message(committed_msg);
+                        app.clear_active_commit_draft();
                         app.commit_input.update(cx, |inp, cx| inp.clear(cx));
                         app.amend_checked = false;
                         app.partial_hunk_selections.clear();
@@ -4492,10 +4683,8 @@ impl JetDiffApp {
                         };
                         format!("{verb} {} repos ({})", ok_names.len(), ok_names.join(", "))
                     } else {
-                        ok_msgs
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| format!("git {action} completed"))
+                        let raw = ok_msgs.into_iter().next().unwrap_or_default();
+                        format_git_sync_summary(action, &raw)
                     };
                     app.status_banner = Some(StatusBanner {
                         is_error: false,
@@ -5681,13 +5870,7 @@ impl JetDiffApp {
     fn select_preferred_editor(&mut self, id: ExternalEditorId, cx: &mut Context<Self>) {
         self.preferred_editor = id;
         self.editor_picker_open = false;
-        save_gitty_config(
-            self.theme_pref,
-            &self.recent_repos,
-            self.window_geometry,
-            self.last_seen_version.as_deref(),
-            self.preferred_editor,
-        );
+        self.persist_config();
         let my_entity = cx.entity_id();
         cx.defer(move |cx| {
             for handle in cx.windows() {
@@ -6314,6 +6497,7 @@ impl JetDiffApp {
                     } else {
                         Some(0)
                     };
+                    app.log_diff_layout.reset_h_scroll();
                     app.log_diff_loaded = Some(loaded);
                     app.recompute_log_search(cx);
                     if app.blame_enabled {
@@ -7046,6 +7230,7 @@ impl JetDiffApp {
                     } else {
                         Some(0)
                     };
+                    app.stash_diff_layout.reset_h_scroll();
                     app.stash_diff_loaded = Some(loaded);
                     if let Some(h) = first_hunk {
                         app.stash_diff_left_scroll
@@ -9132,6 +9317,7 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.tree_view_mode = true;
+                        this.persist_config();
                         cx.notify();
                     }),
                 ),
@@ -9151,6 +9337,7 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.tree_view_mode = false;
+                        this.persist_config();
                         cx.notify();
                     }),
                 ),
@@ -9553,14 +9740,76 @@ impl JetDiffApp {
         let filter_query_arc = Arc::new(filter_query.clone());
 
         let tree_container: AnyElement = if total_files_count == 0 {
+            let log_sc = crate::ui_helpers::platform_shortcut("⌘2", "Ctrl+2");
+            let help_sc = crate::ui_helpers::platform_shortcut("⌘/", "Ctrl+/");
             div()
                 .flex_1()
                 .min_h(px(60.0))
                 .w_full()
                 .p(px(16.0))
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child("Working tree is clean — no local changes.")
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("Working tree is clean — no local changes."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("clean-hint-log")
+                                .px(px(6.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(theme.surface_elevated)
+                                .border_1()
+                                .border_color(theme.border)
+                                .hover(|s| s.bg(theme.list_hover))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_view = ActiveView::Log;
+                                        if this.log_commits.is_empty() {
+                                            this.load_log_async(cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("{log_sc} History")),
+                        )
+                        .child(
+                            div()
+                                .id("clean-hint-shortcuts")
+                                .px(px(6.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(theme.surface_elevated)
+                                .border_1()
+                                .border_color(theme.border)
+                                .hover(|s| s.bg(theme.list_hover))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.shortcuts_modal_open = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("{help_sc} Shortcuts")),
+                        ),
+                )
                 .into_any_element()
         } else if filter_active && matched_files_count == 0 {
             div()
@@ -10258,6 +10507,28 @@ impl JetDiffApp {
                                     .text_color(theme.text_muted)
                                     .child(commit_scope_summary),
                             )
+                            .when(!self.recent_commit_messages.is_empty(), |el| {
+                                el.child(
+                                    icon_button(
+                                        "commit-history-trigger",
+                                        icons::HISTORY,
+                                        self.commit_history_open,
+                                        "Recent Commit Messages",
+                                        None,
+                                        &theme,
+                                    )
+                                    .h(px(22.0))
+                                    .w(px(22.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.commit_history_open = !this.commit_history_open;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                                )
+                            })
                             .child(self.render_ai_commit_trigger(cx)),
                     ),
             )
@@ -11252,6 +11523,7 @@ impl JetDiffApp {
                 move |mode, _, cx| {
                     e.update(cx, |this, cx| {
                         this.diff_mode = mode;
+                        this.persist_config();
                         cx.notify();
                     });
                 }
@@ -11285,6 +11557,7 @@ impl JetDiffApp {
                 move |_, cx| {
                     e.update(cx, |this, cx| {
                         this.fold_unchanged = !this.fold_unchanged;
+                        this.persist_config();
                         this.stash_expanded_folds.clear();
                         this.recompute_stash_diff_from_loaded(cx);
                         cx.notify();
@@ -11296,6 +11569,7 @@ impl JetDiffApp {
                 move |_, cx| {
                     e.update(cx, |this, cx| {
                         this.ignore_whitespace = !this.ignore_whitespace;
+                        this.persist_config();
                         this.recompute_stash_diff_from_loaded(cx);
                         cx.notify();
                     });
@@ -11372,6 +11646,7 @@ impl JetDiffApp {
                         if is_double_click {
                             this.diff_split_ratio = 0.5;
                             this.dragging_diff_split = None;
+                            this.persist_config();
                         } else {
                             this.dragging_diff_split = Some(edge);
                         }
@@ -11390,6 +11665,18 @@ impl JetDiffApp {
             on_open_external: None,
             on_quick_look: None,
             on_reveal_in_finder: None,
+            on_copy_path: Some(Arc::new({
+                let e = entity.clone();
+                move |path, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Copied: {path}"),
+                        });
+                        cx.notify();
+                    });
+                }
+            })),
         };
 
         render_diff_pane(DiffRenderProps {
@@ -11484,6 +11771,7 @@ impl JetDiffApp {
                 move |mode, _, cx| {
                     e.update(cx, |this, cx| {
                         this.diff_mode = mode;
+                        this.persist_config();
                         this.recompute_commit_search(cx);
                         cx.notify();
                     });
@@ -11518,6 +11806,7 @@ impl JetDiffApp {
                 move |_, cx| {
                     e.update(cx, |this, cx| {
                         this.fold_unchanged = !this.fold_unchanged;
+                        this.persist_config();
                         this.expanded_folds.clear();
                         this.recompute_commit_diff_from_loaded(cx);
                         cx.notify();
@@ -11529,6 +11818,7 @@ impl JetDiffApp {
                 move |_, cx| {
                     e.update(cx, |this, cx| {
                         this.ignore_whitespace = !this.ignore_whitespace;
+                        this.persist_config();
                         this.recompute_commit_diff_from_loaded(cx);
                         cx.notify();
                     });
@@ -11684,6 +11974,7 @@ impl JetDiffApp {
                         if is_double_click {
                             this.diff_split_ratio = 0.5;
                             this.dragging_diff_split = None;
+                            this.persist_config();
                         } else {
                             this.dragging_diff_split = Some(edge);
                         }
@@ -11760,6 +12051,18 @@ impl JetDiffApp {
                 move |_, cx| {
                     e.update(cx, |this, cx| {
                         this.open_commit_file_externally("reveal", cx);
+                    });
+                }
+            })),
+            on_copy_path: Some(Arc::new({
+                let e = entity.clone();
+                move |path, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.status_banner = Some(StatusBanner {
+                            is_error: false,
+                            message: format!("Copied: {path}"),
+                        });
+                        cx.notify();
                     });
                 }
             })),
@@ -13041,6 +13344,7 @@ impl JetDiffApp {
                     move |mode, _, cx| {
                         e.update(cx, |this, cx| {
                             this.diff_mode = mode;
+                            this.persist_config();
                             this.recompute_log_search(cx);
                             cx.notify();
                         });
@@ -13075,6 +13379,7 @@ impl JetDiffApp {
                     move |_, cx| {
                         e.update(cx, |this, cx| {
                             this.fold_unchanged = !this.fold_unchanged;
+                            this.persist_config();
                             this.log_expanded_folds.clear();
                             this.recompute_log_diff_from_loaded(cx);
                             cx.notify();
@@ -13086,6 +13391,7 @@ impl JetDiffApp {
                     move |_, cx| {
                         e.update(cx, |this, cx| {
                             this.ignore_whitespace = !this.ignore_whitespace;
+                            this.persist_config();
                             this.recompute_log_diff_from_loaded(cx);
                             cx.notify();
                         });
@@ -13263,6 +13569,18 @@ impl JetDiffApp {
                     }
                 })),
                 on_reveal_in_finder: None,
+                on_copy_path: Some(Arc::new({
+                    let e = entity.clone();
+                    move |path, _, cx| {
+                        e.update(cx, |this, cx| {
+                            this.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: format!("Copied: {path}"),
+                            });
+                            cx.notify();
+                        });
+                    }
+                })),
             };
 
             Some(render_diff_pane(DiffRenderProps {
@@ -16762,6 +17080,302 @@ impl JetDiffApp {
         )
     }
 
+    fn render_commit_history_popover(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.commit_history_open || self.recent_commit_messages.is_empty() {
+            return None;
+        }
+        let theme = self.theme;
+        let left_x = (self.sidebar_width - 280.0).max(10.0);
+
+        let mut panel = div()
+            .id("commit-history-popover-panel")
+            .absolute()
+            .left(px(left_x))
+            .bottom(px(86.0))
+            .w(px(272.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("RECENT COMMIT MESSAGES"),
+            );
+
+        for (idx, msg) in self.recent_commit_messages.iter().enumerate() {
+            let msg_fill = msg.clone();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("commit-hist-item-{idx}")))
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(theme.list_selected))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.commit_history_open = false;
+                            this.commit_input
+                                .update(cx, |inp, cx| inp.set_text(msg_fill.clone(), cx));
+                            this.save_active_commit_draft(cx);
+                            let fh = this.commit_input.focus_handle(cx);
+                            window.focus(&fh, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(msg.clone()),
+                    ),
+            );
+        }
+
+        Some(
+            div()
+                .id("commit-history-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.commit_history_open = false;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.commit_history_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_shortcuts_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.shortcuts_modal_open {
+            return None;
+        }
+        let theme = self.theme;
+        let sc = crate::ui_helpers::platform_shortcut;
+
+        let groups: [(&str, Vec<(&str, &str)>); 4] = [
+            (
+                "NAVIGATION",
+                vec![
+                    ("Next / Prev Diff Hunk", "F7 / ⇧F7"),
+                    ("Commit / Log View", sc("⌘1 / ⌘2", "Ctrl+1 / Ctrl+2")),
+                    ("Filter Files (Tree Focus)", sc("Type / ⌘F", "Type / Ctrl+F")),
+                    ("Find in Diff", sc("⌘F", "Ctrl+F")),
+                    ("Toggle Maximize Diff", sc("⌘D", "Ctrl+D")),
+                ],
+            ),
+            (
+                "EDITING & IDE",
+                vec![
+                    ("Jump to External IDE Line", "F4"),
+                    ("Horizontal Scroll Diff", "Swipe / ⇧Wheel"),
+                    ("Save Inline Edits", sc("⌘S", "Ctrl+S")),
+                    ("Undo / Redo", sc("⌘Z / ⌘⇧Z", "Ctrl+Z / Ctrl+Y")),
+                    ("Zoom In / Out / Reset", sc("⌘+ / ⌘- / ⌘0", "Ctrl+ / - / 0")),
+                ],
+            ),
+            (
+                "COMMIT & REVIEW",
+                vec![
+                    ("Focus Commit Message", sc("⌘K", "Ctrl+K")),
+                    ("Commit Checked Changes", sc("⌘↵", "Ctrl+↵")),
+                    ("Open Push Dialog", sc("⌘⇧K", "Ctrl+Shift+K")),
+                    ("Add AI Review Note", sc("⌘⇧C", "Ctrl+Shift+C")),
+                    ("Rollback Selected File(s)", sc("⌘⌥Z", "Ctrl+Alt+Z")),
+                ],
+            ),
+            (
+                "WORKSPACE",
+                vec![
+                    ("Refresh Repository", sc("⌘R", "Ctrl+R")),
+                    ("Open Repository", sc("⌘O", "Ctrl+O")),
+                    ("New Window", sc("⌘N", "Ctrl+N")),
+                    ("Toggle Shortcuts", sc("⌘/", "Ctrl+/")),
+                    ("Dismiss Overlay", "Esc"),
+                ],
+            ),
+        ];
+
+        let render_group = |title: &str, items: &[(&str, &str)]| {
+            let mut col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .mb(px(2.0))
+                        .child(title.to_string()),
+                );
+            for (desc, keys) in items {
+                col = col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_secondary)
+                                .child((*desc).to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(theme.panel_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child((*keys).to_string()),
+                        ),
+                );
+            }
+            col
+        };
+
+        let modal = div()
+            .id("shortcuts-help-modal")
+            .w(px(620.0))
+            .max_w(px(660.0))
+            .rounded(px(12.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_bright)
+                            .child("Keyboard Shortcuts"),
+                    )
+                    .child(
+                        div()
+                            .id("shortcuts-modal-close")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.list_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.shortcuts_modal_open = false;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(13.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(22.0))
+                            .child(render_group(groups[0].0, &groups[0].1))
+                            .child(render_group(groups[1].0, &groups[1].1)),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme.border))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(22.0))
+                            .child(render_group(groups[2].0, &groups[2].1))
+                            .child(render_group(groups[3].0, &groups[3].1)),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("shortcuts-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x00000072))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.shortcuts_modal_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(modal)
+                .into_any_element(),
+        )
+    }
+
     fn render_editor_picker_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.editor_picker_open {
             return None;
@@ -19996,13 +20610,19 @@ impl Render for JetDiffApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     let mut changed = false;
+                    let mut layout_changed = false;
                     if this.dragging_sidebar {
                         this.dragging_sidebar = false;
+                        layout_changed = true;
                         changed = true;
                     }
                     if this.dragging_diff_split.is_some() {
                         this.dragging_diff_split = None;
+                        layout_changed = true;
                         changed = true;
+                    }
+                    if layout_changed {
+                        this.persist_config();
                     }
                     if let Some(ed) = &mut this.code_editor
                         && ed.dragging
@@ -20083,6 +20703,10 @@ impl Render for JetDiffApp {
                     this.execute_log_commit_modal(window, cx);
                 } else if this.wt_merge_modal.is_some() {
                     this.execute_worktree_merge(window, cx);
+                } else if this.shortcuts_modal_open {
+                    this.shortcuts_modal_open = false;
+                } else if this.commit_history_open {
+                    this.commit_history_open = false;
                 } else if this.ai_settings_open {
                     this.save_ai_settings(window, cx);
                 } else if this.review_draft.is_some()
@@ -20143,6 +20767,10 @@ impl Render for JetDiffApp {
                 } else if this.wt_merge_modal.is_some() {
                     this.wt_merge_modal = None;
                     window.focus(&this.focus_handle, cx);
+                } else if this.shortcuts_modal_open {
+                    this.shortcuts_modal_open = false;
+                } else if this.commit_history_open {
+                    this.commit_history_open = false;
                 } else if this.ai_settings_open {
                     this.ai_settings_open = false;
                     this.ai_generate_after_save = false;
@@ -20242,15 +20870,18 @@ impl Render for JetDiffApp {
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.code_font_size =
                     (this.code_font_size + 1.0).min(metrics::MAX_CODE_FONT_SIZE);
+                this.persist_config();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
                 this.code_font_size =
                     (this.code_font_size - 1.0).max(metrics::MIN_CODE_FONT_SIZE);
+                this.persist_config();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
                 this.code_font_size = metrics::DEFAULT_CODE_FONT_SIZE;
+                this.persist_config();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveInlineEdits, _, cx| {
@@ -20264,6 +20895,10 @@ impl Render for JetDiffApp {
             }))
             .on_action(cx.listener(|this, _: &JumpToSource, _, cx| {
                 this.open_current_file_in_ide_async(None, None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShortcutsHelp, _, cx| {
+                this.shortcuts_modal_open = !this.shortcuts_modal_open;
+                cx.notify();
             }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
                 crate::open_gitty_window(LaunchOptions::blank(), cx);
@@ -20318,6 +20953,12 @@ impl Render for JetDiffApp {
         }
         if let Some(editor_picker) = self.render_editor_picker_popover(cx) {
             root = root.child(editor_picker);
+        }
+        if let Some(commit_hist) = self.render_commit_history_popover(window, cx) {
+            root = root.child(commit_hist);
+        }
+        if let Some(shortcuts) = self.render_shortcuts_modal(cx) {
+            root = root.child(shortcuts);
         }
         if let Some(modal) = self.render_confirm_modal(cx) {
             root = root.child(modal);
@@ -21307,6 +21948,7 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.tree_view_mode = true;
+                        this.persist_config();
                         cx.notify();
                     }),
                 ),
@@ -21324,6 +21966,7 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.tree_view_mode = false;
+                        this.persist_config();
                         cx.notify();
                     }),
                 ),
@@ -21992,6 +22635,7 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.tree_view_mode = true;
+                        this.persist_config();
                         cx.notify();
                     }),
                 ),
@@ -22011,6 +22655,7 @@ impl JetDiffApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.tree_view_mode = false;
+                        this.persist_config();
                         cx.notify();
                     }),
                 ),
@@ -23526,6 +24171,9 @@ impl JetDiffApp {
         if self.review_loaded_branch.is_some() && self.review_snapshot.is_some() {
             self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
             self.review_snapshot = None;
+            if self.persist_window_geometry {
+                remove_persisted_snapshot_for_repo(&root);
+            }
             if self.changes_scope == ChangesScope::Snapshot {
                 self.changes_scope = ChangesScope::Working;
             }
@@ -25052,6 +25700,182 @@ fn gitty_config_path() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join(".config/gitty/config"))
 }
 
+fn gitty_commit_drafts_path() -> Option<PathBuf> {
+    gitty_config_path().and_then(|p| p.parent().map(|dir| dir.join("commit_drafts.json")))
+}
+
+fn gitty_review_snapshots_path() -> Option<PathBuf> {
+    gitty_config_path().and_then(|p| p.parent().map(|dir| dir.join("review_snapshots.json")))
+}
+
+fn load_all_persisted_snapshots_from(path: &std::path::Path) -> HashMap<String, PersistedReviewSnapshot> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_all_persisted_snapshots_to(
+    path: &std::path::Path,
+    map: &HashMap<String, PersistedReviewSnapshot>,
+) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn save_persisted_snapshot_for_repo(root: &std::path::Path, snap: PersistedReviewSnapshot) {
+    let Some(path) = gitty_review_snapshots_path() else {
+        return;
+    };
+    let mut all = load_all_persisted_snapshots_from(&path);
+    all.insert(root.to_string_lossy().into_owned(), snap);
+    save_all_persisted_snapshots_to(&path, &all);
+}
+
+fn remove_persisted_snapshot_for_repo(root: &std::path::Path) {
+    let Some(path) = gitty_review_snapshots_path() else {
+        return;
+    };
+    let mut all = load_all_persisted_snapshots_from(&path);
+    if all.remove(root.to_string_lossy().as_ref()).is_some() {
+        save_all_persisted_snapshots_to(&path, &all);
+    }
+}
+
+fn git_tree_object_exists(repo_root: &std::path::Path, tree_oid: &str) -> bool {
+    let mut cmd = Command::new("git");
+    configure_no_window(&mut cmd);
+    cmd.current_dir(repo_root)
+        .args(["cat-file", "-e", &format!("{tree_oid}^{{tree}}")])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn current_branch_for_snapshot(repo_root: &std::path::Path) -> String {
+    repo_info(repo_root)
+        .ok()
+        .map(|i| i.branch)
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string())
+}
+
+fn load_valid_persisted_snapshot_for_repo(root: &std::path::Path) -> Option<ReviewSnapshot> {
+    let path = gitty_review_snapshots_path()?;
+    let all = load_all_persisted_snapshots_from(&path);
+    let key = root.to_string_lossy();
+    let saved = all.get(key.as_ref())?;
+    let cur_branch = current_branch_for_snapshot(root);
+    if !saved.branch.is_empty() && saved.branch != cur_branch {
+        return None;
+    }
+    let valid_trees: HashMap<String, String> = saved
+        .repo_trees
+        .iter()
+        .filter(|(rel, oid)| {
+            let target_root = if rel.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(rel)
+            };
+            target_root.exists() && git_tree_object_exists(&target_root, oid)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if valid_trees.is_empty() {
+        remove_persisted_snapshot_for_repo(root);
+        return None;
+    }
+    Some(ReviewSnapshot {
+        time_label: saved.time_label.clone(),
+        origin: saved.origin,
+        repo_trees: valid_trees,
+        repo_files: HashMap::new(),
+        repo_trees_ui: HashMap::new(),
+    })
+}
+
+fn load_commit_drafts() -> HashMap<PathBuf, String> {
+    let Some(path) = gitty_commit_drafts_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| (PathBuf::from(k), v))
+        .collect()
+}
+
+fn save_commit_drafts(drafts: &HashMap<PathBuf, String>) {
+    let Some(path) = gitty_commit_drafts_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let serializable: HashMap<String, &String> = drafts
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .take(20)
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v))
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&serializable) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn format_git_sync_summary(action: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return match action {
+            "fetch" => "Fetched — already up to date".to_string(),
+            "pull" => "Pulled — already up to date".to_string(),
+            "push" => "Pushed successfully".to_string(),
+            _ => format!("git {action} completed"),
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("already up to date") || lower.contains("already up-to-date") {
+        return match action {
+            "pull" => "Already up to date".to_string(),
+            "fetch" => "Fetched — already up to date".to_string(),
+            _ => "Already up to date".to_string(),
+        };
+    }
+    // Prefer the concise summary line (e.g. `3 files changed, 12 insertions(+), 4 deletions(-)`)
+    if let Some(stat_line) = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.contains("file changed") || l.contains("files changed"))
+    {
+        return match action {
+            "pull" => format!("Pulled ({stat_line})"),
+            _ => stat_line.to_string(),
+        };
+    }
+    let first_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(trimmed);
+    let compact: String = first_line.chars().take(120).collect();
+    match action {
+        "fetch" => format!("Fetched: {compact}"),
+        "pull" => format!("Pulled: {compact}"),
+        "push" => format!("Pushed: {compact}"),
+        _ => compact,
+    }
+}
+
 /// Dedicated marker file for `last_seen_version` so an older Gitty process rewriting `config`
 /// can never wipe out upgrade-notes acknowledgement.
 fn gitty_last_seen_version_path() -> Option<PathBuf> {
@@ -25092,6 +25916,7 @@ fn load_gitty_config() -> GittyConfig {
         window_geometry: SavedWindowGeometry::default(),
         last_seen_version: marker_ver.clone(),
         preferred_editor: ExternalEditorId::Auto,
+        ui_prefs: UiPreferences::default(),
     };
     let Some(path) = gitty_config_path() else {
         return cfg;
@@ -25119,6 +25944,37 @@ fn load_gitty_config() -> GittyConfig {
             }
         } else if let Some(val) = line.strip_prefix("editor=") {
             cfg.preferred_editor = ExternalEditorId::from_config_key(val);
+        } else if let Some(val) = line.strip_prefix("font_size=") {
+            if let Ok(sz) = val.trim().parse::<f32>()
+                && sz.is_finite()
+            {
+                cfg.ui_prefs.code_font_size =
+                    sz.clamp(metrics::MIN_CODE_FONT_SIZE, metrics::MAX_CODE_FONT_SIZE);
+            }
+        } else if let Some(val) = line.strip_prefix("sidebar_width=") {
+            if let Ok(w) = val.trim().parse::<f32>()
+                && w.is_finite()
+            {
+                cfg.ui_prefs.sidebar_width =
+                    w.clamp(metrics::MIN_SIDEBAR_WIDTH, metrics::MAX_SIDEBAR_WIDTH);
+            }
+        } else if let Some(val) = line.strip_prefix("diff_mode=") {
+            cfg.ui_prefs.diff_mode = match val.trim() {
+                "unified" => DiffViewMode::Unified,
+                _ => DiffViewMode::SideBySide,
+            };
+        } else if let Some(val) = line.strip_prefix("fold_unchanged=") {
+            cfg.ui_prefs.fold_unchanged = matches!(val.trim(), "1" | "true" | "yes");
+        } else if let Some(val) = line.strip_prefix("ignore_whitespace=") {
+            cfg.ui_prefs.ignore_whitespace = matches!(val.trim(), "1" | "true" | "yes");
+        } else if let Some(val) = line.strip_prefix("tree_view=") {
+            cfg.ui_prefs.tree_view_mode = !matches!(val.trim(), "0" | "false" | "no");
+        } else if let Some(val) = line.strip_prefix("diff_split_ratio=") {
+            if let Ok(r) = val.trim().parse::<f32>()
+                && r.is_finite()
+            {
+                cfg.ui_prefs.diff_split_ratio = r.clamp(0.20, 0.80);
+            }
         } else if let Some(val) = line.strip_prefix("recent=") {
             let pb = PathBuf::from(val.trim());
             if pb.is_dir() && !cfg.recent_repos.contains(&pb) {
@@ -25136,6 +25992,7 @@ fn save_gitty_config(
     geom: SavedWindowGeometry,
     last_seen_version: Option<&str>,
     preferred_editor: ExternalEditorId,
+    ui: UiPreferences,
 ) {
     let Some(path) = gitty_config_path() else {
         return;
@@ -25148,13 +26005,24 @@ fn save_gitty_config(
     if let Some(ref ver) = merged_ver {
         persist_last_seen_version_monotonic(ver);
     }
+    let diff_mode_str = match ui.diff_mode {
+        DiffViewMode::SideBySide => "side_by_side",
+        DiffViewMode::Unified => "unified",
+    };
     let mut buf = format!(
-        "theme={}\nwindow_size={},{}\nwindow_maximized={}\neditor={}\n",
+        "theme={}\nwindow_size={},{}\nwindow_maximized={}\neditor={}\nfont_size={:.1}\nsidebar_width={:.0}\ndiff_mode={}\nfold_unchanged={}\nignore_whitespace={}\ntree_view={}\ndiff_split_ratio={:.4}\n",
         pref.as_str(),
         geom.width.round() as u32,
         geom.height.round() as u32,
         geom.maximized,
         preferred_editor.config_key(),
+        ui.code_font_size,
+        ui.sidebar_width,
+        diff_mode_str,
+        ui.fold_unchanged,
+        ui.ignore_whitespace,
+        ui.tree_view_mode,
+        ui.diff_split_ratio,
     );
     if let Some(ref ver) = merged_ver {
         buf.push_str("last_seen_version=");
@@ -25403,5 +26271,48 @@ mod cli_install_tests {
             FileTreeNode::Directory { file_count, .. } => assert_eq!(*file_count, 1),
             _ => panic!("expected pruned directory"),
         }
+    }
+
+    #[test]
+    fn format_git_sync_summary_produces_clean_messages() {
+        assert_eq!(format_git_sync_summary("fetch", ""), "Fetched — already up to date");
+        assert_eq!(
+            format_git_sync_summary("pull", "Already up to date.\n"),
+            "Already up to date"
+        );
+        assert_eq!(
+            format_git_sync_summary(
+                "pull",
+                "Updating 1a2b3c4..5d6e7f8\nFast-forward\n src/main.rs | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)\n"
+            ),
+            "Pulled (1 file changed, 2 insertions(+), 2 deletions(-))"
+        );
+    }
+
+    #[test]
+    fn persisted_review_snapshot_roundtrips_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitty-snap-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("review_snapshots.json");
+
+        let mut trees = HashMap::new();
+        trees.insert(String::new(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string());
+        let snap = PersistedReviewSnapshot {
+            time_label: "11:15".to_string(),
+            origin: SnapshotOrigin::ManualPin,
+            branch: "main".to_string(),
+            repo_trees: trees,
+        };
+        let mut map = HashMap::new();
+        map.insert("/tmp/demo-repo".to_string(), snap.clone());
+        save_all_persisted_snapshots_to(&path, &map);
+
+        let loaded = load_all_persisted_snapshots_from(&path);
+        assert_eq!(loaded.get("/tmp/demo-repo"), Some(&snap));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
