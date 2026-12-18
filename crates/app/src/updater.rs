@@ -609,6 +609,20 @@ fi
 if mv "$STAGED_APP" "$TARGET_APP"; then
     rm -rf "$BACKUP"
     xattr -cr "$TARGET_APP" 2>/dev/null || true
+    # Heal any previously installed CLI symlink pointing into AppTranslocation or a DMG volume
+    NEW_CLI="$TARGET_APP/Contents/Resources/bin/gitty"
+    if [ -x "$NEW_CLI" ]; then
+        for LINK_PATH in /opt/homebrew/bin/gitty /usr/local/bin/gitty "$HOME/.local/bin/gitty"; do
+            if [ -L "$LINK_PATH" ]; then
+                CUR_TARGET="$(readlink "$LINK_PATH" 2>/dev/null || true)"
+                case "$CUR_TARGET" in
+                    *AppTranslocation*|/Volumes/*)
+                        ln -sf "$NEW_CLI" "$LINK_PATH" 2>/dev/null || true
+                        ;;
+                esac
+            fi
+        done
+    fi
     rm -rf "$TEMP_DIR"
     if [ -n "$REOPEN_REPO" ]; then
         open -n "$TARGET_APP" --args "$REOPEN_REPO"

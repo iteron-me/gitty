@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, CursorStyle, Entity, FocusHandle, FontStyle,
-    FontWeight, Image, ImageFormat, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
-    StyledText, TextRun, UniformListScrollHandle, Window, canvas, div, fill, img, point,
-    prelude::*, px, size, svg, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Entity, FocusHandle,
+    FontStyle, FontWeight, Hitbox, HitboxBehavior, Image, ImageFormat, ImageSource, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels,
+    Point, ScrollEvent, SharedString, StyledText, TextRun, TouchPhase, UniformListScrollHandle,
+    Window, canvas, div, fill, img, point, prelude::*, px, size, svg, uniform_list,
 };
 use jetdiff_diff_engine::{
     CellKind, DiffCell, DiffHunk, FileDiff, HunkKind, SideRow, UnifiedLineKind, UnifiedRow,
@@ -76,26 +76,72 @@ fn dual_fnv_hash(bytes: &[u8]) -> (u64, u64) {
     (h1, h2)
 }
 
-fn estimate_max_line_display_cols(old_text: &str, new_text: &str) -> usize {
-    let measure = |text: &str| {
-        text.lines()
-            .map(|line| {
-                line.chars()
-                    .map(|ch| {
-                        if ch == '\t' {
-                            4
-                        } else if ch.is_ascii() {
-                            1
-                        } else {
-                            2
-                        }
-                    })
-                    .sum::<usize>()
-            })
-            .max()
-            .unwrap_or(0)
+pub(crate) fn estimate_max_line_display_cols_single(text: &str) -> usize {
+    text.lines()
+        .map(|line| {
+            line.chars()
+                .map(|ch| {
+                    if ch == '\t' {
+                        4
+                    } else if ch.is_ascii() {
+                        1
+                    } else {
+                        2
+                    }
+                })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn ensure_h_scroll_col_visible(
+    h_scroll: &Cell<f32>,
+    line_text: &str,
+    byte_col: usize,
+    font_size: f32,
+    pane_width: f32,
+    left_inset: f32,
+    max_line_cols: usize,
+) -> bool {
+    let max_h = max_h_scroll_px(max_line_cols, font_size, pane_width.max(240.0), left_inset);
+    if max_h <= 0.0 {
+        if h_scroll.get() > 0.0 {
+            h_scroll.set(0.0);
+            return true;
+        }
+        return false;
+    }
+    let safe_col = snap_char_boundary(line_text, byte_col.min(line_text.len()));
+    let cols: usize = line_text[..safe_col]
+        .chars()
+        .map(|ch| {
+            if ch == '\t' {
+                4
+            } else if ch.is_ascii() {
+                1
+            } else {
+                2
+            }
+        })
+        .sum();
+    let caret_x = cols as f32 * font_size * 0.62;
+    let avail_w = (pane_width.max(240.0) - left_inset - 18.0).max(80.0);
+    let pad = (font_size * 3.0).min(avail_w * 0.25);
+    let cur = h_scroll.get().clamp(0.0, max_h);
+    let next = if caret_x < cur + pad {
+        (caret_x - pad).max(0.0)
+    } else if caret_x > cur + avail_w - pad {
+        (caret_x - avail_w + pad).min(max_h)
+    } else {
+        cur
     };
-    measure(old_text).max(measure(new_text))
+    if (next - cur).abs() > 0.5 {
+        h_scroll.set(next);
+        true
+    } else {
+        false
+    }
 }
 
 /// Immutable snapshot of a loaded file diff + background tree-sitter syntax highlights
@@ -111,6 +157,8 @@ pub struct LoadedDiff {
     pub new_image: Option<Arc<Image>>,
     pub old_image_dims: Option<(u32, u32)>,
     pub new_image_dims: Option<(u32, u32)>,
+    pub left_max_line_cols: usize,
+    pub right_max_line_cols: usize,
     pub max_line_cols: usize,
     pub content_fingerprint: ContentFingerprint,
 }
@@ -123,11 +171,15 @@ impl LoadedDiff {
         right_highlights: Arc<FileHighlights>,
     ) -> Self {
         let hunks_arc = Arc::new(diff.hunks.clone());
-        let max_line_cols = if pair.is_binary {
-            0
+        let (left_max_line_cols, right_max_line_cols) = if pair.is_binary {
+            (0, 0)
         } else {
-            estimate_max_line_display_cols(&pair.old_text, &pair.new_text)
+            (
+                estimate_max_line_display_cols_single(&pair.old_text),
+                estimate_max_line_display_cols_single(&pair.new_text),
+            )
         };
+        let max_line_cols = left_max_line_cols.max(right_max_line_cols);
         let content_fingerprint = ContentFingerprint::compute(&pair.old_text, &pair.new_text);
         let img_fmt = image_format_for_path(&pair.path);
         let old_image_dims = pair.old_image_bytes.as_deref().and_then(sniff_image_dims);
@@ -152,6 +204,8 @@ impl LoadedDiff {
             new_image,
             old_image_dims,
             new_image_dims,
+            left_max_line_cols,
+            right_max_line_cols,
             max_line_cols,
             content_fingerprint,
         }
@@ -165,8 +219,9 @@ impl LoadedDiff {
         self.hunks_arc = Arc::new(new_diff.hunks.clone());
         self.diff = new_diff;
         if !self.pair.is_binary {
-            self.max_line_cols =
-                estimate_max_line_display_cols(&self.pair.old_text, &self.pair.new_text);
+            self.left_max_line_cols = estimate_max_line_display_cols_single(&self.pair.old_text);
+            self.right_max_line_cols = estimate_max_line_display_cols_single(&self.pair.new_text);
+            self.max_line_cols = self.left_max_line_cols.max(self.right_max_line_cols);
             self.content_fingerprint =
                 ContentFingerprint::compute(&self.pair.old_text, &self.pair.new_text);
         }
@@ -333,6 +388,18 @@ impl PaneRect {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScrollAxisLock {
+    axis: Option<ScrollAxis>,
+    last_event: Option<std::time::Instant>,
+}
+
 /// Live painted geometry & right-pane display-row plan for Side-by-Side Diff.
 /// Allows root-level drag-selection to keep tracking smoothly even when the mouse
 /// moves outside the code pane (into line numbers, gutter, opposite pane, sidebar,
@@ -342,13 +409,113 @@ pub struct DiffPaneLayoutCache {
     left_rect: Rc<Cell<PaneRect>>,
     right_rect: Rc<Cell<PaneRect>>,
     unified_rect: Rc<Cell<PaneRect>>,
-    h_scroll_x: Rc<Cell<f32>>,
+    left_h_scroll_x: Rc<Cell<f32>>,
+    right_h_scroll_x: Rc<Cell<f32>>,
+    unified_h_scroll_x: Rc<Cell<f32>>,
+    left_h_dragging: Rc<Cell<bool>>,
+    right_h_dragging: Rc<Cell<bool>>,
+    unified_h_dragging: Rc<Cell<bool>>,
+    left_scroll_axis: Rc<Cell<ScrollAxisLock>>,
+    right_scroll_axis: Rc<Cell<ScrollAxisLock>>,
+    unified_scroll_axis: Rc<Cell<ScrollAxisLock>>,
     right_plan: Rc<RefCell<Option<Arc<InlineDisplayPlan>>>>,
 }
 
 impl DiffPaneLayoutCache {
     pub fn reset_h_scroll(&self) {
-        self.h_scroll_x.set(0.0);
+        self.left_h_scroll_x.set(0.0);
+        self.right_h_scroll_x.set(0.0);
+        self.unified_h_scroll_x.set(0.0);
+        self.left_h_dragging.set(false);
+        self.right_h_dragging.set(false);
+        self.unified_h_dragging.set(false);
+        self.left_scroll_axis.set(ScrollAxisLock::default());
+        self.right_scroll_axis.set(ScrollAxisLock::default());
+        self.unified_scroll_axis.set(ScrollAxisLock::default());
+    }
+
+    pub fn ensure_right_col_visible(
+        &self,
+        line_text: &str,
+        byte_col: usize,
+        font_size: f32,
+        blame_enabled: bool,
+        max_line_cols: usize,
+    ) {
+        let inset = metrics::LINE_NUMBER_WIDTH
+            + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
+            + 18.0;
+        ensure_h_scroll_col_visible(
+            &self.right_h_scroll_x,
+            line_text,
+            byte_col,
+            font_size,
+            self.right_rect.get().width,
+            inset,
+            max_line_cols,
+        );
+    }
+
+    pub fn ensure_search_hit_visible(
+        &self,
+        loaded: &LoadedDiff,
+        mode: DiffViewMode,
+        hit: &SearchHit,
+        font_size: f32,
+        blame_enabled: bool,
+    ) {
+        match mode {
+            DiffViewMode::SideBySide => {
+                let (rows, h_scroll, rect_w, inset, max_cols) = if hit.is_right {
+                    (
+                        &loaded.diff.right_rows,
+                        &self.right_h_scroll_x,
+                        self.right_rect.get().width,
+                        metrics::LINE_NUMBER_WIDTH
+                            + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
+                            + 18.0,
+                        loaded.right_max_line_cols,
+                    )
+                } else {
+                    (
+                        &loaded.diff.left_rows,
+                        &self.left_h_scroll_x,
+                        self.left_rect.get().width,
+                        metrics::LINE_NUMBER_WIDTH + 18.0,
+                        loaded.left_max_line_cols,
+                    )
+                };
+                if let Some(SideRow::Line { cell, .. }) = rows.get(hit.row_index) {
+                    ensure_h_scroll_col_visible(
+                        h_scroll,
+                        &cell.text,
+                        hit.range.end,
+                        font_size,
+                        rect_w,
+                        inset,
+                        max_cols,
+                    );
+                }
+            }
+            DiffViewMode::Unified => {
+                let inset = metrics::LINE_NUMBER_WIDTH * 2.0
+                    + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
+                    + 26.0;
+                if let Some(UnifiedRow::Line { text, .. }) =
+                    loaded.diff.unified_rows.get(hit.row_index)
+                {
+                    ensure_h_scroll_col_visible(
+                        &self.unified_h_scroll_x,
+                        text,
+                        hit.range.end,
+                        font_size,
+                        self.unified_rect.get().width,
+                        inset,
+                        loaded.max_line_cols,
+                    );
+                }
+            }
+        }
     }
     /// Compute the left-pane split ratio `[0.20, 0.80]` from a window X coordinate
     /// when dragging either the left or right vertical divider line of the center gutter.
@@ -487,7 +654,11 @@ impl DiffPaneLayoutCache {
                 rect.x,
                 is_right,
                 blame_enabled,
-                self.h_scroll_x.get(),
+                if is_right {
+                    self.right_h_scroll_x.get()
+                } else {
+                    self.left_h_scroll_x.get()
+                },
                 window_pos.x,
             )
         };
@@ -1941,7 +2112,7 @@ fn render_jetbrains_dual_pane(
     let left_md = on_code_mouse_down.clone();
     let left_ctx = on_code_context_menu.clone();
     let left_rect_row = layout_cache.left_rect.clone();
-    let h_scroll_cell_l = layout_cache.h_scroll_x.clone();
+    let h_scroll_cell_l = layout_cache.left_h_scroll_x.clone();
     let id_prefix_left = id_prefix.to_string();
     let left_list = uniform_list(
         SharedString::from(format!("{id_prefix}-sbs-left")),
@@ -2008,32 +2179,50 @@ fn render_jetbrains_dual_pane(
     let diff_for_left_sync = diff.clone();
     let plan_for_left_sync = right_plan.clone();
     let left_rect_paint = layout_cache.left_rect.clone();
-    let left_rect_scroll = layout_cache.left_rect.clone();
-    let right_rect_scroll_l = layout_cache.right_rect.clone();
-    let h_scroll_left_ev = layout_cache.h_scroll_x.clone();
-    let max_line_cols = loaded.max_line_cols;
+    let h_scroll_left_ev = layout_cache.left_h_scroll_x.clone();
+    let left_axis_lock = layout_cache.left_scroll_axis.clone();
+    let left_max_line_cols = loaded.left_max_line_cols;
+    let right_max_line_cols = loaded.right_max_line_cols;
+    let left_inset = metrics::LINE_NUMBER_WIDTH + 18.0;
+    let left_max_h_now = max_h_scroll_px(
+        left_max_line_cols,
+        font_size,
+        layout_cache.left_rect.get().width.max(240.0),
+        left_inset,
+    );
+    if layout_cache.left_h_scroll_x.get() > left_max_h_now && left_max_h_now >= 0.0 {
+        layout_cache.left_h_scroll_x.set(left_max_h_now);
+    }
     let left_bounds_tracker = canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds, (), _window, _cx| {
+        move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _cx| {
             left_rect_paint.set(PaneRect::from_bounds(bounds));
+            register_pane_h_scroll_capture(
+                window,
+                hitbox,
+                HScrollCaptureSpec {
+                    pane_width: f32::from(bounds.size.width),
+                    max_line_cols: left_max_line_cols,
+                    font_size,
+                    line_height,
+                    left_inset,
+                },
+                h_scroll_left_ev.clone(),
+                left_axis_lock.clone(),
+            );
         },
     )
     .absolute()
     .inset_0();
-    let left_pane = div()
+    let mut left_pane = div()
         .relative()
         .flex_1()
         .flex_grow(left_grow)
         .min_w_0()
         .h_full()
+        .overflow_hidden()
         .bg(theme.editor_bg)
-        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
-            let pane_w = left_rect_scroll
-                .get()
-                .width
-                .min(right_rect_scroll_l.get().width.max(200.0));
-            let max_h = max_h_scroll_px(max_line_cols, font_size, pane_w, metrics::LINE_NUMBER_WIDTH + 18.0);
-            apply_h_scroll_event(ev, line_height, &h_scroll_left_ev, max_h);
+        .on_scroll(move |_ev: &ScrollEvent, window, _cx| {
             sync_opposite_scroll(
                 &ls_for_left,
                 &rs_for_left,
@@ -2047,6 +2236,16 @@ fn render_jetbrains_dual_pane(
         .child(left_bounds_tracker)
         .child(left_list);
 
+    if let Some(h_bar) = render_h_scroll_indicator(
+        layout_cache.left_h_scroll_x.clone(),
+        layout_cache.left_h_dragging.clone(),
+        left_max_h_now,
+        left_inset,
+        &theme,
+    ) {
+        left_pane = left_pane.child(h_bar);
+    }
+
     // 2. Right Editor Pane (live IDE-grade editable working-tree pane + inline Review ViewZones!)
     let diff_right = diff.clone();
     let expand_right = on_expand_fold;
@@ -2055,7 +2254,7 @@ fn render_jetbrains_dual_pane(
     let right_md = on_code_mouse_down;
     let right_ctx = on_code_context_menu;
     let right_rect_row = layout_cache.right_rect.clone();
-    let h_scroll_cell_r = layout_cache.h_scroll_x.clone();
+    let h_scroll_cell_r = layout_cache.right_h_scroll_x.clone();
     let id_prefix_right = id_prefix.to_string();
     let right_blame_lines = blame_lines;
     let right_blame_bounds = blame_time_bounds(right_blame_lines.as_deref().map(Vec::as_slice));
@@ -2138,28 +2337,41 @@ fn render_jetbrains_dual_pane(
     let diff_for_right_sync = diff.clone();
     let plan_for_right_sync = right_plan.clone();
     let right_rect_paint = layout_cache.right_rect.clone();
-    let right_rect_scroll = layout_cache.right_rect.clone();
-    let h_scroll_right_ev = layout_cache.h_scroll_x.clone();
-    let h_scroll_now = layout_cache.h_scroll_x.get();
+    let h_scroll_right_ev = layout_cache.right_h_scroll_x.clone();
+    let right_axis_lock = layout_cache.right_scroll_axis.clone();
+    let right_h_scroll_now = layout_cache.right_h_scroll_x.get();
     let right_inset = metrics::LINE_NUMBER_WIDTH
         + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
         + 18.0;
     let right_max_h_now = max_h_scroll_px(
-        max_line_cols,
+        right_max_line_cols,
         font_size,
         layout_cache.right_rect.get().width.max(240.0),
         right_inset,
     );
-    if h_scroll_now > right_max_h_now && right_max_h_now >= 0.0 {
-        layout_cache.h_scroll_x.set(right_max_h_now);
+    if right_h_scroll_now > right_max_h_now && right_max_h_now >= 0.0 {
+        layout_cache.right_h_scroll_x.set(right_max_h_now);
     }
     let right_bounds_tracker = canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds, (), window, cx| {
+        move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, cx| {
             right_rect_paint.set(PaneRect::from_bounds(bounds));
             if let Some(ref reg_ime) = on_register_right_ime {
                 reg_ime(bounds, window, cx);
             }
+            register_pane_h_scroll_capture(
+                window,
+                hitbox,
+                HScrollCaptureSpec {
+                    pane_width: f32::from(bounds.size.width),
+                    max_line_cols: right_max_line_cols,
+                    font_size,
+                    line_height,
+                    left_inset: right_inset,
+                },
+                h_scroll_right_ev.clone(),
+                right_axis_lock.clone(),
+            );
         },
     )
     .absolute()
@@ -2172,14 +2384,7 @@ fn render_jetbrains_dual_pane(
         .h_full()
         .overflow_hidden()
         .bg(theme.editor_bg)
-        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
-            let max_h = max_h_scroll_px(
-                max_line_cols,
-                font_size,
-                right_rect_scroll.get().width.max(240.0),
-                right_inset,
-            );
-            apply_h_scroll_event(ev, line_height, &h_scroll_right_ev, max_h);
+        .on_scroll(move |_ev: &ScrollEvent, window, _cx| {
             sync_opposite_scroll(
                 &rs_for_right,
                 &ls_for_right,
@@ -2194,7 +2399,8 @@ fn render_jetbrains_dual_pane(
         .child(right_list);
 
     if let Some(h_bar) = render_h_scroll_indicator(
-        layout_cache.h_scroll_x.get(),
+        layout_cache.right_h_scroll_x.clone(),
+        layout_cache.right_h_dragging.clone(),
         right_max_h_now,
         right_inset,
         &theme,
@@ -3237,7 +3443,7 @@ fn render_unified_list(
     let on_line_comment = review.map(|r| r.on_start_line_comment.clone());
     let plan_list = plan.clone();
 
-    let h_scroll_unified_list = layout_cache.h_scroll_x.clone();
+    let h_scroll_unified_list = layout_cache.unified_h_scroll_x.clone();
     let list_id = SharedString::from(format!("{id_prefix}-unified-list"));
     let list = uniform_list(list_id, display_count, move |range, _window, _cx| {
         let h_scroll_x = h_scroll_unified_list.get();
@@ -3507,8 +3713,8 @@ fn render_unified_list(
 
     let scroll_y_now = read_scroll_y(scroll_handle);
     let unified_rect_paint = layout_cache.unified_rect.clone();
-    let unified_rect_scroll = layout_cache.unified_rect.clone();
-    let h_scroll_unified_ev = layout_cache.h_scroll_x.clone();
+    let h_scroll_unified_ev = layout_cache.unified_h_scroll_x.clone();
+    let unified_axis_lock = layout_cache.unified_scroll_axis.clone();
     let unified_inset = metrics::LINE_NUMBER_WIDTH * 2.0
         + if blame_enabled { BLAME_GUTTER_WIDTH } else { 0.0 }
         + 26.0;
@@ -3519,13 +3725,26 @@ fn render_unified_list(
         layout_cache.unified_rect.get().width.max(320.0),
         unified_inset,
     );
-    if layout_cache.h_scroll_x.get() > unified_max_h_now {
-        layout_cache.h_scroll_x.set(unified_max_h_now);
+    if layout_cache.unified_h_scroll_x.get() > unified_max_h_now {
+        layout_cache.unified_h_scroll_x.set(unified_max_h_now);
     }
     let unified_bounds_tracker = canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds, (), _window, _cx| {
+        move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _cx| {
             unified_rect_paint.set(PaneRect::from_bounds(bounds));
+            register_pane_h_scroll_capture(
+                window,
+                hitbox,
+                HScrollCaptureSpec {
+                    pane_width: f32::from(bounds.size.width).max(320.0),
+                    max_line_cols,
+                    font_size,
+                    line_height,
+                    left_inset: unified_inset,
+                },
+                h_scroll_unified_ev.clone(),
+                unified_axis_lock.clone(),
+            );
         },
     )
     .absolute()
@@ -3537,21 +3756,12 @@ fn render_unified_list(
         .min_w_0()
         .h_full()
         .overflow_hidden()
-        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
-            let max_h = max_h_scroll_px(
-                max_line_cols,
-                font_size,
-                unified_rect_scroll.get().width.max(320.0),
-                unified_inset,
-            );
-            apply_h_scroll_event(ev, line_height, &h_scroll_unified_ev, max_h);
-            window.refresh();
-        })
         .child(unified_bounds_tracker)
         .child(list);
 
     if let Some(h_bar) = render_h_scroll_indicator(
-        layout_cache.h_scroll_x.get(),
+        layout_cache.unified_h_scroll_x.clone(),
+        layout_cache.unified_h_dragging.clone(),
         unified_max_h_now,
         unified_inset,
         &theme,
@@ -3626,7 +3836,12 @@ fn render_unified_list(
 
 const OVERVIEW_GUTTER_WIDTH: f32 = 10.0;
 
-fn max_h_scroll_px(max_line_cols: usize, font_size: f32, pane_width: f32, left_inset: f32) -> f32 {
+pub(crate) fn max_h_scroll_px(
+    max_line_cols: usize,
+    font_size: f32,
+    pane_width: f32,
+    left_inset: f32,
+) -> f32 {
     if max_line_cols == 0 {
         return 0.0;
     }
@@ -3642,62 +3857,202 @@ fn apply_h_scroll_delta(cur: f32, raw_dx: f32, max_h: f32) -> f32 {
     (cur - raw_dx).clamp(0.0, max_h)
 }
 
-fn apply_h_scroll_event(
-    ev: &ScrollEvent,
-    line_height: f32,
-    h_scroll: &Cell<f32>,
-    max_h: f32,
-) -> bool {
-    let delta = ev.delta.pixel_delta(px(line_height));
-    let dx: f32 = delta.x.into();
-    let dy: f32 = delta.y.into();
-    let raw_dx = if ev.modifiers.shift && dx.abs() < 0.01 {
-        dy
-    } else {
-        dx
-    };
-    if raw_dx.abs() <= 0.01 {
-        return false;
+fn classify_scroll_axis(
+    lock: &mut ScrollAxisLock,
+    dx: f32,
+    dy: f32,
+    shift_held: bool,
+    touch_phase: TouchPhase,
+    now: std::time::Instant,
+) -> Option<ScrollAxis> {
+    const GESTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(160);
+
+    if shift_held {
+        lock.axis = Some(ScrollAxis::Horizontal);
+        lock.last_event = Some(now);
+        return Some(ScrollAxis::Horizontal);
     }
-    let cur = h_scroll.get();
-    let next = apply_h_scroll_delta(cur, raw_dx, max_h);
-    if (next - cur).abs() > 0.1 {
-        h_scroll.set(next);
-        true
-    } else {
-        false
+
+    let timed_out = lock
+        .last_event
+        .is_none_or(|prev| now.duration_since(prev) >= GESTURE_TIMEOUT);
+    if touch_phase == TouchPhase::Started || timed_out {
+        lock.axis = None;
     }
+
+    let ax = dx.abs();
+    let ay = dy.abs();
+    if ax <= 0.05 && ay <= 0.05 {
+        if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            lock.last_event = Some(now);
+        }
+        return lock.axis;
+    }
+
+    if lock.axis.is_none() {
+        lock.axis = if ax > ay * 1.15 {
+            Some(ScrollAxis::Horizontal)
+        } else {
+            Some(ScrollAxis::Vertical)
+        };
+    }
+    lock.last_event = Some(now);
+    lock.axis
 }
 
-fn render_h_scroll_indicator(
-    h_scroll_x: f32,
+pub(crate) struct HScrollCaptureSpec {
+    pub(crate) pane_width: f32,
+    pub(crate) max_line_cols: usize,
+    pub(crate) font_size: f32,
+    pub(crate) line_height: f32,
+    pub(crate) left_inset: f32,
+}
+
+pub(crate) fn register_pane_h_scroll_capture(
+    window: &mut Window,
+    hitbox: Hitbox,
+    spec: HScrollCaptureSpec,
+    h_scroll: Rc<Cell<f32>>,
+    axis_lock: Rc<Cell<ScrollAxisLock>>,
+) {
+    let max_h = max_h_scroll_px(
+        spec.max_line_cols,
+        spec.font_size,
+        spec.pane_width.max(240.0),
+        spec.left_inset,
+    );
+    window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+        if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+            return;
+        }
+        let delta = ev.delta.pixel_delta(px(spec.line_height));
+        let dx: f32 = delta.x.into();
+        let dy: f32 = delta.y.into();
+        let mut lock = axis_lock.get();
+        let axis = classify_scroll_axis(
+            &mut lock,
+            dx,
+            dy,
+            ev.modifiers.shift,
+            ev.touch_phase,
+            std::time::Instant::now(),
+        );
+        axis_lock.set(lock);
+
+        if axis == Some(ScrollAxis::Horizontal) {
+            let raw_dx = if ev.modifiers.shift && dx.abs() < 0.01 {
+                dy
+            } else {
+                dx
+            };
+            if raw_dx.abs() > 0.01 {
+                let cur = h_scroll.get();
+                let next = apply_h_scroll_delta(cur, raw_dx, max_h);
+                if (next - cur).abs() > 0.1 {
+                    h_scroll.set(next);
+                    window.refresh();
+                }
+            }
+            // Block horizontal gestures (and Shift+Wheel) before uniform_list runs in Bubble
+            // so stray diagonal `dy` never causes vertical jitter or opposite-pane scrolling.
+            cx.stop_propagation();
+        }
+    });
+}
+
+pub(crate) fn render_h_scroll_indicator(
+    h_scroll: Rc<Cell<f32>>,
+    dragging: Rc<Cell<bool>>,
     max_h: f32,
     left_inset: f32,
     theme: &JetBrainsDarkTheme,
 ) -> Option<AnyElement> {
-    if max_h <= 4.0 || h_scroll_x <= 0.5 {
+    if max_h <= 4.0 {
         return None;
     }
+    let h_scroll_x = h_scroll.get().clamp(0.0, max_h);
+    let is_dragging = dragging.get();
     let ratio = (h_scroll_x / max_h).clamp(0.0, 1.0);
-    let thumb_color = theme.text_muted.opacity(0.45);
+    let idle_color = if h_scroll_x > 0.5 {
+        theme.text_muted.opacity(0.45)
+    } else {
+        theme.text_muted.opacity(0.22)
+    };
+    let active_color = theme.text_muted.opacity(0.72);
+
     Some(
-        canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds, (), window, _cx| {
-                let track_w = (f32::from(bounds.size.width) - left_inset - 8.0).max(40.0);
-                let thumb_w = (track_w * (track_w / (track_w + max_h))).clamp(28.0, track_w);
-                let travel = (track_w - thumb_w).max(0.0);
-                let x = f32::from(bounds.origin.x) + left_inset + ratio * travel;
-                let y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 5.0;
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(y)), size(px(thumb_w), px(3.0))),
-                    thumb_color,
-                ));
-            },
-        )
-        .absolute()
-        .inset_0()
-        .into_any_element(),
+        div()
+            .absolute()
+            .left(px(left_inset))
+            .right(px(8.0))
+            .bottom(px(0.0))
+            .h(px(10.0))
+            .cursor(CursorStyle::PointingHand)
+            .child(
+                canvas(
+                    move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, _cx| {
+                        let track_left = f32::from(bounds.origin.x);
+                        let track_w = f32::from(bounds.size.width).max(40.0);
+                        let thumb_w =
+                            (track_w * (track_w / (track_w + max_h))).clamp(28.0, track_w);
+                        let travel = (track_w - thumb_w).max(0.0);
+                        let hovered = hitbox.is_hovered(window) || is_dragging;
+                        let bar_h = if hovered { 4.5 } else { 3.0 };
+                        let x = track_left + ratio * travel;
+                        let y =
+                            f32::from(bounds.origin.y) + f32::from(bounds.size.height) - bar_h - 2.0;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x), px(y)), size(px(thumb_w), px(bar_h))),
+                            if hovered { active_color } else { idle_color },
+                        ));
+
+                        let jump_to = move |mouse_x: Pixels, h_cell: &Cell<f32>| {
+                            if travel <= 0.5 {
+                                h_cell.set(0.0);
+                                return;
+                            }
+                            let centered = f32::from(mouse_x) - track_left - thumb_w * 0.5;
+                            let next = ((centered / travel).clamp(0.0, 1.0)) * max_h;
+                            h_cell.set(next);
+                        };
+
+                        let h_down = h_scroll.clone();
+                        let d_down = dragging.clone();
+                        let hb_down = hitbox.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && ev.button == MouseButton::Left
+                                && hb_down.is_hovered(window)
+                            {
+                                d_down.set(true);
+                                jump_to(ev.position.x, &h_down);
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
+                        });
+
+                        let h_move = h_scroll.clone();
+                        let d_move = dragging.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble && d_move.get() {
+                                jump_to(ev.position.x, &h_move);
+                                window.refresh();
+                            }
+                        });
+
+                        let d_up = dragging.clone();
+                        window.on_mouse_event(move |_ev: &MouseUpEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble && d_up.get() {
+                                d_up.set(false);
+                                window.refresh();
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element(),
     )
 }
 
@@ -5167,6 +5522,63 @@ mod tests {
         assert_eq!(apply_h_scroll_delta(0.0, -120.0, max_h), 120.0);
         assert_eq!(apply_h_scroll_delta(120.0, 500.0, max_h), 0.0);
         assert_eq!(apply_h_scroll_delta(max_h - 10.0, -100.0, max_h), max_h);
+
+        // Axis lock keeps horizontal gestures strictly horizontal (even with stray diagonal dy)
+        // and vertical gestures strictly vertical until a new gesture or timeout.
+        let t0 = std::time::Instant::now();
+        let mut lock = ScrollAxisLock::default();
+        assert_eq!(
+            classify_scroll_axis(&mut lock, -14.0, 4.0, false, TouchPhase::Started, t0),
+            Some(ScrollAxis::Horizontal)
+        );
+        // Diagonal jitter mid-swipe stays locked Horizontal
+        assert_eq!(
+            classify_scroll_axis(
+                &mut lock,
+                -3.0,
+                9.0,
+                false,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(16)
+            ),
+            Some(ScrollAxis::Horizontal)
+        );
+        // Fresh vertical gesture locks Vertical
+        assert_eq!(
+            classify_scroll_axis(
+                &mut lock,
+                3.0,
+                -18.0,
+                false,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(40)
+            ),
+            Some(ScrollAxis::Vertical)
+        );
+        // Shift + vertical wheel forces Horizontal
+        assert_eq!(
+            classify_scroll_axis(
+                &mut lock,
+                0.0,
+                -24.0,
+                true,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(56)
+            ),
+            Some(ScrollAxis::Horizontal)
+        );
+
+        // Caret / search hit horizontal auto-follow scrolls right for far columns and back left for col 0
+        let h_cell = Cell::new(0.0f32);
+        let long_line = "x".repeat(220);
+        assert!(ensure_h_scroll_col_visible(
+            &h_cell, &long_line, 180, 13.0, 500.0, 60.0, 220
+        ));
+        assert!(h_cell.get() > 500.0);
+        assert!(ensure_h_scroll_col_visible(
+            &h_cell, &long_line, 0, 13.0, 500.0, 60.0, 220
+        ));
+        assert_eq!(h_cell.get(), 0.0);
 
         // Overview gutter ratio maps top/middle/bottom cleanly
         assert_eq!(overview_ratio_to_scroll_y(100.0, 100.0, 500.0, 200, 20.0, 3500.0), 0.0);

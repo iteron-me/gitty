@@ -65,7 +65,8 @@ use crate::log_pane::{
     extract_tracked_dirs, filter_repo_paths, render_log_view,
 };
 use crate::merge_pane::{
-    LoadedMerge3, MergeCaret, MergePaneCallbacks, MergePaneProps, render_merge_pane,
+    LoadedMerge3, MergeCaret, MergePaneCallbacks, MergePaneLayoutCache, MergePaneProps,
+    render_merge_pane,
 };
 use crate::push_modal::{
     PushModalState, PushOutcomeSummary, PushRepoItem, filter_push_repos,
@@ -690,6 +691,7 @@ pub struct JetDiffApp {
     log_readonly_selection: Option<ReadOnlySelection>,
     commit_diff_layout: DiffPaneLayoutCache,
     log_diff_layout: DiffPaneLayoutCache,
+    merge_layout: MergePaneLayoutCache,
     diff_split_ratio: f32,
     dragging_diff_split: Option<SplitDragEdge>,
     /// Undo stack for instant one-click hunk reverts: `(repo_root, file_key, rel_path, previous_disk_text)`.
@@ -780,6 +782,7 @@ pub struct JetDiffApp {
     live_hl_gen: u64,
     toast_gen: u64,
     toast_last_seen: Option<String>,
+    toast_hovered: bool,
     suppress_watcher_until: Option<std::time::Instant>,
     initial_select_file: Option<String>,
     initial_compare_top_two: bool,
@@ -1354,6 +1357,7 @@ impl JetDiffApp {
             log_readonly_selection: None,
             commit_diff_layout: DiffPaneLayoutCache::default(),
             log_diff_layout: DiffPaneLayoutCache::default(),
+            merge_layout: MergePaneLayoutCache::default(),
             diff_split_ratio: saved_ui_prefs.diff_split_ratio,
             dragging_diff_split: None,
             hunk_revert_undo: Vec::new(),
@@ -1438,6 +1442,7 @@ impl JetDiffApp {
             live_hl_gen: 0,
             toast_gen: 0,
             toast_last_seen: None,
+            toast_hovered: false,
             suppress_watcher_until: None,
             initial_select_file: opts.select_file,
             initial_compare_top_two: opts.compare_top_two,
@@ -3357,6 +3362,15 @@ impl JetDiffApp {
                     .scroll_to_item(hit.row_index, ScrollStrategy::Center);
             }
         }
+        if let Some(loaded) = &self.diff_loaded {
+            self.commit_diff_layout.ensure_search_hit_visible(
+                loaded,
+                self.diff_mode,
+                hit,
+                self.code_font_size,
+                self.blame_enabled,
+            );
+        }
     }
 
     fn scroll_log_search_hit(&self, hit: &SearchHit) {
@@ -3384,6 +3398,15 @@ impl JetDiffApp {
                 self.log_diff_unified_scroll
                     .scroll_to_item(hit.row_index, ScrollStrategy::Center);
             }
+        }
+        if let Some(loaded) = &self.log_diff_loaded {
+            self.log_diff_layout.ensure_search_hit_visible(
+                loaded,
+                self.diff_mode,
+                hit,
+                self.code_font_size,
+                false,
+            );
         }
     }
 
@@ -4828,6 +4851,15 @@ impl JetDiffApp {
         }) {
             self.diff_right_scroll
                 .scroll_to_item(row_idx, ScrollStrategy::Nearest);
+        }
+        if let Some(line_text) = ed.lines.get(target_line) {
+            self.commit_diff_layout.ensure_right_col_visible(
+                line_text,
+                ed.cursor.col,
+                self.code_font_size,
+                self.blame_enabled,
+                loaded.right_max_line_cols,
+            );
         }
     }
 
@@ -11275,6 +11307,20 @@ impl JetDiffApp {
                     cx.stop_propagation();
                     return;
                 }
+                "space"
+                    if !self.file_filter_open
+                        && self.file_tree_focus.is_focused(window)
+                        && self.changes_scope == ChangesScope::Working =>
+                {
+                    if self.selected_file_keys.len() > 1 {
+                        let keys: Vec<String> = self.selected_file_keys.iter().cloned().collect();
+                        self.toggle_paths_group_check(&keys, cx);
+                    } else if let Some(path) = self.selected_file_path.clone() {
+                        self.toggle_file_check(&path, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 "escape" if self.file_filter_open => {
                     self.close_file_filter(true, window, cx);
                     cx.stop_propagation();
@@ -12387,6 +12433,7 @@ impl JetDiffApp {
                 match loaded {
                     Ok(m) => {
                         let first_row = m.row_index_for_conflict(0);
+                        app.merge_layout.reset_h_scroll();
                         app.merge_loaded = Some(m);
                         if let Some(r) = first_row {
                             app.merge_scroll.scroll_to_item(r, ScrollStrategy::Center);
@@ -12572,11 +12619,13 @@ impl JetDiffApp {
     }
 
     fn ensure_merge_caret_visible(&self) {
-        if let Some(merge) = &self.merge_loaded
-            && let Some(row) = merge.row_index_for_caret()
-        {
-            self.merge_scroll
-                .scroll_to_item(row, ScrollStrategy::Nearest);
+        if let Some(merge) = &self.merge_loaded {
+            if let Some(row) = merge.row_index_for_caret() {
+                self.merge_scroll
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+            self.merge_layout
+                .ensure_center_caret_visible(merge, self.code_font_size);
         }
     }
 
@@ -13286,6 +13335,7 @@ impl JetDiffApp {
             .child(render_merge_pane(MergePaneProps {
                 merge,
                 scroll: &self.merge_scroll,
+                layout_cache: &self.merge_layout,
                 center_focus: &self.merge_editor_focus,
                 center_focused,
                 code_font_size: self.code_font_size,
@@ -20736,12 +20786,28 @@ impl Render for JetDiffApp {
                         return;
                     }
                     ActiveView::Commit => {
+                        let prefill = this.current_single_line_diff_selection(false);
                         this.diff_search_open = true;
+                        this.diff_search_input.update(cx, |inp, cx| {
+                            if let Some(sel) = prefill {
+                                inp.set_text(sel, cx);
+                            }
+                            inp.select_all(cx);
+                        });
+                        this.recompute_commit_search(cx);
                         let fh = this.diff_search_input.focus_handle(cx);
                         window.focus(&fh, cx);
                     }
                     ActiveView::Log if this.log_selected_file.is_some() => {
+                        let prefill = this.current_single_line_diff_selection(true);
                         this.log_search_open = true;
+                        this.log_search_input.update(cx, |inp, cx| {
+                            if let Some(sel) = prefill {
+                                inp.set_text(sel, cx);
+                            }
+                            inp.select_all(cx);
+                        });
+                        this.recompute_log_search(cx);
                         let fh = this.log_search_input.focus_handle(cx);
                         window.focus(&fh, cx);
                     }
@@ -24969,28 +25035,75 @@ impl JetDiffApp {
         )
     }
 
+    fn current_single_line_diff_selection(&self, is_log: bool) -> Option<String> {
+        let candidate = if is_log {
+            let sel = self.log_readonly_selection.as_ref()?;
+            let (st, en) = sel.ordered();
+            if st.line != en.line || sel.is_empty() {
+                return None;
+            }
+            let loaded = self.log_diff_loaded.as_ref()?;
+            let src = if sel.is_right {
+                &loaded.pair.new_text
+            } else {
+                &loaded.pair.old_text
+            };
+            sel.extract_text(src)
+        } else if let Some(ed) = self.code_editor.as_ref().filter(|e| e.has_selection()) {
+            let (st, en) = ed.ordered_selection();
+            if st.line != en.line {
+                return None;
+            }
+            ed.selected_text()
+        } else {
+            let sel = self.readonly_selection.as_ref()?;
+            let (st, en) = sel.ordered();
+            if st.line != en.line || sel.is_empty() {
+                return None;
+            }
+            let loaded = self.diff_loaded.as_ref()?;
+            let src = if sel.is_right {
+                &loaded.pair.new_text
+            } else {
+                &loaded.pair.old_text
+            };
+            sel.extract_text(src)
+        };
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > 120 {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn schedule_toast_dismiss(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let epoch = self.toast_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_gen == epoch && !app.toast_hovered {
+                    app.status_banner = None;
+                    app.toast_last_seen = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn render_floating_toast(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.status_banner.clone()?;
 
         // Auto-schedule dismiss timer whenever a new toast message appears
         if self.toast_last_seen.as_deref() != Some(banner.message.as_str()) {
             self.toast_last_seen = Some(banner.message.clone());
-            self.toast_gen = self.toast_gen.wrapping_add(1);
-            let epoch = self.toast_gen;
-            let delay_ms = if banner.is_error { 4500 } else { 2600 };
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay_ms))
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    if app.toast_gen == epoch {
-                        app.status_banner = None;
-                        app.toast_last_seen = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            self.toast_hovered = false;
+            let delay_ms = if banner.is_error { 6500 } else { 2600 };
+            self.schedule_toast_dismiss(delay_ms, cx);
         }
 
         let theme = self.theme;
@@ -25004,61 +25117,120 @@ impl JetDiffApp {
         } else {
             theme.border_strong
         };
+        let copy_msg = banner.message.clone();
+        let is_error = banner.is_error;
 
-        Some(
+        let mut msg_el = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .text_size(px(12.0))
+            .text_color(theme.text_bright);
+        if is_error {
+            msg_el = msg_el.line_height(px(17.0)).child(banner.message);
+        } else {
+            msg_el = msg_el.whitespace_nowrap().child(banner.message);
+        }
+
+        let mut toast = div()
+            .id("floating-toast")
+            .occlude()
+            .absolute()
+            .bottom(px(16.0))
+            .right(px(18.0))
+            .max_w(px(if is_error { 480.0 } else { 420.0 }))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(border_color)
+            .shadow_lg()
+            .flex()
+            .gap(px(8.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.toast_hovered = *hovered;
+                if !hovered && this.status_banner.is_some() {
+                    this.schedule_toast_dismiss(1800, cx);
+                }
+            }));
+
+        toast = if is_error {
+            toast.items_start()
+        } else {
+            toast.items_center()
+        };
+
+        let mut dot = div()
+            .w(px(7.0))
+            .h(px(7.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(dot_color);
+        if is_error {
+            dot = dot.mt(px(5.0));
+        }
+        toast = toast.child(dot).child(msg_el);
+
+        if is_error {
+            toast = toast.child(
+                div()
+                    .id("toast-copy")
+                    .mt(px(1.0))
+                    .flex_shrink_0()
+                    .p(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.button_hover))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            crate::ui_helpers::GittyTooltip::new("Copy error message", None)
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_msg.clone()));
+                            this.status_banner = Some(StatusBanner {
+                                is_error: false,
+                                message: "Copied error message".to_string(),
+                            });
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .data(icons::COPY)
+                            .size(px(12.0))
+                            .text_color(theme.text_muted),
+                    ),
+            );
+        }
+
+        toast = toast.child(
             div()
-                .absolute()
-                .bottom(px(16.0))
-                .right(px(18.0))
-                .max_w(px(420.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(theme.surface_elevated)
-                .border_1()
-                .border_color(border_color)
-                .shadow_lg()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(dot_color),
+                .id("toast-dismiss")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .hover(|s| s.text_color(theme.text_bright))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.status_banner = None;
+                        this.toast_last_seen = None;
+                        this.toast_hovered = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_bright)
-                        .child(banner.message),
-                )
-                .child(
-                    div()
-                        .id("toast-dismiss")
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .hover(|s| s.text_color(theme.text_bright))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.status_banner = None;
-                                this.toast_last_seen = None;
-                                cx.notify();
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child("✕"),
-                )
-                .into_any_element(),
-        )
+                .child("✕"),
+        );
+
+        Some(toast.into_any_element())
     }
 }
 
@@ -25484,6 +25656,41 @@ fn cli_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_ephemeral_bundle_path(path: &std::path::Path) -> bool {
+    if path.starts_with("/Volumes") {
+        return true;
+    }
+    path.components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_cli_source_with<FIsFile>(
+    detected_src: PathBuf,
+    system_cli: &std::path::Path,
+    user_cli: Option<&std::path::Path>,
+    is_file: FIsFile,
+) -> anyhow::Result<PathBuf>
+where
+    FIsFile: Fn(&std::path::Path) -> bool,
+{
+    if !is_macos_ephemeral_bundle_path(&detected_src) {
+        return Ok(detected_src);
+    }
+    if is_file(system_cli) {
+        return Ok(system_cli.to_path_buf());
+    }
+    if let Some(u) = user_cli
+        && is_file(u)
+    {
+        return Ok(u.to_path_buf());
+    }
+    anyhow::bail!(
+        "Gitty is running from a read-only macOS sandbox or DMG. Move Gitty.app to /Applications and open it from there before installing the gitty CLI."
+    );
+}
+
 fn is_cli_present_in_dirs(dirs: &[PathBuf]) -> bool {
     let name = cli_binary_name();
     let current_exe = std::env::current_exe()
@@ -25495,12 +25702,18 @@ fn is_cli_present_in_dirs(dirs: &[PathBuf]) -> bool {
         if !candidate.is_file() {
             return false;
         }
+        let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        // Treat symlinks pointing into macOS AppTranslocation or mounted DMG volumes as invalid
+        // so the user is prompted to repair them to /Applications/Gitty.app.
+        #[cfg(target_os = "macos")]
+        if is_macos_ephemeral_bundle_path(&resolved) {
+            return false;
+        }
         // On case-insensitive filesystems (Windows NTFS), `{app}\Gitty.exe` must not match `gitty.exe`.
-        if let Some(ref me) = current_exe {
-            let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-            if &resolved == me {
-                return false;
-            }
+        if let Some(ref me) = current_exe
+            && &resolved == me
+        {
+            return false;
         }
         true
     })
@@ -25635,6 +25848,17 @@ fn install_gitty_cli() -> anyhow::Result<CliInstallOutcome> {
             )
         })?;
     let gitty_src = std::fs::canonicalize(&gitty_src).unwrap_or(gitty_src);
+    #[cfg(target_os = "macos")]
+    let gitty_src = {
+        let user_cli = user_home_dir()
+            .map(|h| h.join("Applications/Gitty.app/Contents/Resources/bin/gitty"));
+        resolve_macos_cli_source_with(
+            gitty_src,
+            std::path::Path::new("/Applications/Gitty.app/Contents/Resources/bin/gitty"),
+            user_cli.as_deref(),
+            |p| p.is_file(),
+        )?
+    };
 
     #[cfg(target_os = "windows")]
     {
@@ -26314,5 +26538,52 @@ mod cli_install_tests {
         assert_eq!(loaded.get("/tmp/demo-repo"), Some(&snap));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cli_source_redirects_away_from_app_translocation() {
+        let sys_cli = std::path::Path::new("/Applications/Gitty.app/Contents/Resources/bin/gitty");
+        let user_cli =
+            std::path::Path::new("/Users/test/Applications/Gitty.app/Contents/Resources/bin/gitty");
+        let translocated = PathBuf::from(
+            "/private/var/folders/6m/abc/T/AppTranslocation/UUID/d/Gitty.app/Contents/Resources/bin/gitty",
+        );
+
+        // Redirects translocated binary to installed /Applications bundle
+        assert_eq!(
+            resolve_macos_cli_source_with(
+                translocated.clone(),
+                sys_cli,
+                Some(user_cli),
+                |p| p == sys_cli
+            )
+            .unwrap(),
+            sys_cli
+        );
+        // Falls back to ~/Applications bundle if /Applications copy does not exist
+        assert_eq!(
+            resolve_macos_cli_source_with(
+                translocated.clone(),
+                sys_cli,
+                Some(user_cli),
+                |p| p == user_cli
+            )
+            .unwrap(),
+            user_cli
+        );
+        // Rejects creating a persistent symlink into AppTranslocation if no installed bundle exists
+        assert!(
+            resolve_macos_cli_source_with(translocated, sys_cli, Some(user_cli), |_| false)
+                .is_err()
+        );
+        // Normal /Applications path passes straight through
+        assert_eq!(
+            resolve_macos_cli_source_with(sys_cli.to_path_buf(), sys_cli, Some(user_cli), |_| {
+                false
+            })
+            .unwrap(),
+            sys_cli
+        );
     }
 }

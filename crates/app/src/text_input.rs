@@ -112,6 +112,16 @@ impl TextInput {
         cx.notify();
     }
 
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if !self.content.is_empty() {
+            self.selection_anchor = Some(0);
+            self.cursor = self.content.len();
+            self.marked_range = None;
+            self.preferred_x = None;
+            cx.notify();
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if !self.content.is_empty() {
             self.push_undo();

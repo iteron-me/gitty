@@ -174,6 +174,9 @@ fn find_gitty_binary() -> Option<PathBuf> {
     // 1. Inside Gitty.app bundle (Contents/Resources/bin/gitty -> Contents/MacOS/Gitty),
     //    Windows install layout ({app}\bin\gitty.exe -> {app}\Gitty.exe),
     //    or dev build sibling (gitty-gui / gitty-gui.exe)
+    #[cfg(target_os = "macos")]
+    let mut ephemeral_bundle_fallback: Option<PathBuf> = None;
+
     if let Some(ref resolved) = self_exe
         && let Some(dir) = resolved.parent()
     {
@@ -181,7 +184,14 @@ fn find_gitty_binary() -> Option<PathBuf> {
         {
             let bundle_bin = dir.join("../../MacOS/Gitty");
             if is_valid_gui_candidate(&bundle_bin) {
-                return Some(bundle_bin);
+                let canon = std::fs::canonicalize(&bundle_bin).unwrap_or(bundle_bin);
+                if is_macos_ephemeral_bundle_path(&canon) {
+                    // Never prefer an AppTranslocation or /Volumes DMG binary when a real
+                    // /Applications or ~/Applications bundle is installed.
+                    ephemeral_bundle_fallback = Some(canon);
+                } else {
+                    return Some(canon);
+                }
             }
         }
         #[cfg(target_os = "windows")]
@@ -218,7 +228,10 @@ fn find_gitty_binary() -> Option<PathBuf> {
                 .map(|h| h.join("Applications/Gitty.app/Contents/MacOS/Gitty"))
                 .unwrap_or_default(),
         ];
-        candidates.into_iter().find(|c| is_valid_gui_candidate(c))
+        candidates
+            .into_iter()
+            .find(|c| is_valid_gui_candidate(c))
+            .or(ephemeral_bundle_fallback)
     }
     #[cfg(target_os = "windows")]
     {
@@ -236,6 +249,15 @@ fn find_gitty_binary() -> Option<PathBuf> {
     {
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_ephemeral_bundle_path(path: &Path) -> bool {
+    if path.starts_with("/Volumes") {
+        return true;
+    }
+    path.components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
 }
 
 #[cfg(target_os = "macos")]
@@ -297,4 +319,22 @@ fn main() -> Result<()> {
     bail!(
         "Could not locate Gitty application binary. Reinstall Gitty, build with `cargo build --release`, or set GITTY_BIN."
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_app_translocation_and_dmg_volume_paths() {
+        assert!(is_macos_ephemeral_bundle_path(Path::new(
+            "/private/var/folders/6m/abc/T/AppTranslocation/UUID/d/Gitty.app/Contents/MacOS/Gitty"
+        )));
+        assert!(is_macos_ephemeral_bundle_path(Path::new(
+            "/Volumes/Gitty/Gitty.app/Contents/MacOS/Gitty"
+        )));
+        assert!(!is_macos_ephemeral_bundle_path(Path::new(
+            "/Applications/Gitty.app/Contents/MacOS/Gitty"
+        )));
+    }
 }

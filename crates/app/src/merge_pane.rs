@@ -5,9 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, FocusHandle, FontStyle, FontWeight, KeyDownEvent, MouseButton,
-    Pixels, SharedString, StyledText, TextRun, UniformListScrollHandle, Window, canvas, div, fill,
-    point, prelude::*, px, size, svg, uniform_list,
+    AnyElement, App, Bounds, FocusHandle, FontStyle, FontWeight, HitboxBehavior, KeyDownEvent,
+    MouseButton, Pixels, SharedString, StyledText, TextRun, UniformListScrollHandle, Window,
+    canvas, div, fill, point, prelude::*, px, size, svg, uniform_list,
 };
 use jetdiff_diff_engine::{
     ConflictResolution, GutterSideAction, Merge3Document, MergeCell, MergeCellStyle, MergeChunk,
@@ -18,6 +18,11 @@ use jetdiff_syntax::{FileHighlights, highlight_file};
 use jetdiff_theme::{JetBrainsDarkTheme, icons, metrics};
 
 use crate::code_editor::{next_char_boundary, prev_char_boundary, snap_char_boundary, utf8_to_utf16, utf16_to_utf8};
+use crate::diff_pane::{
+    HScrollCaptureSpec, ScrollAxisLock, ensure_h_scroll_col_visible,
+    estimate_max_line_display_cols_single, max_h_scroll_px, register_pane_h_scroll_capture,
+    render_h_scroll_indicator,
+};
 use crate::ui_helpers::{build_code_runs, code_font, file_type_icon, icon_button};
 
 const GUTTER_ACTION_COL_W: f32 = 36.0;
@@ -107,6 +112,70 @@ impl MergeSideSelection {
 }
 
 #[derive(Clone)]
+pub struct MergePaneLayoutCache {
+    left_h_scroll_x: Rc<Cell<f32>>,
+    center_h_scroll_x: Rc<Cell<f32>>,
+    right_h_scroll_x: Rc<Cell<f32>>,
+    left_h_dragging: Rc<Cell<bool>>,
+    center_h_dragging: Rc<Cell<bool>>,
+    right_h_dragging: Rc<Cell<bool>>,
+    left_scroll_axis: Rc<Cell<ScrollAxisLock>>,
+    center_scroll_axis: Rc<Cell<ScrollAxisLock>>,
+    right_scroll_axis: Rc<Cell<ScrollAxisLock>>,
+    col_width: Rc<Cell<f32>>,
+}
+
+impl Default for MergePaneLayoutCache {
+    fn default() -> Self {
+        Self {
+            left_h_scroll_x: Rc::new(Cell::new(0.0)),
+            center_h_scroll_x: Rc::new(Cell::new(0.0)),
+            right_h_scroll_x: Rc::new(Cell::new(0.0)),
+            left_h_dragging: Rc::new(Cell::new(false)),
+            center_h_dragging: Rc::new(Cell::new(false)),
+            right_h_dragging: Rc::new(Cell::new(false)),
+            left_scroll_axis: Rc::new(Cell::new(ScrollAxisLock::default())),
+            center_scroll_axis: Rc::new(Cell::new(ScrollAxisLock::default())),
+            right_scroll_axis: Rc::new(Cell::new(ScrollAxisLock::default())),
+            col_width: Rc::new(Cell::new(360.0)),
+        }
+    }
+}
+
+impl MergePaneLayoutCache {
+    pub fn reset_h_scroll(&self) {
+        self.left_h_scroll_x.set(0.0);
+        self.center_h_scroll_x.set(0.0);
+        self.right_h_scroll_x.set(0.0);
+        self.left_h_dragging.set(false);
+        self.center_h_dragging.set(false);
+        self.right_h_dragging.set(false);
+        self.left_scroll_axis.set(ScrollAxisLock::default());
+        self.center_scroll_axis.set(ScrollAxisLock::default());
+        self.right_scroll_axis.set(ScrollAxisLock::default());
+    }
+
+    pub fn ensure_center_caret_visible(&self, merge: &LoadedMerge3, font_size: f32) {
+        let Some(caret) = merge.caret else {
+            return;
+        };
+        let Some(line_text) = merge.current_line_text() else {
+            return;
+        };
+        let inset = LINE_NO_COL_W + CODE_PAD_X * 2.0;
+        ensure_h_scroll_col_visible(
+            &self.center_h_scroll_x,
+            &line_text,
+            caret.col,
+            font_size,
+            self.col_width.get().max(240.0),
+            inset,
+            merge.center_max_line_cols,
+        );
+    }
+}
+
+#[derive(Clone)]
 pub struct LoadedMerge3 {
     pub repo_root: PathBuf,
     pub repo_rel: String,
@@ -126,6 +195,9 @@ pub struct LoadedMerge3 {
     pub marked_range: Option<(usize, usize, Range<usize>)>,
     pub undo_stack: Vec<(Vec<MergeChunk>, Option<MergeCaret>)>,
     pub redo_stack: Vec<(Vec<MergeChunk>, Option<MergeCaret>)>,
+    pub left_max_line_cols: usize,
+    pub center_max_line_cols: usize,
+    pub right_max_line_cols: usize,
 }
 
 impl LoadedMerge3 {
@@ -147,6 +219,15 @@ impl LoadedMerge3 {
         };
         let (rows, center_text) = doc.build_display_rows();
         let path = stages.path.clone();
+        let (left_max_line_cols, center_max_line_cols, right_max_line_cols) = if stages.is_binary {
+            (0, 0, 0)
+        } else {
+            (
+                estimate_max_line_display_cols_single(&doc.ours_full_text),
+                estimate_max_line_display_cols_single(&center_text),
+                estimate_max_line_display_cols_single(&doc.theirs_full_text),
+            )
+        };
         let (ours_hl, center_hl, theirs_hl) = if stages.is_binary {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -181,6 +262,9 @@ impl LoadedMerge3 {
             marked_range: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            left_max_line_cols,
+            center_max_line_cols,
+            right_max_line_cols,
         }
     }
 
@@ -188,6 +272,7 @@ impl LoadedMerge3 {
         let (rows, center_text) = self.doc.build_display_rows();
         self.rows = Arc::new(rows);
         if !self.stages.is_binary {
+            self.center_max_line_cols = estimate_max_line_display_cols_single(&center_text);
             self.center_highlights = Arc::new(highlight_file(&self.stages.path, &center_text));
         }
         self.clamp_caret();
@@ -1100,6 +1185,7 @@ pub struct MergePaneCallbacks {
 pub struct MergePaneProps<'a> {
     pub merge: &'a LoadedMerge3,
     pub scroll: &'a UniformListScrollHandle,
+    pub layout_cache: &'a MergePaneLayoutCache,
     pub center_focus: &'a FocusHandle,
     pub center_focused: bool,
     pub code_font_size: f32,
@@ -1179,12 +1265,15 @@ fn render_side_readonly_cell(
     extends_eol: bool,
     line_height: f32,
     font_size: f32,
+    h_scroll_x: f32,
+    h_scroll_cell: &Rc<Cell<f32>>,
     theme: &JetBrainsDarkTheme,
     on_mouse_down: SideMouseDownCb,
     on_mouse_drag: SideMouseDragCb,
 ) -> AnyElement {
     let bg = cell_bg(cell.style, theme);
     let gutter_text = cell.line_no.map(|n| n.to_string()).unwrap_or_default();
+    let shift_x = h_scroll_x.max(0.0);
 
     let mut code_box = div()
         .relative()
@@ -1195,6 +1284,12 @@ fn render_side_readonly_cell(
         .flex()
         .items_center()
         .overflow_hidden();
+
+    let mut shifted = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .ml(px(-shift_x));
 
     if !cell.text.is_empty() {
         let spans = cell
@@ -1213,11 +1308,9 @@ fn render_side_readonly_cell(
             theme,
         );
         let styled = StyledText::new(SharedString::from(cell.text.clone())).with_runs(runs);
-        code_box = code_box.child(
+        shifted = shifted.child(
             div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
+                .flex_shrink_0()
                 .whitespace_nowrap()
                 .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
                 .text_size(px(font_size))
@@ -1227,14 +1320,15 @@ fn render_side_readonly_cell(
     }
 
     if extends_eol {
-        code_box = code_box.child(
+        shifted = shifted.child(
             div()
-                .h_full()
+                .h(px(line_height))
                 .w(px(if cell.text.is_empty() { 10.0 } else { 8.0 }))
                 .flex_shrink_0()
                 .bg(theme.code_selection_bg),
         );
     }
+    code_box = code_box.child(shifted);
 
     let origin_x_cell = Rc::new(Cell::new(0.0f32));
     let origin_x_capture = origin_x_cell.clone();
@@ -1277,12 +1371,15 @@ fn render_side_readonly_cell(
     if let Some(lidx) = cell.line_index {
         let txt_down = cell.text.clone();
         let ox_down = origin_x_cell.clone();
+        let hx_down = h_scroll_cell.clone();
         let txt_drag = cell.text.clone();
         let ox_drag = origin_x_cell;
+        let hx_drag = h_scroll_cell.clone();
         row = row
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                let local_x = f32::from(ev.position.x) - ox_down.get() - CODE_PAD_X;
+                let local_x =
+                    f32::from(ev.position.x) - ox_down.get() - CODE_PAD_X + hx_down.get().max(0.0);
                 let col = compute_col_for_local_x(&txt_down, local_x, font_size, window);
                 on_mouse_down(
                     is_left,
@@ -1296,7 +1393,8 @@ fn render_side_readonly_cell(
             })
             .on_mouse_move(move |ev, window, cx| {
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    let local_x = f32::from(ev.position.x) - ox_drag.get() - CODE_PAD_X;
+                    let local_x = f32::from(ev.position.x) - ox_drag.get() - CODE_PAD_X
+                        + hx_drag.get().max(0.0);
                     let col = compute_col_for_local_x(&txt_drag, local_x, font_size, window);
                     on_mouse_drag(is_left, lidx, col, window, cx);
                 }
@@ -1319,6 +1417,8 @@ fn render_center_editable_cell(
     extends_eol: bool,
     line_height: f32,
     font_size: f32,
+    h_scroll_x: f32,
+    h_scroll_cell: &Rc<Cell<f32>>,
     theme: &JetBrainsDarkTheme,
     on_mouse_down: CenterMouseDownCb,
     on_mouse_drag: CenterMouseDragCb,
@@ -1331,6 +1431,7 @@ fn render_center_editable_cell(
         base_bg
     };
     let gutter_text = cell.line_no.map(|n| n.to_string()).unwrap_or_default();
+    let shift_x = h_scroll_x.max(0.0);
 
     let show_placeholder = placeholder.filter(|_| !is_active_line && cell.text.is_empty());
 
@@ -1355,44 +1456,52 @@ fn render_center_editable_cell(
                 .text_color(theme.git_conflict)
                 .child(ph.to_string()),
         );
-    } else if !cell.text.is_empty() {
-        let spans = cell
-            .line_index
-            .and_then(|idx| highlights.get(idx))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let runs = build_code_runs(
-            &cell.text,
-            spans,
-            &[],
-            None,
-            &[],
-            None,
-            sel_range.as_ref(),
-            theme,
-        );
-        let styled = StyledText::new(SharedString::from(cell.text.clone())).with_runs(runs);
-        code_box = code_box.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
-                .text_size(px(font_size))
-                .line_height(px(line_height))
-                .child(styled),
-        );
-    }
+    } else {
+        let mut shifted = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .ml(px(-shift_x));
 
-    if extends_eol {
-        code_box = code_box.child(
-            div()
-                .h_full()
-                .w(px(if cell.text.is_empty() { 10.0 } else { 8.0 }))
-                .flex_shrink_0()
-                .bg(theme.code_selection_bg),
-        );
+        if !cell.text.is_empty() {
+            let spans = cell
+                .line_index
+                .and_then(|idx| highlights.get(idx))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let runs = build_code_runs(
+                &cell.text,
+                spans,
+                &[],
+                None,
+                &[],
+                None,
+                sel_range.as_ref(),
+                theme,
+            );
+            let styled = StyledText::new(SharedString::from(cell.text.clone())).with_runs(runs);
+            shifted = shifted.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font(code_font(FontWeight::NORMAL, FontStyle::Normal))
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .child(styled),
+            );
+        }
+
+        if extends_eol {
+            shifted = shifted.child(
+                div()
+                    .h(px(line_height))
+                    .w(px(if cell.text.is_empty() { 10.0 } else { 8.0 }))
+                    .flex_shrink_0()
+                    .bg(theme.code_selection_bg),
+            );
+        }
+
+        code_box = code_box.child(shifted);
     }
 
     // Track exact screen X of the code area for pixel-accurate click-to-column & caret paint.
@@ -1426,14 +1535,14 @@ fn render_center_editable_cell(
                     );
                     shaped.x_for_index(c)
                 };
-                let caret_bounds = Bounds::new(
-                    point(
-                        bounds.origin.x + px(CODE_PAD_X) + caret_x,
-                        bounds.origin.y + px(2.0),
-                    ),
-                    size(px(1.8), (bounds.size.height - px(4.0)).max(px(12.0))),
-                );
-                window.paint_quad(fill(caret_bounds, caret_color));
+                let draw_x = bounds.origin.x + px(CODE_PAD_X) + caret_x - px(shift_x);
+                if draw_x >= bounds.origin.x && draw_x <= bounds.origin.x + bounds.size.width {
+                    let caret_bounds = Bounds::new(
+                        point(draw_x, bounds.origin.y + px(2.0)),
+                        size(px(1.8), (bounds.size.height - px(4.0)).max(px(12.0))),
+                    );
+                    window.paint_quad(fill(caret_bounds, caret_color));
+                }
             }
         },
     )
@@ -1478,12 +1587,15 @@ fn render_center_editable_cell(
     if let Some(lidx) = center_chunk_line {
         let txt_down = cell.text.clone();
         let ox_down = origin_x_cell.clone();
+        let hx_down = h_scroll_cell.clone();
         let txt_drag = cell.text.clone();
         let ox_drag = origin_x_cell;
+        let hx_drag = h_scroll_cell.clone();
         row = row
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                let local_x = f32::from(ev.position.x) - ox_down.get() - CODE_PAD_X;
+                let local_x =
+                    f32::from(ev.position.x) - ox_down.get() - CODE_PAD_X + hx_down.get().max(0.0);
                 let col = compute_col_for_local_x(&txt_down, local_x, font_size, window);
                 on_mouse_down(
                     chunk_index,
@@ -1497,7 +1609,8 @@ fn render_center_editable_cell(
             })
             .on_mouse_move(move |ev, window, cx| {
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    let local_x = f32::from(ev.position.x) - ox_drag.get() - CODE_PAD_X;
+                    let local_x = f32::from(ev.position.x) - ox_drag.get() - CODE_PAD_X
+                        + hx_drag.get().max(0.0);
                     let col = compute_col_for_local_x(&txt_drag, local_x, font_size, window);
                     on_mouse_drag(chunk_index, lidx, col, window, cx);
                 }
@@ -2223,8 +2336,29 @@ pub fn render_merge_pane(props: MergePaneProps<'_>) -> AnyElement {
     let on_center_key = cb.on_center_key_down.clone();
     let on_reg_ime = cb.on_register_center_ime.clone();
     let fs = props.code_font_size;
+    let lc = props.layout_cache;
+    let left_h_list = lc.left_h_scroll_x.clone();
+    let center_h_list = lc.center_h_scroll_x.clone();
+    let right_h_list = lc.right_h_scroll_x.clone();
+    let col_inset = LINE_NO_COL_W + CODE_PAD_X * 2.0;
+    let col_w_now = lc.col_width.get().max(240.0);
+    let left_max_h = max_h_scroll_px(merge.left_max_line_cols, fs, col_w_now, col_inset);
+    let center_max_h = max_h_scroll_px(merge.center_max_line_cols, fs, col_w_now, col_inset);
+    let right_max_h = max_h_scroll_px(merge.right_max_line_cols, fs, col_w_now, col_inset);
+    if lc.left_h_scroll_x.get() > left_max_h {
+        lc.left_h_scroll_x.set(left_max_h);
+    }
+    if lc.center_h_scroll_x.get() > center_max_h {
+        lc.center_h_scroll_x.set(center_max_h);
+    }
+    if lc.right_h_scroll_x.get() > right_max_h {
+        lc.right_h_scroll_x.set(right_max_h);
+    }
 
     let list = uniform_list("merge-3way-list", row_count, move |range, _, _| {
+        let lh_x = left_h_list.get();
+        let ch_x = center_h_list.get();
+        let rh_x = right_h_list.get();
         range
             .map(|idx| match &rows[idx] {
                 MergeDisplayRow::ConflictHeader {
@@ -2418,6 +2552,8 @@ pub fn render_merge_pane(props: MergePaneProps<'_>) -> AnyElement {
                                     left_eol,
                                     line_height,
                                     fs,
+                                    lh_x,
+                                    &left_h_list,
                                     &theme,
                                     on_side_down.clone(),
                                     on_side_drag.clone(),
@@ -2449,6 +2585,8 @@ pub fn render_merge_pane(props: MergePaneProps<'_>) -> AnyElement {
                                     extends_eol,
                                     line_height,
                                     fs,
+                                    ch_x,
+                                    &center_h_list,
                                     &theme,
                                     on_center_down.clone(),
                                     on_center_drag.clone(),
@@ -2477,6 +2615,8 @@ pub fn render_merge_pane(props: MergePaneProps<'_>) -> AnyElement {
                                     right_eol,
                                     line_height,
                                     fs,
+                                    rh_x,
+                                    &right_h_list,
                                     &theme,
                                     on_side_down.clone(),
                                     on_side_drag.clone(),
@@ -2499,6 +2639,82 @@ pub fn render_merge_pane(props: MergePaneProps<'_>) -> AnyElement {
     .absolute()
     .inset_0();
 
+    let make_col_h_overlay = |max_cols: usize,
+                              max_h: f32,
+                              h_scroll: Rc<Cell<f32>>,
+                              dragging: Rc<Cell<bool>>,
+                              axis_lock: Rc<Cell<ScrollAxisLock>>,
+                              col_w_sink: Option<Rc<Cell<f32>>>| {
+        let h_cap = h_scroll.clone();
+        let cap_canvas = canvas(
+            move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _cx| {
+                let w = f32::from(bounds.size.width);
+                if let Some(ref sink) = col_w_sink {
+                    sink.set(w);
+                }
+                register_pane_h_scroll_capture(
+                    window,
+                    hitbox,
+                    HScrollCaptureSpec {
+                        pane_width: w,
+                        max_line_cols: max_cols,
+                        font_size: fs,
+                        line_height,
+                        left_inset: col_inset,
+                    },
+                    h_cap.clone(),
+                    axis_lock.clone(),
+                );
+            },
+        )
+        .absolute()
+        .inset_0();
+        let mut col = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(cap_canvas);
+        if let Some(h_bar) =
+            render_h_scroll_indicator(h_scroll, dragging, max_h, col_inset, &theme)
+        {
+            col = col.child(h_bar);
+        }
+        col
+    };
+
+    let h_scroll_overlay = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .child(make_col_h_overlay(
+            merge.left_max_line_cols,
+            left_max_h,
+            lc.left_h_scroll_x.clone(),
+            lc.left_h_dragging.clone(),
+            lc.left_scroll_axis.clone(),
+            None,
+        ))
+        .child(div().w(px(GUTTER_ACTION_COL_W)).h_full().flex_shrink_0())
+        .child(make_col_h_overlay(
+            merge.center_max_line_cols,
+            center_max_h,
+            lc.center_h_scroll_x.clone(),
+            lc.center_h_dragging.clone(),
+            lc.center_scroll_axis.clone(),
+            Some(lc.col_width.clone()),
+        ))
+        .child(div().w(px(GUTTER_ACTION_COL_W)).h_full().flex_shrink_0())
+        .child(make_col_h_overlay(
+            merge.right_max_line_cols,
+            right_max_h,
+            lc.right_h_scroll_x.clone(),
+            lc.right_h_dragging.clone(),
+            lc.right_scroll_axis.clone(),
+            None,
+        ));
+
     let body = div()
         .relative()
         .flex_1()
@@ -2511,6 +2727,7 @@ pub fn render_merge_pane(props: MergePaneProps<'_>) -> AnyElement {
         })
         .child(list)
         .child(ime_canvas)
+        .child(h_scroll_overlay)
         .into_any_element();
 
     let mut root = div()
