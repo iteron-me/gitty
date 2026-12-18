@@ -2,6 +2,32 @@
 
 All notable changes to **Gitty** are documented in this file (English & 简体中文).
 
+## [v0.1.3]
+
+### English
+#### Improvements
+- **Independent Per-Pane Horizontal Scrolling with Axis Locking (Diff & 3-Way Merge)**: Side-by-Side Diff and 3-Way Merge (`Local | Result | Incoming`) now scroll horizontally independently per column instead of moving neighboring panes together.
+  - Capture-phase gesture axis locking prevents stray vertical jitter during trackpad horizontal swipes and `Shift + Wheel`, and prevents accidental horizontal drift during vertical scrolling.
+  - Bottom horizontal scrollbars now support direct mouse click and drag, and inline editing carets plus `⌘F` / `Ctrl+F` search jumps automatically scroll horizontally to keep the target in view.
+- **Full Multi-Line Error Toasts with One-Click Copy**: Long error messages wrap cleanly across multiple lines instead of truncating, include a quick `Copy` icon, and pause auto-dismiss while hovered.
+- **Smarter `⌘F` / `Ctrl+F` Diff Search**: Pressing `⌘F` (`Ctrl+F`) with a single-line selection in Diff automatically prefills and highlights matches; reopening search selects the existing query so typing replaces it immediately.
+- **Keyboard Commit Selection in File Tree (`Space`)**: Press `Space` while focused on the Changes file tree to toggle commit checkboxes for the active file or multi-selected files alongside `↑` / `↓` navigation.
+
+#### Bug Fixes
+- **macOS `gitty` CLI Symlink Under App Translocation**: Prevented `Install gitty CLI` (`>_`) from creating symlinks pointing into ephemeral `AppTranslocation` or mounted `/Volumes/` paths, taught `gitty` CLI to bypass stale translocated symlinks in favor of `/Applications/Gitty.app`, and made the self-updater automatically repair existing broken CLI symlinks on upgrade.
+
+### 简体中文
+#### 体验优化
+- **Diff 与三栏合并单栏独立横向滚动（带手势轴锁定）**：并排 Diff 与 3-Way Merge（`Local | Result | Incoming`）改为每个代码栏独立横向滚动，不再左右联动。
+  - 在事件捕获阶段引入手势方向轴锁定，彻底消除触控板横向滑动与 `Shift + 滚轮` 时的上下画面抖动，以及上下滚动时的意外横向漂移。
+  - 底部横向滚动条支持直接鼠标点击/拖动；右侧原地编辑、三栏中间编辑及 `⌘F` / `Ctrl+F` 搜索跳转时自动横向跟随，确保光标与命中词始终留在视野内。
+- **错误 Toast 完整换行显示、一键复制与悬停停留**：较长的报错信息不再被单行截断，支持多行完整展示、右侧快捷复制图标，且鼠标悬停在 Toast 上时暂停自动消失。
+- **更顺手的 `⌘F` / `Ctrl+F` Diff 搜索**：在 Diff 中选中单行词句后按 `⌘F` 自动填入并立即高亮命中；再次打开搜索框时自动全选旧词，直接输入即替换。
+- **左侧文件树按 `Space` 一键勾选提交**：聚焦 Changes 文件树后，可配合 `↑` / `↓` 切文件、按 `Space` 快速勾选或取消当前文件（或已多选文件）的提交状态。
+
+#### 问题修复
+- **彻底修复 macOS App Translocation 下的 `gitty` CLI 软链问题**：安装 CLI（`>_`）不再把软链指向只读 `AppTranslocation` 或 `/Volumes/` 镜像路径；`gitty` 命令启动时自动绕过指向隔离路径的旧软链改启 `/Applications/Gitty.app`；自更新完成后也会自动修复既有异常软链。
+
 ## [v0.1.2]
 
 ### English
