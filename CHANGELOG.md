@@ -2,6 +2,48 @@
 
 All notable changes to **Gitty** are documented in this file (English & 简体中文).
 
+## [v0.1.2]
+
+### English
+#### New Features
+- **Diff Overview Gutter & Synchronized Horizontal Scrolling**: Navigate long diffs effortlessly with a 10px right-edge overview gutter and smooth horizontal scrolling across both Side-by-Side and Unified Diff views.
+  - The Overview Gutter displays color-coded added, modified, and deleted hunk markers plus search hits alongside a translucent viewport thumb; click or drag anywhere on the strip to jump immediately.
+  - Scroll long code lines smoothly with trackpad horizontal swipe or `Shift + Wheel` with synchronized left/right panes, accurate inline editing caret hit-testing, and a minimal bottom scroll indicator.
+- **Persistent `Pin` Snapshots Across Restarts**: Pinned incremental review baselines (`Since HH:MM`) now survive closing and reopening Gitty.
+  - Snapshots are saved per repository and branch (`~/.config/gitty/review_snapshots.json`), validated on reopen via `git cat-file -e`, and automatically cleared when manually unpinned (`×`) or switching branches.
+- **Commit Draft Auto-Save & Recent Commit History**: Never lose an unfinished commit message when switching repositories or restarting, and reuse recent messages in one click.
+  - Automatically persists drafts per repository and adds a `History` button next to `AI` in the commit box to pick from recent commit messages.
+- **Keyboard Shortcuts Cheatsheet (`⌘/` / `Ctrl+/`)**: Press `⌘/` (`Ctrl+/`) anytime to open a clean reference of navigation, diff, editing, and view shortcuts, paired with subtle quick hints when the working tree is clean.
+
+#### Improvements
+- **Persistent Visual & Layout Preferences**: Code font size, sidebar width, Diff view mode (Side-by-Side / Unified), `Fold Unchanged`, `Ignore Whitespace`, Tree/Flat file list mode, and Diff split ratio are now saved automatically across restarts.
+- **Click Diff Path to Copy & Cleaner Sync Toasts**: Click the relative file path in the Diff header to copy it immediately, and see concise human-readable summaries after `Fetch` and `Pull`.
+- **Faster Unchanged Refresh**: Added early content-fingerprint comparison to skip redundant diff and syntax highlighting work when background refreshes see identical file contents.
+
+#### Bug Fixes
+- **macOS Auto-Update Under App Translocation & DMG Launches**: Fixed `No write permission for /private/var/folders/...` when updating macOS installs running inside Gatekeeper's read-only `AppTranslocation` sandbox or directly from a mounted `/Volumes/...` DMG.
+  - The updater now automatically targets the writable `/Applications/Gitty.app` (or `~/Applications/Gitty.app`), clears quarantine attributes on install, and relaunches outside the read-only sandbox.
+
+### 简体中文
+#### 新增功能
+- **Diff 概览槽（Overview Gutter）与同步横向滚动**：在并排 Diff 与单栏 Unified Diff 视图中同时支持 10px 右侧变更概览槽与长代码行同步横向滚动。
+  - 右侧概览槽实时标出新增、修改、删除改动块与搜索命中位置，并带半透明可视区滑块；点击或拖动概览槽任意位置即可瞬间跳转。
+  - 支持触控板双指左右滑或 `Shift + 滚轮` 同步横向滚动超长代码行，精准兼容右侧原地编辑的光标/选区命中，并在底部显示极简滚动位置条。
+- **`Pin` 快照重启持久化**：锚定的「本轮改动」基线快照（`Since HH:MM`）现在在关闭并重启 Gitty 后自动恢复。
+  - 按仓库与分支保存在 `~/.config/gitty/review_snapshots.json`，重启打开仓库时自动校验底层 Git tree 对象是否有效；手动点 `×` 清除或切换分支时自动清理。
+- **Commit 草稿自动保存与历史记录复用**：切换仓库或重启 Gitty 不再丢失未发出的提交信息，并支持一键复用最近提交记录。
+  - 按仓库自动持久化 Commit 输入框草稿；输入框右下角 `AI` 按钮旁新增历史记录图标，点击可快速浏览并填入近期 Commit Message。
+- **快捷键速查弹窗（`⌘/` / `Ctrl+/`）**：随时按下 `⌘/`（Windows 为 `Ctrl+/`）打开分组快捷键速查面板；工作区干净的空态界面同步提供轻量化快捷提示。
+
+#### 体验优化
+- **界面与布局偏好持久化**：代码字号、左侧栏宽度、并排/单栏 Diff 模式、`Fold Unchanged`、`Ignore Whitespace`、文件树/平铺模式及 Diff 左右分栏比例均会在重启后自动记住。
+- **点击 Diff 路径复制与更清爽的同步提示**：点击 Diff 顶栏文件路径即可一键复制相对路径并弹出确认提示；`Fetch` / `Pull` 完成后展示精简清晰的同步摘要。
+- **无变化刷新短路提速**：后台刷新时先比对文件内容指纹，内容未变时直接跳过重复的 Diff 计算与语法高亮。
+
+#### 问题修复
+- **修复 macOS App Translocation 下自动更新报无写权限的问题**：修复从 GitHub 下载 `.dmg` 安装后因 macOS 隔离属性触发只读 `AppTranslocation` 沙盒（或直接从 `/Volumes/...` 运行）导致自动更新提示 `No write permission for /private/var/folders/...` 的问题。
+  - 更新器现会自动识别只读隔离/镜像路径，优先回落到可写的 `/Applications/Gitty.app`（或 `~/Applications/Gitty.app`）完成覆盖安装、清除隔离属性并重启脱离隔离。
+
 ## [v0.1.1]
 
 ### English
