@@ -469,16 +469,96 @@ pub fn download_and_prepare_update(release: &UpdateRelease) -> Result<PreparedUp
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_macos_target_app_bundle() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
-        for ancestor in resolved.ancestors() {
+fn is_macos_translocated_or_mounted_path(path: &Path) -> bool {
+    if path.starts_with("/Volumes") {
+        return true;
+    }
+    path.components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+}
+
+#[cfg(target_os = "macos")]
+fn is_dir_writable_probe(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".gitty-update-probe-{}", std::process::id()));
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn select_macos_target_app_bundle_with<FExists, FWritable>(
+    exe_path: Option<&Path>,
+    system_apps: &Path,
+    user_apps: Option<&Path>,
+    exists_dir: FExists,
+    is_writable: FWritable,
+) -> PathBuf
+where
+    FExists: Fn(&Path) -> bool,
+    FWritable: Fn(&Path) -> bool,
+{
+    if let Some(exe) = exe_path {
+        for ancestor in exe.ancestors() {
             if ancestor.extension().and_then(|e| e.to_str()) == Some("app") {
-                return ancestor.to_path_buf();
+                if !is_macos_translocated_or_mounted_path(ancestor) {
+                    return ancestor.to_path_buf();
+                }
+                break;
             }
         }
     }
-    PathBuf::from("/Applications/Gitty.app")
+
+    let system_app = system_apps.join("Gitty.app");
+    let user_app = user_apps.map(|d| d.join("Gitty.app"));
+
+    // 1. Prefer an existing writable installation (/Applications first, then ~/Applications).
+    if exists_dir(&system_app) && is_writable(system_apps) {
+        return system_app;
+    }
+    if let (Some(u_apps), Some(u_app)) = (user_apps, &user_app)
+        && exists_dir(u_app)
+        && is_writable(u_apps)
+    {
+        return u_app.clone();
+    }
+
+    // 2. Otherwise fall back to the first writable Applications folder.
+    if is_writable(system_apps) {
+        return system_app;
+    }
+    if let (Some(u_apps), Some(u_app)) = (user_apps, &user_app)
+        && is_writable(u_apps)
+    {
+        return u_app.clone();
+    }
+
+    system_app
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_target_app_bundle() -> PathBuf {
+    let resolved_exe = std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe));
+    let user_apps = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications"));
+    select_macos_target_app_bundle_with(
+        resolved_exe.as_deref(),
+        Path::new("/Applications"),
+        user_apps.as_deref(),
+        |p| p.is_dir(),
+        |dir| {
+            if !dir.exists() && user_apps.as_deref() == Some(dir) {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            is_dir_writable_probe(dir)
+        },
+    )
 }
 
 /// Spawn a detached platform installer/swapper helper so the caller can immediately quit
@@ -495,14 +575,12 @@ pub fn spawn_apply_and_restart(
             .ok_or_else(|| anyhow::anyhow!("invalid target app path: {}", target_app.display()))?;
 
         // Quick writability probe before quitting so we can surface an error cleanly if blocked.
-        let probe = parent_dir.join(format!(".gitty-update-probe-{}", std::process::id()));
-        if std::fs::write(&probe, b"").is_err() {
+        if !is_dir_writable_probe(parent_dir) {
             bail!(
-                "No write permission for {} — move Gitty.app to a writable Applications folder or update manually.",
+                "No write permission for {} — move Gitty.app to /Applications or update manually.",
                 parent_dir.display()
             );
         }
-        let _ = std::fs::remove_file(&probe);
 
         let pid = std::process::id().to_string();
         let reopen_arg = reopen_repo
@@ -830,6 +908,75 @@ mod tests {
             select_release_for_platform(&evil, "0.0.2", &["-macos-arm64.dmg"])
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_target_bundle_escapes_app_translocation_and_dmg_volumes() {
+        let sys_apps = Path::new("/Applications");
+        let user_apps = Path::new("/Users/test/Applications");
+
+        // Normal install inside /Applications or custom writable dir -> kept as-is
+        assert_eq!(
+            select_macos_target_app_bundle_with(
+                Some(Path::new("/Applications/Gitty.app/Contents/MacOS/Gitty")),
+                sys_apps,
+                Some(user_apps),
+                |_| true,
+                |_| true,
+            ),
+            PathBuf::from("/Applications/Gitty.app")
+        );
+        assert_eq!(
+            select_macos_target_app_bundle_with(
+                Some(Path::new("/Users/test/Apps/Gitty.app/Contents/MacOS/Gitty")),
+                sys_apps,
+                Some(user_apps),
+                |_| true,
+                |_| true,
+            ),
+            PathBuf::from("/Users/test/Apps/Gitty.app")
+        );
+
+        // App Translocation read-only sandbox -> redirects to writable /Applications/Gitty.app
+        assert_eq!(
+            select_macos_target_app_bundle_with(
+                Some(Path::new(
+                    "/private/var/folders/ab/cdef/T/AppTranslocation/1234-5678/d/Gitty.app/Contents/MacOS/Gitty"
+                )),
+                sys_apps,
+                Some(user_apps),
+                |p| p == Path::new("/Applications/Gitty.app"),
+                |p| p == sys_apps,
+            ),
+            PathBuf::from("/Applications/Gitty.app")
+        );
+
+        // App Translocation when /Applications is not writable -> falls back to ~/Applications/Gitty.app
+        assert_eq!(
+            select_macos_target_app_bundle_with(
+                Some(Path::new(
+                    "/private/var/folders/ab/cdef/T/AppTranslocation/1234-5678/d/Gitty.app/Contents/MacOS/Gitty"
+                )),
+                sys_apps,
+                Some(user_apps),
+                |p| p == Path::new("/Users/test/Applications/Gitty.app"),
+                |p| p == user_apps,
+            ),
+            PathBuf::from("/Users/test/Applications/Gitty.app")
+        );
+
+        // Launched directly from mounted DMG under /Volumes -> redirects to /Applications/Gitty.app
+        assert_eq!(
+            select_macos_target_app_bundle_with(
+                Some(Path::new("/Volumes/Gitty/Gitty.app/Contents/MacOS/Gitty")),
+                sys_apps,
+                Some(user_apps),
+                |_| false,
+                |p| p == sys_apps,
+            ),
+            PathBuf::from("/Applications/Gitty.app")
         );
     }
 }
