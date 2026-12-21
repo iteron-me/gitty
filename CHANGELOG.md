@@ -2,6 +2,36 @@
 
 All notable changes to **Gitty** are documented in this file (English & 简体中文).
 
+## [v0.1.4]
+
+### English
+#### New Features
+- **File-Level Review Tracking (`Mark Reviewed` & Auto-Advance)**: Track which changed files you have already reviewed without leaving your Diff workflow.
+  - Click `Mark Reviewed` next to the file path in the Diff toolbar (or press `⌘⇧R` / `Ctrl+Shift+R`) to mark the current file as `Reviewed` and automatically jump to the next unreviewed file.
+  - Files with open AI Review Notes (`Pending` / `Copied`) are automatically treated as reviewed with issues; adding an AI note clears any existing `Reviewed` mark, and any subsequent disk edit automatically invalidates the mark so modified files return to unreviewed.
+  - Persists per repository and branch (`~/.config/gitty/reviews/*.marks.json`) across restarts and automatically prunes marks once files are committed or reverted.
+- **Sidebar Review Filter Dropdown & Batch Right-Click Marking**: Focus on remaining files in large diffs without adding permanent toolbar clutter.
+  - Click the filter icon in the Changes sidebar toolbar to open a compact dropdown filtering `All Files`, `Unreviewed`, `With AI Notes`, or `Reviewed` with live counts, plus a destructive `Reset Reviewed Marks` action.
+  - Select multiple files (`⌘` / `Ctrl` / `Shift` click) in Working Changes, Branch Review, or Snapshot Review and right-click to batch-mark or unmark `Reviewed` (ideal for quickly clearing binary assets or images).
+
+#### Improvements
+- **Streamlined Diff Toolbar Layout**: Moved `Open in IDE` (`↗ ▾`), `Mark Reviewed` / `Reviewed`, and `Add AI Review Note` (`✨`) right beside the file path and diff stats on the left side of the Diff header, keeping file-specific review actions cleanly separated from view and Git controls on the right.
+  - Anchored the external editor picker dropdown directly beneath the `↗ ▾` button in Commit, Stash, and Log diff views.
+
+### 简体中文
+#### 新增功能
+- **文件级审阅标记（`Mark Reviewed` 与自动跳转下一未审文件）**：在 Diff 审阅过程中直接标记已看文件，进度清晰可控。
+  - 点击 Diff 顶栏文件路径右侧的 `Mark Reviewed`（或按快捷键 `⌘⇧R` / `Ctrl+Shift+R`），即可将当前文件标记为绿色 `Reviewed` 并自动跳转到下一个未审文件。
+  - 与 AI Review 注释自然打通：无标记且无未处理 AI 注释为「未审」、标记了 `Reviewed` 为「已审通过」、存在未处理 AI 注释为「有问题」；新增 AI 注释会自动清除该文件的已审标记，文件在磁盘被重新修改时也会按内容指纹自动失效回到未审状态。
+  - 按仓库与分支持久化保存（`~/.config/gitty/reviews/*.marks.json`），重启不丢失，并在文件提交或还原后自动清理。
+- **侧边栏审阅筛选下拉菜单与多选批量标记**：面对大量改动文件时可一键只看未审项，不额外占用侧栏高度。
+  - 点击 Changes 侧栏工具栏的漏斗图标，直接向下弹出菜单按 `All Files`、`Unreviewed`、`With AI Notes`、`Reviewed` 筛选并实时显示各自数量；有已审记录时底部提供带红色悬停警示的 `Reset Reviewed Marks`。
+  - 在工作区、分支审阅和快照审阅中支持 `⌘` / `Ctrl` / `Shift` 多选文件后右键批量标记或取消 `Reviewed`（特别适合批量跳过图片或静态资源）。
+
+#### 体验优化
+- **更顺手的 Diff 工具栏分区布局**：将「在外部 IDE 打开（`↗ ▾`）」、「标记已审（`Mark Reviewed` / `Reviewed`）」与「添加 AI 注释（`✨`）」统一移至文件路径与变更统计右侧，与右侧的视图模式和 Git 工具清晰分离。
+  - 外部编辑器切换下拉菜单同步改为紧贴 `↗ ▾` 按钮点击位置向下弹出，覆盖 Commit、Stash 与 Log 全部 Diff 视图。
+
 ## [v0.1.3]
 
 ### English
