@@ -332,6 +332,7 @@ fn format_byte_size(bytes: usize) -> String {
 pub const BLAME_GUTTER_WIDTH: f32 = 168.0;
 
 pub type UiCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+pub type PointCallback = Arc<dyn Fn(gpui::Point<Pixels>, &mut Window, &mut App)>;
 pub type IndexCallback = Arc<dyn Fn(usize, &mut Window, &mut App)>;
 pub type ModeCallback = Arc<dyn Fn(DiffViewMode, &mut Window, &mut App)>;
 pub type BlameClickCallback = Arc<dyn Fn(String, &mut Window, &mut App)>;
@@ -733,7 +734,7 @@ pub struct DiffCallbacks {
     pub on_toggle_blame: Option<UiCallback>,
     pub on_show_file_history: Option<UiCallback>,
     pub on_open_in_ide: Option<OpenInIdeAtLineCallback>,
-    pub on_toggle_editor_picker: Option<UiCallback>,
+    pub on_toggle_editor_picker: Option<PointCallback>,
     pub on_code_context_menu: Option<CodeContextMenuCallback>,
     pub on_click_blame_commit: Option<BlameClickCallback>,
     pub on_toggle_search: UiCallback,
@@ -755,6 +756,7 @@ pub struct DiffCallbacks {
     pub on_quick_look: Option<UiCallback>,
     pub on_reveal_in_finder: Option<UiCallback>,
     pub on_copy_path: Option<BlameClickCallback>,
+    pub on_toggle_file_reviewed: Option<UiCallback>,
 }
 
 pub struct DiffRenderProps<'a> {
@@ -796,6 +798,7 @@ pub struct DiffRenderProps<'a> {
     pub preferred_editor_label: Option<String>,
     pub editor_picker_open: bool,
     pub review: Option<DiffReviewProps<'a>>,
+    pub file_reviewed: bool,
     pub theme: JetBrainsDarkTheme,
     pub callbacks: DiffCallbacks,
 }
@@ -1443,6 +1446,322 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
             );
         }
         let _ = (props.dirty_edits, &callbacks.on_save_edits, &callbacks.on_discard_edits);
+
+        // File-level actions placed directly to the right of the file path & stats,
+        // matching the exact flat-icon toolbar language of the right-side controls:
+        // [ Open in IDE ▾ ]  [ Reviewed ]  [ AI Note ]
+        let has_file_actions = callbacks.on_open_in_ide.is_some()
+            || callbacks.on_toggle_file_reviewed.is_some()
+            || props.review.is_some();
+        if has_file_actions {
+            let press_bg: gpui::Hsla = if theme.is_dark {
+                theme.border_strong
+            } else {
+                gpui::rgb(0xd6dce8).into()
+            };
+            let mut file_actions = div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .flex_shrink_0();
+
+            if let Some(ide_cb) = callbacks.on_open_in_ide.clone() {
+                let ide_label = props
+                    .preferred_editor_label
+                    .clone()
+                    .unwrap_or_else(|| "External Editor".to_string());
+                let tip_label = format!("Open in {ide_label}");
+                let picker_cb = callbacks.on_toggle_editor_picker.clone();
+                let picker_open = props.editor_picker_open;
+
+                let main_btn = div()
+                    .id(SharedString::from(format!("{pfx}-open-ide")))
+                    .h(px(23.0))
+                    .w(px(23.0))
+                    .rounded_l(px(5.0))
+                    .when(picker_cb.is_none(), |d| d.rounded(px(5.0)))
+                    .hover(|s| s.bg(theme.button_hover))
+                    .active(move |s| s.bg(press_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(move |_, cx| {
+                        let lbl = tip_label.clone();
+                        cx.new(move |_| crate::ui_helpers::GittyTooltip::new(lbl, Some("F4")))
+                            .into()
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        ide_cb(None, None, window, cx);
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        svg()
+                            .data(icons::EXTERNAL_OPEN)
+                            .size(px(14.0))
+                            .text_color(theme.text_secondary),
+                    );
+
+                if let Some(toggle_picker) = picker_cb {
+                    file_actions = file_actions.child(
+                        div()
+                            .h(px(25.0))
+                            .rounded(px(6.0))
+                            .bg(if picker_open {
+                                theme.list_selected
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if picker_open {
+                                theme.border_focus
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| {
+                                s.border_color(if picker_open {
+                                    theme.border_focus
+                                } else {
+                                    theme.border
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .child(main_btn)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{pfx}-open-ide-picker")))
+                                    .h(px(23.0))
+                                    .w(px(13.0))
+                                    .rounded_r(px(5.0))
+                                    .hover(|s| s.bg(theme.button_hover))
+                                    .active(move |s| s.bg(press_bg))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| {
+                                            crate::ui_helpers::GittyTooltip::new(
+                                                "Choose External Editor / IDE",
+                                                None,
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                        toggle_picker(ev.position, window, cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(icons::CHEVRON_DOWN)
+                                            .size(px(8.5))
+                                            .text_color(theme.text_muted),
+                                    ),
+                            ),
+                    );
+                } else {
+                    file_actions = file_actions.child(main_btn);
+                }
+            }
+
+            if let Some(on_toggle_reviewed) = callbacks.on_toggle_file_reviewed.clone() {
+                let is_reviewed = props.file_reviewed;
+                let rev_sc = crate::ui_helpers::platform_shortcut("⌘⇧R", "Ctrl+Shift+R");
+                let rev_group = SharedString::from(format!("{pfx}-review-toggle-grp"));
+                let default_bg = if is_reviewed {
+                    theme.git_added.opacity(0.15)
+                } else {
+                    gpui::transparent_black()
+                };
+                let hover_bg = if is_reviewed {
+                    theme.git_added.opacity(0.22)
+                } else {
+                    theme.button_hover
+                };
+                let active_bg = if is_reviewed {
+                    theme.git_added.opacity(0.28)
+                } else {
+                    press_bg
+                };
+                let fg = if is_reviewed {
+                    theme.git_added
+                } else {
+                    theme.text_secondary
+                };
+                let hover_fg = if is_reviewed {
+                    theme.git_added
+                } else {
+                    theme.text_bright
+                };
+                let rev_icon: AnyElement = if is_reviewed {
+                    div()
+                        .w(px(13.5))
+                        .h(px(13.5))
+                        .rounded_full()
+                        .bg(theme.git_added)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            svg()
+                                .data(icons::CHECK)
+                                .size(px(9.0))
+                                .text_color(gpui::white()),
+                        )
+                        .into_any_element()
+                } else {
+                    svg()
+                        .data(icons::CIRCLE_EMPTY)
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted)
+                        .group_hover(rev_group.clone(), move |s| s.text_color(hover_fg))
+                        .into_any_element()
+                };
+                file_actions = file_actions.child(
+                    div()
+                        .id(SharedString::from(format!("{pfx}-review-toggle")))
+                        .group(rev_group.clone())
+                        .h(px(25.0))
+                        .px(px(6.5))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.5))
+                        .bg(default_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg))
+                        .tooltip(move |_, cx| {
+                            let tip = if is_reviewed {
+                                "Marked Reviewed (click to unmark)"
+                            } else {
+                                "Mark File Reviewed & Next Unreviewed"
+                            };
+                            cx.new(|_| crate::ui_helpers::GittyTooltip::new(tip, Some(rev_sc)))
+                                .into()
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            on_toggle_reviewed(window, cx);
+                            cx.stop_propagation();
+                        })
+                        .child(rev_icon)
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(if is_reviewed {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(fg)
+                                .group_hover(rev_group, move |s| s.text_color(hover_fg))
+                                .whitespace_nowrap()
+                                .child(if is_reviewed {
+                                    "Reviewed"
+                                } else {
+                                    "Mark Reviewed"
+                                }),
+                        ),
+                );
+            }
+
+            if let Some(ref rev) = props.review {
+                let on_add_comment = rev.on_start_file_comment.clone();
+                let has_active_draft = rev.draft.is_some();
+                let open_notes_count = rev
+                    .comments
+                    .iter()
+                    .filter(|c| matches!(c.status, ReviewStatus::Pending | ReviewStatus::Copied))
+                    .count();
+                let active_note_accent = has_active_draft || open_notes_count > 0;
+                let sc = crate::ui_helpers::platform_shortcut("⌘⇧C", "Ctrl+Shift+C");
+                let note_group = SharedString::from(format!("{pfx}-add-review-grp"));
+                let default_bg = if active_note_accent {
+                    theme.list_selected
+                } else {
+                    gpui::transparent_black()
+                };
+                let hover_bg = if active_note_accent {
+                    theme.list_selected
+                } else {
+                    theme.button_hover
+                };
+                let active_bg = if active_note_accent {
+                    theme.list_selected
+                } else {
+                    press_bg
+                };
+                let fg = if active_note_accent {
+                    theme.border_focus
+                } else {
+                    theme.text_secondary
+                };
+                let hover_fg = if active_note_accent {
+                    theme.border_focus
+                } else {
+                    theme.text_bright
+                };
+                file_actions = file_actions.child(
+                    div()
+                        .id(SharedString::from(format!("{pfx}-add-review")))
+                        .group(note_group.clone())
+                        .h(px(25.0))
+                        .min_w(px(27.0))
+                        .px(if open_notes_count > 0 {
+                            px(6.0)
+                        } else {
+                            px(0.0)
+                        })
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.5))
+                        .bg(default_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg))
+                        .tooltip(move |_, cx| {
+                            let tip = if open_notes_count > 0 {
+                                format!(
+                                    "Add AI Review Note ({open_notes_count} open on this file)"
+                                )
+                            } else {
+                                "Add AI Review Note (selection or file)".to_string()
+                            };
+                            cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip, Some(sc)))
+                                .into()
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            on_add_comment(window, cx);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            svg()
+                                .data(icons::SPARKLES)
+                                .size(px(15.0))
+                                .text_color(fg)
+                                .group_hover(note_group, move |s| s.text_color(hover_fg)),
+                        )
+                        .when(open_notes_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.border_focus)
+                                    .child(open_notes_count.to_string()),
+                            )
+                        }),
+                );
+            }
+
+            left_info = left_info.child(file_actions);
+        }
     } else {
         left_info = left_info.child(
             div()
@@ -1503,7 +1822,9 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(3.0))
-        .flex_shrink_0()
+        .flex_shrink_0();
+
+    right_controls = right_controls
         .child(mode_switch)
         .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(theme.border))
         .child(
@@ -1557,129 +1878,6 @@ pub fn render_diff_pane(props: DiffRenderProps<'_>) -> AnyElement {
             )
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 history_cb(window, cx);
-                cx.stop_propagation();
-            }),
-        );
-    }
-
-    if let Some(ide_cb) = callbacks.on_open_in_ide.clone()
-        && props.loaded.is_some()
-    {
-        let ide_label = props
-            .preferred_editor_label
-            .clone()
-            .unwrap_or_else(|| "External Editor".to_string());
-        let tip_label = format!("Open in {ide_label}");
-        let picker_cb = callbacks.on_toggle_editor_picker.clone();
-        let picker_open = props.editor_picker_open;
-
-        let main_btn = div()
-            .id(SharedString::from(format!("{pfx}-open-ide")))
-            .h(px(22.0))
-            .w(px(23.0))
-            .rounded_l(px(5.0))
-            .when(picker_cb.is_none(), |d| d.rounded(px(5.0)))
-            .hover(|s| s.bg(theme.button_hover))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .tooltip(move |_, cx| {
-                let lbl = tip_label.clone();
-                cx.new(move |_| crate::ui_helpers::GittyTooltip::new(lbl, Some("F4")))
-                    .into()
-            })
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                ide_cb(None, None, window, cx);
-                cx.stop_propagation();
-            })
-            .child(
-                svg()
-                    .data(icons::EXTERNAL_OPEN)
-                    .size(px(13.5))
-                    .text_color(theme.text_secondary),
-            );
-
-        if let Some(toggle_picker) = picker_cb {
-            right_controls = right_controls.child(
-                div()
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .bg(if picker_open {
-                        theme.list_selected
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_1()
-                    .border_color(if picker_open {
-                        theme.border_focus
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|s| {
-                        s.border_color(if picker_open {
-                            theme.border_focus
-                        } else {
-                            theme.border
-                        })
-                    })
-                    .flex()
-                    .items_center()
-                    .child(main_btn)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{pfx}-open-ide-picker")))
-                            .h(px(22.0))
-                            .w(px(13.0))
-                            .rounded_r(px(5.0))
-                            .hover(|s| s.bg(theme.button_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(|_, cx| {
-                                cx.new(|_| {
-                                    crate::ui_helpers::GittyTooltip::new(
-                                        "Choose External Editor / IDE",
-                                        None,
-                                    )
-                                })
-                                .into()
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                toggle_picker(window, cx);
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                svg()
-                                    .data(icons::CHEVRON_DOWN)
-                                    .size(px(8.5))
-                                    .text_color(theme.text_muted),
-                            ),
-                    ),
-            );
-        } else {
-            right_controls = right_controls.child(main_btn);
-        }
-    }
-
-    if let Some(ref rev) = props.review
-        && props.loaded.is_some()
-    {
-        let on_add_comment = rev.on_start_file_comment.clone();
-        let has_active_draft = rev.draft.is_some();
-        let sc = Some(crate::ui_helpers::platform_shortcut("⌘⇧C", "Ctrl+Shift+C"));
-        right_controls = right_controls.child(
-            icon_button(
-                format!("{pfx}-add-review"),
-                icons::SPARKLES,
-                has_active_draft,
-                "Add AI Review Note (selection or file)",
-                sc,
-                &theme,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                on_add_comment(window, cx);
                 cx.stop_propagation();
             }),
         );

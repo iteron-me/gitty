@@ -76,9 +76,13 @@ pub const COMMENT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 
 pub const COMMENT_ADD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 4.2A1.6 1.6 0 0 1 4.2 2.6h7.6a1.6 1.6 0 0 1 1.6 1.6v5.6a1.6 1.6 0 0 1-1.6 1.6H6.6L3.4 13.6v-2.2H4.2a1.6 1.6 0 0 1-1.6-1.6z"/><path d="M8 5.2v3.6M6.2 7h3.6"/></svg>"##;
 
+pub const CIRCLE_EMPTY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.4"/></svg>"##;
+
 pub const SEND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.6 2.6L7.4 8.8"/><path d="M13.6 2.6L9.6 13.4l-2.2-4.6-4.6-2.2z"/></svg>"##;
 
 pub const CHECK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>"##;
+
+pub const FILTER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11l-4.2 4.8v4.2l-2.6 1.2V8.3z"/></svg>"##;
 
 pub const EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.8 2.8l2.4 2.4-7.6 7.6H3.2v-2.4z"/><path d="M9.2 4.4l2.4 2.4"/></svg>"##;
 

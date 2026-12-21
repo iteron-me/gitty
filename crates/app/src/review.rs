@@ -5,7 +5,7 @@
 //! branch name so they never dirty `git status`, survive restarts, and can be read/updated
 //! directly by a future `gitty mcp` server in Phase 2.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -433,6 +433,166 @@ fn save_reviews_to_dir(dir: &Path, repo_root: &Path, branch: &str, comments: &[R
     }
 }
 
+/// Persisted file-level "Reviewed" mark with a 128-bit working-tree content fingerprint so any
+/// subsequent edit automatically invalidates the mark and returns the file to Unreviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReviewMark {
+    pub fingerprint: (u64, u64),
+}
+
+/// Sidebar filter mode for file-level review progress.
+///
+/// Files fall into 3 natural buckets without redundant states:
+/// - **Unreviewed**: not marked Reviewed and has no open AI review notes
+/// - **With AI Notes**: has open (`Pending` / `Copied`) AI review notes (reviewed with issues)
+/// - **Reviewed**: explicitly marked Reviewed (`✓`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewFilterMode {
+    #[default]
+    All,
+    Unreviewed,
+    WithNotes,
+    Reviewed,
+}
+
+impl ReviewFilterMode {
+    pub fn matches(self, is_reviewed: bool, has_open_notes: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unreviewed => !is_reviewed && !has_open_notes,
+            Self::WithNotes => has_open_notes,
+            Self::Reviewed => is_reviewed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Files",
+            Self::Unreviewed => "Unreviewed",
+            Self::WithNotes => "With AI Notes",
+            Self::Reviewed => "Reviewed",
+        }
+    }
+}
+
+const FILE_REVIEW_MARKS_STORE_VERSION: u32 = 2;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileReviewMarksStoreFile {
+    version: u32,
+    repo_root: String,
+    branch: String,
+    marks: HashMap<String, FileReviewMark>,
+}
+
+/// Compute a fast deterministic 128-bit fingerprint of a working-tree file on disk.
+/// Missing/deleted files produce a sentinel fingerprint `(0, 0)` so deletion vs restoration
+/// is also cleanly distinguished.
+pub fn file_disk_fingerprint(abs_path: &Path) -> (u64, u64) {
+    let Ok(bytes) = std::fs::read(abs_path) else {
+        return (0, 0);
+    };
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4 ^ (bytes.len() as u64);
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add((idx as u64) & 0xff);
+        h2 = h2.wrapping_mul(0x9e3779b185ebca87);
+    }
+    (h1, h2)
+}
+
+/// Remove marks for files that are no longer dirty/active in any current scope.
+pub fn prune_clean_file_marks(
+    marks: &mut HashMap<String, FileReviewMark>,
+    active_keys: &HashSet<String>,
+) -> bool {
+    let before = marks.len();
+    marks.retain(|k, _| active_keys.contains(k));
+    marks.len() != before
+}
+
+/// Drop marks whose file content on disk has changed since they were marked reviewed.
+pub fn invalidate_changed_file_marks(
+    marks: &mut HashMap<String, FileReviewMark>,
+    latest_fingerprints: &HashMap<String, (u64, u64)>,
+) -> bool {
+    let before = marks.len();
+    marks.retain(|key, mark| {
+        latest_fingerprints
+            .get(key)
+            .is_none_or(|&fp| fp == mark.fingerprint)
+    });
+    marks.len() != before
+}
+
+fn marks_store_path_in(base_dir: &Path, repo_root: &Path, branch: &str) -> PathBuf {
+    let canonical = jetdiff_git_core::canonicalize_clean(repo_root);
+    let key = format!("{}::{}", canonical.to_string_lossy(), branch);
+    let digest = fnv1a_hex(&key);
+    base_dir.join(format!("{digest}.marks.json"))
+}
+
+pub fn load_file_review_marks(repo_root: &Path, branch: &str) -> HashMap<String, FileReviewMark> {
+    let Some(dir) = reviews_storage_dir() else {
+        return HashMap::new();
+    };
+    load_file_review_marks_from_dir(&dir, repo_root, branch)
+}
+
+pub fn save_file_review_marks(
+    repo_root: &Path,
+    branch: &str,
+    marks: &HashMap<String, FileReviewMark>,
+) {
+    let Some(dir) = reviews_storage_dir() else {
+        return;
+    };
+    save_file_review_marks_to_dir(&dir, repo_root, branch, marks);
+}
+
+fn load_file_review_marks_from_dir(
+    dir: &Path,
+    repo_root: &Path,
+    branch: &str,
+) -> HashMap<String, FileReviewMark> {
+    let path = marks_store_path_in(dir, repo_root, branch);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<FileReviewMarksStoreFile>(&raw)
+        .ok()
+        .filter(|f| f.version == FILE_REVIEW_MARKS_STORE_VERSION)
+        .map(|f| f.marks)
+        .unwrap_or_default()
+}
+
+fn save_file_review_marks_to_dir(
+    dir: &Path,
+    repo_root: &Path,
+    branch: &str,
+    marks: &HashMap<String, FileReviewMark>,
+) {
+    let path = marks_store_path_in(dir, repo_root, branch);
+    if marks.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let payload = FileReviewMarksStoreFile {
+        version: FILE_REVIEW_MARKS_STORE_VERSION,
+        repo_root: repo_root.to_string_lossy().into_owned(),
+        branch: branch.to_string(),
+        marks: marks.clone(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +713,72 @@ mod tests {
         assert!(prune_clean_file_comments(&mut all, &dirty));
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|c| c.file_path == "src/a.rs"));
+    }
+
+    #[test]
+    fn file_review_marks_persist_filter_and_invalidate_on_disk_edit() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("gitty-marks-test-{unique}"));
+        let repo = tmp_root.join("repo");
+        let store = tmp_root.join("store");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let file_a = repo.join("a.rs");
+        let file_b = repo.join("b.rs");
+        std::fs::write(&file_a, "fn a() { 1 }\n").unwrap();
+        std::fs::write(&file_b, "fn b() { 2 }\n").unwrap();
+
+        let fp_a = file_disk_fingerprint(&file_a);
+        let fp_b = file_disk_fingerprint(&file_b);
+        assert_ne!(fp_a, (0, 0));
+        assert_ne!(fp_a, fp_b);
+
+        let mut marks = HashMap::new();
+        marks.insert("a.rs".to_string(), FileReviewMark { fingerprint: fp_a });
+        marks.insert("b.rs".to_string(), FileReviewMark { fingerprint: fp_b });
+
+        // Filter matching rules across (is_reviewed, has_open_notes)
+        assert!(ReviewFilterMode::All.matches(false, false));
+        assert!(ReviewFilterMode::All.matches(true, false));
+        assert!(ReviewFilterMode::All.matches(false, true));
+        assert!(ReviewFilterMode::Unreviewed.matches(false, false));
+        assert!(!ReviewFilterMode::Unreviewed.matches(true, false));
+        assert!(!ReviewFilterMode::Unreviewed.matches(false, true));
+        assert!(ReviewFilterMode::WithNotes.matches(false, true));
+        assert!(!ReviewFilterMode::WithNotes.matches(true, false));
+        assert!(!ReviewFilterMode::WithNotes.matches(false, false));
+        assert!(ReviewFilterMode::Reviewed.matches(true, false));
+        assert!(!ReviewFilterMode::Reviewed.matches(false, false));
+        assert!(!ReviewFilterMode::Reviewed.matches(false, true));
+
+        // Persistence roundtrip per repo + branch
+        save_file_review_marks_to_dir(&store, &repo, "main", &marks);
+        let mut loaded = load_file_review_marks_from_dir(&store, &repo, "main");
+        assert_eq!(loaded, marks);
+        assert!(load_file_review_marks_from_dir(&store, &repo, "other").is_empty());
+
+        // Editing a.rs on disk invalidates only a.rs, keeping b.rs intact
+        std::fs::write(&file_a, "fn a() { 100 }\n").unwrap();
+        let latest = HashMap::from([
+            ("a.rs".to_string(), file_disk_fingerprint(&file_a)),
+            ("b.rs".to_string(), file_disk_fingerprint(&file_b)),
+        ]);
+        assert!(invalidate_changed_file_marks(&mut loaded, &latest));
+        assert!(!loaded.contains_key("a.rs"));
+        assert_eq!(loaded.get("b.rs").map(|m| m.fingerprint), Some(fp_b));
+
+        // Clean file pruning removes files no longer dirty
+        let active: HashSet<String> = HashSet::new();
+        assert!(prune_clean_file_marks(&mut loaded, &active));
+        assert!(loaded.is_empty());
+
+        // Saving empty map cleans up the file on disk
+        save_file_review_marks_to_dir(&store, &repo, "main", &loaded);
+        assert!(load_file_review_marks_from_dir(&store, &repo, "main").is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

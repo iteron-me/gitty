@@ -36,7 +36,8 @@ use crate::app_view::{
     ToggleShortcutsHelp,
     PrevDiff,
     QuitApp, RedoAction, RefreshRepo, RollbackSelected, SaveInlineEdits, SavedWindowGeometry,
-    SwitchToCommit, SwitchToLog, ThemePreference, ToggleFind, ToggleMaximizeDiff, UndoAction,
+    SwitchToCommit, SwitchToLog, ThemePreference, ToggleFileReviewed,
+    ToggleFind, ToggleMaximizeDiff, UndoAction,
     ZoomIn, ZoomOut, ZoomReset, load_saved_window_geometry, normalize_optional_initial_path,
 };
 #[cfg(target_os = "macos")]
@@ -147,6 +148,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-enter", ExecuteCommit, None),
         KeyBinding::new("cmd-f", ToggleFind, None),
         KeyBinding::new("cmd-shift-c", AddReviewComment, None),
+        KeyBinding::new("cmd-shift-r", ToggleFileReviewed, None),
         KeyBinding::new("escape", EscapeAction, None),
         KeyBinding::new("cmd-1", SwitchToCommit, None),
         KeyBinding::new("cmd-2", SwitchToLog, None),
@@ -181,6 +183,7 @@ fn bind_jetbrains_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-enter", ExecuteCommit, None),
         KeyBinding::new("ctrl-f", ToggleFind, None),
         KeyBinding::new("ctrl-shift-c", AddReviewComment, None),
+        KeyBinding::new("ctrl-shift-r", ToggleFileReviewed, None),
         KeyBinding::new("escape", EscapeAction, None),
         KeyBinding::new("ctrl-1", SwitchToCommit, None),
         KeyBinding::new("ctrl-2", SwitchToLog, None),

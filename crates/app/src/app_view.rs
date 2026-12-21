@@ -77,9 +77,10 @@ use crate::release_notes::{
     pick_higher_version, should_show_upgrade_notes,
 };
 use crate::review::{
-    ReviewAnchor, ReviewComment, ReviewDraft, ReviewStatus, detect_updated_comments_for_file,
-    extract_code_snippet, format_review_prompt, load_reviews, prune_clean_file_comments,
-    save_reviews,
+    FileReviewMark, ReviewAnchor, ReviewComment, ReviewDraft, ReviewFilterMode, ReviewStatus,
+    detect_updated_comments_for_file, extract_code_snippet, file_disk_fingerprint,
+    format_review_prompt, invalidate_changed_file_marks, load_file_review_marks, load_reviews,
+    prune_clean_file_comments, prune_clean_file_marks, save_file_review_marks, save_reviews,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::ui_helpers::{
@@ -100,6 +101,7 @@ actions!(
         ExecuteCommit,
         ToggleFind,
         AddReviewComment,
+        ToggleFileReviewed,
         EscapeAction,
         SwitchToCommit,
         SwitchToLog,
@@ -575,6 +577,9 @@ pub struct JetDiffApp {
 
     // Inline Code Review Comments (Phase 1: annotate diff & send to Agent)
     review_comments: Vec<ReviewComment>,
+    file_review_marks: HashMap<String, FileReviewMark>,
+    review_filter_mode: ReviewFilterMode,
+    review_filter_menu_anchor: Option<gpui::Point<Pixels>>,
     review_loaded_branch: Option<(PathBuf, String)>,
     review_draft: Option<ReviewDraft>,
     review_input: Entity<TextInput>,
@@ -764,7 +769,7 @@ pub struct JetDiffApp {
     preferred_editor: ExternalEditorId,
     detected_editors: Vec<DetectedEditor>,
     repo_project_kinds: HashMap<PathBuf, ProjectKind>,
-    editor_picker_open: bool,
+    editor_picker_anchor: Option<gpui::Point<Pixels>>,
 
     // Async generation counters (prevent stale background updates)
     open_gen: u64,
@@ -1254,6 +1259,9 @@ impl JetDiffApp {
             branch_new_input,
             branch_scroll: ScrollHandle::new(),
             review_comments: Vec::new(),
+            file_review_marks: HashMap::new(),
+            review_filter_mode: ReviewFilterMode::All,
+            review_filter_menu_anchor: None,
             review_loaded_branch: None,
             review_draft: None,
             review_input,
@@ -1424,7 +1432,7 @@ impl JetDiffApp {
             preferred_editor: saved_preferred_editor,
             detected_editors: Vec::new(),
             repo_project_kinds: HashMap::new(),
-            editor_picker_open: false,
+            editor_picker_anchor: None,
             push_modal: None,
             push_target_input,
             open_gen: 0,
@@ -1842,6 +1850,9 @@ impl JetDiffApp {
                 app.review_popover_open = false;
                 app.review_draft = None;
                 app.review_comments.clear();
+                app.file_review_marks.clear();
+                app.review_filter_mode = ReviewFilterMode::All;
+                app.review_filter_menu_anchor = None;
                 app.review_loaded_branch = None;
                 app.selected_file_keys.clear();
                 app.sub_repos.clear();
@@ -2419,15 +2430,22 @@ impl JetDiffApp {
             .as_ref()
             .map(|s| s.repo_trees.clone());
         let snap_epoch = self.snapshot_gen;
+        let marked_paths = self.collect_marked_file_paths();
         let exclude_rels: Vec<String> = sub_rel_set.iter().cloned().collect();
         self.status_gen = self.status_gen.wrapping_add(1);
         let epoch = self.status_gen;
 
         cx.spawn(async move |this, cx| {
-            let (updates, snap_updates, wt_meta) = cx
+            let (updates, snap_updates, wt_meta, refreshed_fps) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (results, snap_results, wt_meta) = std::thread::scope(|s| {
+                    let (results, snap_results, wt_meta, latest_fps) = std::thread::scope(|s| {
+                        let h_fps = s.spawn(move || {
+                            marked_paths
+                                .into_iter()
+                                .map(|(k, abs)| (k, file_disk_fingerprint(&abs)))
+                                .collect::<HashMap<String, (u64, u64)>>()
+                        });
                         let h_wt = s.spawn(move || {
                             if !refresh_wt_meta {
                                 return None;
@@ -2500,7 +2518,8 @@ impl JetDiffApp {
                             .filter_map(|h| h.join().ok())
                             .collect();
                         let meta = h_wt.join().ok().flatten();
-                        (res, snap_res, meta)
+                        let fps = h_fps.join().unwrap_or_default();
+                        (res, snap_res, meta, fps)
                     });
                     (
                         results.into_iter().collect::<HashMap<String, Vec<ChangedFile>>>(),
@@ -2508,6 +2527,7 @@ impl JetDiffApp {
                             .into_iter()
                             .collect::<HashMap<String, Vec<ChangedFile>>>(),
                         wt_meta,
+                        latest_fps,
                     )
                 })
                 .await;
@@ -2516,6 +2536,7 @@ impl JetDiffApp {
                 if app.status_gen != epoch {
                     return;
                 }
+                app.apply_refreshed_review_fingerprints(&refreshed_fps);
                 if app.snapshot_gen == snap_epoch && !snap_updates.is_empty() {
                     app.apply_snapshot_status_updates(snap_updates);
                 }
@@ -2624,6 +2645,7 @@ impl JetDiffApp {
             .as_ref()
             .map(|s| s.repo_trees.clone());
         let snap_epoch = self.snapshot_gen;
+        let marked_paths = self.collect_marked_file_paths();
         self.meta_gen = self.meta_gen.wrapping_add(1);
         let epoch = self.meta_gen;
 
@@ -2631,6 +2653,10 @@ impl JetDiffApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let latest_fps: HashMap<String, (u64, u64)> = marked_paths
+                        .into_iter()
+                        .map(|(k, abs)| (k, file_disk_fingerprint(&abs)))
+                        .collect();
                     // Run independent discovery & metadata queries concurrently via thread scope
                     let (info_res, worktrees, sub_repos) = std::thread::scope(|s| {
                         let h_info = s.spawn(|| repo_info(&root));
@@ -2789,6 +2815,7 @@ impl JetDiffApp {
                         log_root,
                         merge_active,
                         branch_review,
+                        latest_fps,
                     ))
                 })
                 .await;
@@ -2812,9 +2839,11 @@ impl JetDiffApp {
                         log_root,
                         merge_active,
                         branch_review,
+                        latest_fps,
                     )) => {
                         app.repo_info = Some(info);
                         app.sync_reviews_for_current_branch();
+                        app.apply_refreshed_review_fingerprints(&latest_fps);
                         if app.snapshot_gen == snap_epoch && !snap_updates.is_empty() {
                             app.apply_snapshot_status_updates(snap_updates);
                         }
@@ -3016,6 +3045,13 @@ impl JetDiffApp {
                 self.review_popover_open = false;
             }
             self.persist_reviews();
+        }
+        // Automatically prune file review marks for files that are now clean
+        if self.review_loaded_branch.is_some()
+            && !self.file_review_marks.is_empty()
+            && prune_clean_file_marks(&mut self.file_review_marks, &active_review_keys)
+        {
+            self.persist_file_review_marks();
         }
     }
 
@@ -5660,6 +5696,7 @@ impl JetDiffApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(()) => {
+                        app.invalidate_review_mark_if_changed_for_key(&selected_key);
                         if app.selected_file_path.as_deref() == Some(selected_key.as_str())
                             && let Some(ed) = &mut app.code_editor
                         {
@@ -5901,7 +5938,7 @@ impl JetDiffApp {
 
     fn select_preferred_editor(&mut self, id: ExternalEditorId, cx: &mut Context<Self>) {
         self.preferred_editor = id;
-        self.editor_picker_open = false;
+        self.editor_picker_anchor = None;
         self.persist_config();
         let my_entity = cx.entity_id();
         cx.defer(move |cx| {
@@ -9375,6 +9412,7 @@ impl JetDiffApp {
                 ),
             );
 
+        let scope_keys_tb = self.ordered_commit_file_keys();
         let toolbar = div()
             .h(px(metrics::SUB_TOOLBAR_HEIGHT))
             .w_full()
@@ -9451,6 +9489,11 @@ impl JetDiffApp {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
+                    .child(self.render_review_filter_button(
+                        "sidebar-review-filter",
+                        &scope_keys_tb,
+                        cx,
+                    ))
                     .child(
                         icon_button(
                             "sidebar-pin-snapshot",
@@ -9548,7 +9591,16 @@ impl JetDiffApp {
 
         // 2. Virtualized Scrollable File Tree (single repo OR multi-repo with sub-repositories!)
         let filter_query = self.file_filter_query(cx);
-        let filter_active = !filter_query.is_empty();
+        let text_filter_active = !filter_query.is_empty();
+        let review_filter_active = self.review_filter_mode != ReviewFilterMode::All;
+        let filter_active = text_filter_active || review_filter_active;
+        let review_filter_mode = self.review_filter_mode;
+        let review_matches = |key: &str| {
+            review_filter_mode.matches(
+                self.file_is_reviewed(key),
+                self.file_has_open_ai_notes(key),
+            )
+        };
         let empty_collapsed = HashSet::new();
         let effective_collapsed = if filter_active {
             &empty_collapsed
@@ -9566,7 +9618,8 @@ impl JetDiffApp {
                 .iter()
                 .filter(|f| {
                     !f.status.is_unversioned()
-                        && (!filter_active || fuzzy_match_file_path(&f.path, &filter_query))
+                        && review_matches(&f.path)
+                        && (!text_filter_active || fuzzy_match_file_path(&f.path, &filter_query))
                 })
                 .collect();
             let unversioned_files: Vec<&ChangedFile> = self
@@ -9574,7 +9627,8 @@ impl JetDiffApp {
                 .iter()
                 .filter(|f| {
                     f.status.is_unversioned()
-                        && (!filter_active || fuzzy_match_file_path(&f.path, &filter_query))
+                        && review_matches(&f.path)
+                        && (!text_filter_active || fuzzy_match_file_path(&f.path, &filter_query))
                 })
                 .collect();
 
@@ -9594,8 +9648,12 @@ impl JetDiffApp {
                     if self.tree_view_mode {
                         let filtered_tree;
                         let tree_slice: &[FileTreeNode] = if filter_active {
-                            filtered_tree =
-                                filter_file_tree_nodes(&self.changes_tree, "", &filter_query);
+                            filtered_tree = filter_file_tree_nodes_with(
+                                &self.changes_tree,
+                                "",
+                                &filter_query,
+                                &review_matches,
+                            );
                             &filtered_tree
                         } else {
                             &self.changes_tree
@@ -9640,8 +9698,12 @@ impl JetDiffApp {
                     if self.tree_view_mode {
                         let filtered_tree;
                         let tree_slice: &[FileTreeNode] = if filter_active {
-                            filtered_tree =
-                                filter_file_tree_nodes(&self.unversioned_tree, "", &filter_query);
+                            filtered_tree = filter_file_tree_nodes_with(
+                                &self.unversioned_tree,
+                                "",
+                                &filter_query,
+                                &review_matches,
+                            );
                             &filtered_tree
                         } else {
                             &self.unversioned_tree
@@ -9680,11 +9742,9 @@ impl JetDiffApp {
                 let files: Vec<&ChangedFile> = raw_files
                     .iter()
                     .filter(|f| {
-                        !filter_active
-                            || fuzzy_match_file_path(
-                                &make_file_key(&sr.rel_path, &f.path),
-                                &filter_query,
-                            )
+                        let k = make_file_key(&sr.rel_path, &f.path);
+                        review_matches(&k)
+                            && (!text_filter_active || fuzzy_match_file_path(&k, &filter_query))
                     })
                     .collect();
                 if files.is_empty() {
@@ -9713,15 +9773,17 @@ impl JetDiffApp {
                             let f_unv;
                             let (t_slice, u_slice): (&[FileTreeNode], &[FileTreeNode]) =
                                 if filter_active {
-                                    f_tracked = filter_file_tree_nodes(
+                                    f_tracked = filter_file_tree_nodes_with(
                                         tracked_tree,
                                         &sr.rel_path,
                                         &filter_query,
+                                        &review_matches,
                                     );
-                                    f_unv = filter_file_tree_nodes(
+                                    f_unv = filter_file_tree_nodes_with(
                                         unv_tree,
                                         &sr.rel_path,
                                         &filter_query,
+                                        &review_matches,
                                     );
                                     (&f_tracked, &f_unv)
                                 } else {
@@ -9844,6 +9906,18 @@ impl JetDiffApp {
                 )
                 .into_any_element()
         } else if filter_active && matched_files_count == 0 {
+            let empty_msg = if text_filter_active {
+                format!("No files matching “{filter_query}”.")
+            } else {
+                match self.review_filter_mode {
+                    ReviewFilterMode::Unreviewed => {
+                        format!("All {total_files_count} files reviewed ✓")
+                    }
+                    ReviewFilterMode::WithNotes => "No files with open AI notes.".to_string(),
+                    ReviewFilterMode::Reviewed => "No files marked Reviewed yet.".to_string(),
+                    ReviewFilterMode::All => "No matching files.".to_string(),
+                }
+            };
             div()
                 .flex_1()
                 .min_h(px(60.0))
@@ -9865,8 +9939,12 @@ impl JetDiffApp {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(format!("No files matching “{filter_query}”.")),
+                        .text_color(if !text_filter_active && self.review_filter_mode == ReviewFilterMode::Unreviewed {
+                            theme.git_added
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(empty_msg),
                 )
                 .child(
                     div()
@@ -9878,13 +9956,17 @@ impl JetDiffApp {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 this.close_file_filter(true, window, cx);
+                                this.review_filter_mode = ReviewFilterMode::All;
+                                cx.notify();
                                 cx.stop_propagation();
                             }),
                         )
-                        .child("Clear filter"),
+                        .child("Show all files"),
                 )
                 .into_any_element()
         } else {
+            let reviewed_files: Arc<HashSet<String>> =
+                Arc::new(self.file_review_marks.keys().cloned().collect());
             let visible_file_keys: Arc<Vec<String>> = Arc::new(
                 flat_rows
                     .iter()
@@ -10310,6 +10392,9 @@ impl JetDiffApp {
                                                 .text_size(px(13.0))
                                                 .text_color(if is_selected {
                                                     theme.text_bright
+                                                } else if reviewed_files.contains(file_key.as_str())
+                                                {
+                                                    status_color.opacity(0.55)
                                                 } else {
                                                     status_color
                                                 })
@@ -10319,6 +10404,15 @@ impl JetDiffApp {
                                                     theme.border_focus,
                                                 )),
                                         )
+                                        .when(reviewed_files.contains(file_key.as_str()), |el| {
+                                            let fk_badge = file_key.clone();
+                                            let e_badge = entity.clone();
+                                            el.child(render_file_review_badge_el(
+                                                fk_badge,
+                                                &theme,
+                                                e_badge,
+                                            ))
+                                        })
                                          .when_some(
                                              file_review_counts.get(file_key.as_str()).copied(),
                                              |el, (pending_n, active_n)| {
@@ -11208,11 +11302,16 @@ impl JetDiffApp {
     fn filtered_commit_file_keys(&self, cx: &App) -> Vec<String> {
         let keys = self.ordered_commit_file_keys();
         let query = self.file_filter_query(cx);
-        if query.is_empty() {
+        let has_query = !query.is_empty();
+        let mode = self.review_filter_mode;
+        if !has_query && mode == ReviewFilterMode::All {
             return keys;
         }
         keys.into_iter()
-            .filter(|k| fuzzy_match_file_path(k, &query))
+            .filter(|k| {
+                mode.matches(self.file_is_reviewed(k), self.file_has_open_ai_notes(k))
+                    && (!has_query || fuzzy_match_file_path(k, &query))
+            })
             .collect()
     }
 
@@ -11642,9 +11741,13 @@ impl JetDiffApp {
             })),
             on_toggle_editor_picker: Some(Arc::new({
                 let e = entity.clone();
-                move |_, cx| {
+                move |pos, _, cx| {
                     e.update(cx, |this, cx| {
-                        this.editor_picker_open = !this.editor_picker_open;
+                        this.editor_picker_anchor = if this.editor_picker_anchor.is_some() {
+                            None
+                        } else {
+                            Some(pos)
+                        };
                         cx.notify();
                     });
                 }
@@ -11723,6 +11826,7 @@ impl JetDiffApp {
                     });
                 }
             })),
+            on_toggle_file_reviewed: None,
         };
 
         render_diff_pane(DiffRenderProps {
@@ -11763,8 +11867,9 @@ impl JetDiffApp {
             preferred_editor_label: Some(
                 self.active_editor_display_label(self.repo_root.as_deref()),
             ),
-            editor_picker_open: self.editor_picker_open,
+            editor_picker_open: self.editor_picker_anchor.is_some(),
             review: None,
+            file_reviewed: false,
             theme: self.theme,
             callbacks,
         })
@@ -11897,9 +12002,13 @@ impl JetDiffApp {
             })),
             on_toggle_editor_picker: Some(Arc::new({
                 let e = entity.clone();
-                move |_, cx| {
+                move |pos, _, cx| {
                     e.update(cx, |this, cx| {
-                        this.editor_picker_open = !this.editor_picker_open;
+                        this.editor_picker_anchor = if this.editor_picker_anchor.is_some() {
+                            None
+                        } else {
+                            Some(pos)
+                        };
                         cx.notify();
                     });
                 }
@@ -12112,6 +12221,16 @@ impl JetDiffApp {
                     });
                 }
             })),
+            on_toggle_file_reviewed: Some(Arc::new({
+                let e = entity.clone();
+                move |_, cx| {
+                    e.update(cx, |this, cx| {
+                        if let Some(fk) = this.selected_file_path.clone() {
+                            this.toggle_file_reviewed(&fk, true, cx);
+                        }
+                    });
+                }
+            })),
         };
 
         let current_file_key = self.selected_file_path.clone();
@@ -12303,8 +12422,12 @@ impl JetDiffApp {
                         .or(self.repo_root.as_deref()),
                 ),
             ),
-            editor_picker_open: self.editor_picker_open,
+            editor_picker_open: self.editor_picker_anchor.is_some(),
             review: review_props,
+            file_reviewed: self
+                .selected_file_path
+                .as_deref()
+                .is_some_and(|k| self.file_is_reviewed(k)),
             theme: self.theme,
             callbacks,
         });
@@ -13474,9 +13597,13 @@ impl JetDiffApp {
                 })),
                 on_toggle_editor_picker: Some(Arc::new({
                     let e = entity.clone();
-                    move |_, cx| {
+                    move |pos, _, cx| {
                         e.update(cx, |this, cx| {
-                            this.editor_picker_open = !this.editor_picker_open;
+                            this.editor_picker_anchor = if this.editor_picker_anchor.is_some() {
+                                None
+                            } else {
+                                Some(pos)
+                            };
                             cx.notify();
                         });
                     }
@@ -13631,6 +13758,7 @@ impl JetDiffApp {
                         });
                     }
                 })),
+                on_toggle_file_reviewed: None,
             };
 
             Some(render_diff_pane(DiffRenderProps {
@@ -13689,8 +13817,9 @@ impl JetDiffApp {
                             .or(self.repo_root.as_deref()),
                     ),
                 ),
-                editor_picker_open: self.editor_picker_open,
+                editor_picker_open: self.editor_picker_anchor.is_some(),
                 review: None,
+                file_reviewed: false,
                 theme: self.theme,
                 callbacks: diff_callbacks,
             }))
@@ -14962,7 +15091,7 @@ impl JetDiffApp {
         let vw: f32 = vp.width.into();
         let vh: f32 = vp.height.into();
         let menu_w = 234.0f32;
-        let menu_h = 268.0f32;
+        let menu_h = 340.0f32;
         let raw_x: f32 = menu.position.x.into();
         let raw_y: f32 = menu.position.y.into();
         let clamped_x = raw_x.min((vw - menu_w - 8.0).max(8.0)).max(8.0);
@@ -15042,6 +15171,13 @@ impl JetDiffApp {
 
         let multi_items = self.selected_files_with_repos();
         let multi_count = multi_items.len();
+        let single_file_key = make_file_key(&menu.repo_rel, &menu.file.path);
+        let review_selected_keys: Vec<String> = if self.selected_file_keys.len() > 1 {
+            self.selected_file_keys.iter().cloned().collect()
+        } else {
+            vec![single_file_key.clone()]
+        };
+        let review_multi_count = review_selected_keys.len();
 
         let mut panel = div()
             .id("file-context-menu-panel")
@@ -15060,6 +15196,116 @@ impl JetDiffApp {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        // File Review Marking section (supports both single file & multi-selected batch marking!)
+        if review_multi_count > 1 {
+            let keys_ok = review_selected_keys.clone();
+            let keys_clear = review_selected_keys.clone();
+            let marked_in_sel = review_selected_keys
+                .iter()
+                .filter(|k| self.file_is_reviewed(k))
+                .count();
+            panel = panel.child(
+                menu_item(
+                    "ctx-review-ok-multi",
+                    icons::CHECK,
+                    format!("Mark {review_multi_count} Files as Reviewed"),
+                    None,
+                    Some(theme.git_added),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.set_files_reviewed_batch(&keys_ok, true, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+            if marked_in_sel > 0 {
+                panel = panel.child(
+                    menu_item(
+                        "ctx-review-clear-multi",
+                        icons::CLOSE,
+                        format!("Unmark Reviewed ({marked_in_sel})"),
+                        None,
+                        None,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.set_files_reviewed_batch(&keys_clear, false, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                );
+            }
+            panel = panel.child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border));
+        } else {
+            let is_reviewed = self.file_is_reviewed(&single_file_key);
+            let fk_ok = single_file_key.clone();
+            let ok_label = if is_reviewed {
+                "Unmark Reviewed".to_string()
+            } else {
+                "Mark as Reviewed".to_string()
+            };
+            panel = panel.child(
+                menu_item(
+                    "ctx-review-ok-single",
+                    icons::CHECK,
+                    ok_label,
+                    Some(crate::ui_helpers::platform_shortcut("⌘⇧R", "Ctrl+Shift+R")),
+                    Some(theme.git_added),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.toggle_file_reviewed(&fk_ok, true, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+            if !self.file_review_marks.is_empty() {
+                panel = panel.child(
+                    div()
+                        .id("ctx-review-reset-all")
+                        .h(px(27.0))
+                        .mx(px(4.0))
+                        .px(px(8.0))
+                        .rounded(px(4.5))
+                        .hover(move |s| s.bg(theme.error_fg.opacity(0.16)))
+                        .active(move |s| s.bg(theme.error_fg.opacity(0.24)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.reset_all_file_review_marks(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            svg()
+                                .data(icons::CLOSE)
+                                .size(px(13.5))
+                                .flex_shrink_0()
+                                .text_color(theme.error_fg),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.error_fg)
+                                .child("Reset All Reviewed Marks"),
+                        ),
+                );
+            }
+            panel = panel.child(div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(theme.border));
+        }
 
         if multi_count > 1 {
             let untracked_batch: Vec<(String, PathBuf, String)> = multi_items
@@ -15452,7 +15698,7 @@ impl JetDiffApp {
         self.log_ref_menu = None;
         self.log_file_menu = None;
         self.diff_line_menu = None;
-        self.editor_picker_open = false;
+        self.editor_picker_anchor = None;
         self.log_modal_primary_input.update(cx, |inp, cx| {
             inp.clear(cx);
             match &kind {
@@ -17264,6 +17510,7 @@ impl JetDiffApp {
                     ("Commit Checked Changes", sc("⌘↵", "Ctrl+↵")),
                     ("Open Push Dialog", sc("⌘⇧K", "Ctrl+Shift+K")),
                     ("Add AI Review Note", sc("⌘⇧C", "Ctrl+Shift+C")),
+                    ("Mark File Reviewed & Next", sc("⌘⇧R", "Ctrl+Shift+R")),
                     ("Rollback Selected File(s)", sc("⌘⌥Z", "Ctrl+Alt+Z")),
                 ],
             ),
@@ -17426,10 +17673,12 @@ impl JetDiffApp {
         )
     }
 
-    fn render_editor_picker_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.editor_picker_open {
-            return None;
-        }
+    fn render_editor_picker_popover(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let anchor = self.editor_picker_anchor?;
         let theme = self.theme;
         let current_repo_root = match self.active_view {
             ActiveView::Commit => self
@@ -17511,12 +17760,19 @@ impl JetDiffApp {
                 })
         };
 
+        let menu_w = 244.0_f32;
+        let win_w: f32 = window.viewport_size().width.into();
+        let anchor_x: f32 = anchor.x.into();
+        let anchor_y: f32 = anchor.y.into();
+        let left_x = (anchor_x - 36.0).clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+        let top_y = (anchor_y + 14.0).max(metrics::TOP_BAR_HEIGHT + 8.0);
+
         let mut panel = div()
             .id("editor-picker-panel")
             .absolute()
-            .top(px(metrics::TOP_BAR_HEIGHT + metrics::SUB_TOOLBAR_HEIGHT + 6.0))
-            .right(px(12.0))
-            .w(px(244.0))
+            .top(px(top_y))
+            .left(px(left_x))
+            .w(px(menu_w))
             .py(px(5.0))
             .rounded(px(8.0))
             .bg(theme.surface_elevated)
@@ -17607,14 +17863,14 @@ impl JetDiffApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.editor_picker_open = false;
+                        this.editor_picker_anchor = None;
                         cx.notify();
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, _, _, cx| {
-                        this.editor_picker_open = false;
+                        this.editor_picker_anchor = None;
                         cx.notify();
                     }),
                 )
@@ -18297,7 +18553,7 @@ impl JetDiffApp {
         self.log_ref_menu = None;
         self.log_file_menu = None;
         self.diff_line_menu = None;
-        self.editor_picker_open = false;
+        self.editor_picker_anchor = None;
 
         // Build candidate repository list in bottom-up order (sub-repos first, root repo last).
         let sub_repos: Vec<SubRepoInfo> = if self.sub_repos.len() > 1 {
@@ -20775,6 +21031,14 @@ impl Render for JetDiffApp {
                     this.open_review_draft_from_selection_or_file(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleFileReviewed, _, cx| {
+                if this.active_view == ActiveView::Commit
+                    && this.sidebar_tab == CommitSidebarTab::Changes
+                    && let Some(fk) = this.selected_file_path.clone()
+                {
+                    this.toggle_file_reviewed(&fk, true, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
                 match this.active_view {
                     ActiveView::Commit
@@ -20885,8 +21149,10 @@ impl Render for JetDiffApp {
                     this.log_file_menu = None;
                 } else if this.diff_line_menu.is_some() {
                     this.diff_line_menu = None;
-                } else if this.editor_picker_open {
-                    this.editor_picker_open = false;
+                } else if this.editor_picker_anchor.is_some() {
+                    this.editor_picker_anchor = None;
+                } else if this.review_filter_menu_anchor.is_some() {
+                    this.review_filter_menu_anchor = None;
                 } else if this.log_open_filter_menu.is_some() {
                     this.log_open_filter_menu = None;
                 } else if this.review_draft.is_some() {
@@ -21017,8 +21283,11 @@ impl Render for JetDiffApp {
         if let Some(diff_line_menu) = self.render_diff_line_menu(window, cx) {
             root = root.child(diff_line_menu);
         }
-        if let Some(editor_picker) = self.render_editor_picker_popover(cx) {
+        if let Some(editor_picker) = self.render_editor_picker_popover(window, cx) {
             root = root.child(editor_picker);
+        }
+        if let Some(review_filter_menu) = self.render_review_filter_popover(window, cx) {
+            root = root.child(review_filter_menu);
         }
         if let Some(commit_hist) = self.render_commit_history_popover(window, cx) {
             root = root.child(commit_hist);
@@ -22038,6 +22307,7 @@ impl JetDiffApp {
                 ),
             );
 
+        let scope_keys_tb = self.ordered_commit_file_keys();
         let toolbar = div()
             .h(px(metrics::SUB_TOOLBAR_HEIGHT))
             .w_full()
@@ -22099,6 +22369,11 @@ impl JetDiffApp {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
+                    .child(self.render_review_filter_button(
+                        "wt-rev-review-filter",
+                        &scope_keys_tb,
+                        cx,
+                    ))
                     .child(
                         icon_button(
                             "wt-rev-pin-snapshot",
@@ -22194,7 +22469,16 @@ impl JetDiffApp {
         }
 
         let filter_query = self.file_filter_query(cx);
-        let filter_active = !filter_query.is_empty();
+        let text_filter_active = !filter_query.is_empty();
+        let review_filter_active = self.review_filter_mode != ReviewFilterMode::All;
+        let filter_active = text_filter_active || review_filter_active;
+        let review_filter_mode = self.review_filter_mode;
+        let review_matches = |key: &str| {
+            review_filter_mode.matches(
+                self.file_is_reviewed(key),
+                self.file_has_open_ai_notes(key),
+            )
+        };
         let empty_collapsed = HashSet::new();
         let effective_collapsed = if filter_active {
             &empty_collapsed
@@ -22205,8 +22489,12 @@ impl JetDiffApp {
         if self.tree_view_mode {
             let filtered_tree;
             let tree_slice: &[FileTreeNode] = if filter_active {
-                filtered_tree =
-                    filter_file_tree_nodes(&self.branch_review_tree, "", &filter_query);
+                filtered_tree = filter_file_tree_nodes_with(
+                    &self.branch_review_tree,
+                    "",
+                    &filter_query,
+                    &review_matches,
+                );
                 &filtered_tree
             } else {
                 &self.branch_review_tree
@@ -22214,7 +22502,9 @@ impl JetDiffApp {
             flatten_review_nodes(tree_slice, 0, effective_collapsed, &mut rows);
         } else {
             for f in &self.branch_review_files {
-                if !filter_active || fuzzy_match_file_path(&f.path, &filter_query) {
+                if review_matches(&f.path)
+                    && (!text_filter_active || fuzzy_match_file_path(&f.path, &filter_query))
+                {
                     rows.push(ReviewRow::File {
                         display_name: f.path.clone(),
                         file: f.clone(),
@@ -22242,7 +22532,10 @@ impl JetDiffApp {
             }
         }
         let file_review_counts = Arc::new(file_review_counts);
+        let reviewed_files: Arc<HashSet<String>> =
+            Arc::new(self.file_review_marks.keys().cloned().collect());
         let selected_path = self.selected_file_path.clone();
+        let selected_keys = Arc::new(self.selected_file_keys.clone());
 
         let tree_area: AnyElement = if self.branch_review_files.is_empty() {
             div()
@@ -22255,6 +22548,18 @@ impl JetDiffApp {
                 .child(format!("No differences relative to {base_br}."))
                 .into_any_element()
         } else if filter_active && rows.is_empty() {
+            let empty_msg = if text_filter_active {
+                format!("No files matching “{filter_query}”.")
+            } else {
+                match self.review_filter_mode {
+                    ReviewFilterMode::Unreviewed => {
+                        format!("All {} files reviewed ✓", self.branch_review_files.len())
+                    }
+                    ReviewFilterMode::WithNotes => "No files with open AI notes.".to_string(),
+                    ReviewFilterMode::Reviewed => "No files marked Reviewed yet.".to_string(),
+                    ReviewFilterMode::All => "No matching files.".to_string(),
+                }
+            };
             div()
                 .flex_1()
                 .min_h(px(60.0))
@@ -22276,8 +22581,12 @@ impl JetDiffApp {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(format!("No files matching “{filter_query}”.")),
+                        .text_color(if !text_filter_active && self.review_filter_mode == ReviewFilterMode::Unreviewed {
+                            theme.git_added
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(empty_msg),
                 )
                 .child(
                     div()
@@ -22289,13 +22598,23 @@ impl JetDiffApp {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 this.close_file_filter(true, window, cx);
+                                this.review_filter_mode = ReviewFilterMode::All;
+                                cx.notify();
                                 cx.stop_propagation();
                             }),
                         )
-                        .child("Clear filter"),
+                        .child("Show all files"),
                 )
                 .into_any_element()
         } else {
+            let visible_keys: Arc<Vec<String>> = Arc::new(
+                rows.iter()
+                    .filter_map(|r| match r {
+                        ReviewRow::File { file, .. } => Some(file.path.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
             let rows_arc = Arc::new(rows);
             let row_count = rows_arc.len();
             let list = uniform_list("wt-review-tree-list", row_count, move |range, _, _| {
@@ -22364,10 +22683,15 @@ impl JetDiffApp {
                             depth,
                         } => {
                             let indent = 6.0 + *depth as f32 * 13.0 + 10.0;
-                            let is_sel = selected_path.as_deref() == Some(file.path.as_str());
+                            let is_sel = selected_path.as_deref() == Some(file.path.as_str())
+                                || selected_keys.contains(file.path.as_str());
                             let status_color = file_status_color(file.status, &theme);
                             let path_sel = file.path.clone();
+                            let vis_sel = visible_keys.clone();
                             let e_sel = entity.clone();
+                            let file_ctx = file.clone();
+                            let fk_ctx = file.path.clone();
+                            let e_ctx = entity.clone();
                             div()
                                 .h(px(metrics::TREE_ROW_HEIGHT))
                                 .w_full()
@@ -22395,12 +22719,38 @@ impl JetDiffApp {
                                         .items_center()
                                         .gap(px(6.0))
                                         .overflow_hidden()
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            let ps = path_sel.clone();
-                                            e_sel.update(cx, |this, cx| {
-                                                this.select_commit_file_key(ps, cx);
-                                            });
-                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |ev: &MouseDownEvent, _, cx| {
+                                                let ps = path_sel.clone();
+                                                let vis = vis_sel.clone();
+                                                let cmd_held =
+                                                    ev.modifiers.platform || ev.modifiers.control;
+                                                let shift_held = ev.modifiers.shift;
+                                                e_sel.update(cx, |this, cx| {
+                                                    this.handle_sidebar_file_left_click(
+                                                        ps, &vis, cmd_held, shift_held, cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            move |ev: &MouseDownEvent, _, cx| {
+                                                let fc = file_ctx.clone();
+                                                let fk = fk_ctx.clone();
+                                                let pos = ev.position;
+                                                e_ctx.update(cx, |this, cx| {
+                                                    this.open_file_context_menu(
+                                                        String::new(),
+                                                        fk,
+                                                        fc,
+                                                        pos,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
                                         .child(file_type_icon(&file.path, &theme))
                                         .child(
                                             div()
@@ -22411,6 +22761,9 @@ impl JetDiffApp {
                                                 .text_size(px(13.0))
                                                 .text_color(if is_sel {
                                                     theme.text_bright
+                                                } else if reviewed_files.contains(file.path.as_str())
+                                                {
+                                                    status_color.opacity(0.55)
                                                 } else {
                                                     status_color
                                                 })
@@ -22420,6 +22773,15 @@ impl JetDiffApp {
                                                     theme.border_focus,
                                                 )),
                                         )
+                                        .when(reviewed_files.contains(file.path.as_str()), |el| {
+                                            let fk_badge = file.path.clone();
+                                            let e_badge = entity.clone();
+                                            el.child(render_file_review_badge_el(
+                                                fk_badge,
+                                                &theme,
+                                                e_badge,
+                                            ))
+                                        })
                                         .when_some(
                                             file_review_counts.get(file.path.as_str()).copied(),
                                             |el, (pending_n, active_n)| {
@@ -22727,6 +23089,7 @@ impl JetDiffApp {
                 ),
             );
 
+        let scope_keys_tb = self.ordered_commit_file_keys();
         let toolbar = div()
             .h(px(metrics::SUB_TOOLBAR_HEIGHT))
             .w_full()
@@ -22793,6 +23156,11 @@ impl JetDiffApp {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
+                    .child(self.render_review_filter_button(
+                        "snap-rev-review-filter",
+                        &scope_keys_tb,
+                        cx,
+                    ))
                     .child(
                         icon_button(
                             "snap-rev-repin",
@@ -22894,7 +23262,16 @@ impl JetDiffApp {
         }
 
         let filter_query = self.file_filter_query(cx);
-        let filter_active = !filter_query.is_empty();
+        let text_filter_active = !filter_query.is_empty();
+        let review_filter_active = self.review_filter_mode != ReviewFilterMode::All;
+        let filter_active = text_filter_active || review_filter_active;
+        let review_filter_mode = self.review_filter_mode;
+        let review_matches = |key: &str| {
+            review_filter_mode.matches(
+                self.file_is_reviewed(key),
+                self.file_has_open_ai_notes(key),
+            )
+        };
         let empty_collapsed = HashSet::new();
         let effective_collapsed = if filter_active {
             &empty_collapsed
@@ -22909,7 +23286,12 @@ impl JetDiffApp {
                 if let Some(tree) = snap.repo_trees_ui.get("") {
                     let filtered_tree;
                     let tree_slice: &[FileTreeNode] = if filter_active {
-                        filtered_tree = filter_file_tree_nodes(tree, "", &filter_query);
+                        filtered_tree = filter_file_tree_nodes_with(
+                            tree,
+                            "",
+                            &filter_query,
+                            &review_matches,
+                        );
                         &filtered_tree
                     } else {
                         tree
@@ -22918,7 +23300,9 @@ impl JetDiffApp {
                 }
             } else if let Some(files) = snap.repo_files.get("") {
                 for f in files {
-                    if !filter_active || fuzzy_match_file_path(&f.path, &filter_query) {
+                    if review_matches(&f.path)
+                        && (!text_filter_active || fuzzy_match_file_path(&f.path, &filter_query))
+                    {
                         rows.push(SnapRow::File {
                             file_key: f.path.clone(),
                             display_name: f.path.clone(),
@@ -22938,11 +23322,9 @@ impl JetDiffApp {
                 let files: Vec<&ChangedFile> = raw_files
                     .iter()
                     .filter(|f| {
-                        !filter_active
-                            || fuzzy_match_file_path(
-                                &make_file_key(&sr.rel_path, &f.path),
-                                &filter_query,
-                            )
+                        let k = make_file_key(&sr.rel_path, &f.path);
+                        review_matches(&k)
+                            && (!text_filter_active || fuzzy_match_file_path(&k, &filter_query))
                     })
                     .collect();
                 if files.is_empty() {
@@ -22960,8 +23342,12 @@ impl JetDiffApp {
                         if let Some(tree) = snap.repo_trees_ui.get(&sr.rel_path) {
                             let filtered_tree;
                             let tree_slice: &[FileTreeNode] = if filter_active {
-                                filtered_tree =
-                                    filter_file_tree_nodes(tree, &sr.rel_path, &filter_query);
+                                filtered_tree = filter_file_tree_nodes_with(
+                                    tree,
+                                    &sr.rel_path,
+                                    &filter_query,
+                                    &review_matches,
+                                );
                                 &filtered_tree
                             } else {
                                 tree
@@ -23006,9 +23392,24 @@ impl JetDiffApp {
             }
         }
         let file_review_counts = Arc::new(file_review_counts);
+        let reviewed_files: Arc<HashSet<String>> =
+            Arc::new(self.file_review_marks.keys().cloned().collect());
         let selected_path = self.selected_file_path.clone();
+        let selected_keys = Arc::new(self.selected_file_keys.clone());
 
         let tree_area: AnyElement = if filter_active && rows.is_empty() && total_snap_files > 0 {
+            let empty_msg = if text_filter_active {
+                format!("No files matching “{filter_query}”.")
+            } else {
+                match self.review_filter_mode {
+                    ReviewFilterMode::Unreviewed => {
+                        format!("All {total_snap_files} files reviewed ✓")
+                    }
+                    ReviewFilterMode::WithNotes => "No files with open AI notes.".to_string(),
+                    ReviewFilterMode::Reviewed => "No files marked Reviewed yet.".to_string(),
+                    ReviewFilterMode::All => "No matching files.".to_string(),
+                }
+            };
             div()
                 .flex_1()
                 .min_h(px(60.0))
@@ -23030,8 +23431,12 @@ impl JetDiffApp {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(format!("No files matching “{filter_query}”.")),
+                        .text_color(if !text_filter_active && self.review_filter_mode == ReviewFilterMode::Unreviewed {
+                            theme.git_added
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(empty_msg),
                 )
                 .child(
                     div()
@@ -23043,10 +23448,12 @@ impl JetDiffApp {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 this.close_file_filter(true, window, cx);
+                                this.review_filter_mode = ReviewFilterMode::All;
+                                cx.notify();
                                 cx.stop_propagation();
                             }),
                         )
-                        .child("Clear filter"),
+                        .child("Show all files"),
                 )
                 .into_any_element()
         } else if rows.is_empty() {
@@ -23081,6 +23488,14 @@ impl JetDiffApp {
                 )
                 .into_any_element()
         } else {
+            let visible_keys: Arc<Vec<String>> = Arc::new(
+                rows.iter()
+                    .filter_map(|r| match r {
+                        SnapRow::File { file_key, .. } => Some(file_key.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
             let rows_arc = Arc::new(rows);
             let row_count = rows_arc.len();
             let list = uniform_list("snapshot-review-tree-list", row_count, move |range, _, _| {
@@ -23204,10 +23619,17 @@ impl JetDiffApp {
                             depth,
                         } => {
                             let indent = 6.0 + *depth as f32 * 13.0 + 10.0;
-                            let is_sel = selected_path.as_deref() == Some(file_key.as_str());
+                            let is_sel = selected_path.as_deref() == Some(file_key.as_str())
+                                || selected_keys.contains(file_key.as_str());
                             let status_color = file_status_color(file.status, &theme);
                             let key_sel = file_key.clone();
+                            let vis_sel = visible_keys.clone();
                             let e_sel = entity.clone();
+                            let (rr_ctx_s, _) = split_file_key(file_key);
+                            let rr_ctx = rr_ctx_s.to_string();
+                            let fk_ctx = file_key.clone();
+                            let file_ctx = file.clone();
+                            let e_ctx = entity.clone();
                             div()
                                 .h(px(metrics::TREE_ROW_HEIGHT))
                                 .w_full()
@@ -23235,12 +23657,35 @@ impl JetDiffApp {
                                         .items_center()
                                         .gap(px(6.0))
                                         .overflow_hidden()
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            let ks = key_sel.clone();
-                                            e_sel.update(cx, |this, cx| {
-                                                this.select_commit_file_key(ks, cx);
-                                            });
-                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |ev: &MouseDownEvent, _, cx| {
+                                                let ks = key_sel.clone();
+                                                let vis = vis_sel.clone();
+                                                let cmd_held =
+                                                    ev.modifiers.platform || ev.modifiers.control;
+                                                let shift_held = ev.modifiers.shift;
+                                                e_sel.update(cx, |this, cx| {
+                                                    this.handle_sidebar_file_left_click(
+                                                        ks, &vis, cmd_held, shift_held, cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            move |ev: &MouseDownEvent, _, cx| {
+                                                let fc = file_ctx.clone();
+                                                let rr = rr_ctx.clone();
+                                                let fk = fk_ctx.clone();
+                                                let pos = ev.position;
+                                                e_ctx.update(cx, |this, cx| {
+                                                    this.open_file_context_menu(
+                                                        rr, fk, fc, pos, cx,
+                                                    );
+                                                });
+                                            },
+                                        )
                                         .child(file_type_icon(&file.path, &theme))
                                         .child(
                                             div()
@@ -23251,6 +23696,9 @@ impl JetDiffApp {
                                                 .text_size(px(13.0))
                                                 .text_color(if is_sel {
                                                     theme.text_bright
+                                                } else if reviewed_files.contains(file_key.as_str())
+                                                {
+                                                    status_color.opacity(0.55)
                                                 } else {
                                                     status_color
                                                 })
@@ -23260,6 +23708,15 @@ impl JetDiffApp {
                                                     theme.border_focus,
                                                 )),
                                         )
+                                        .when(reviewed_files.contains(file_key.as_str()), |el| {
+                                            let fk_badge = file_key.clone();
+                                            let e_badge = entity.clone();
+                                            el.child(render_file_review_badge_el(
+                                                fk_badge,
+                                                &theme,
+                                                e_badge,
+                                            ))
+                                        })
                                         .when_some(
                                             file_review_counts.get(file_key.as_str()).copied(),
                                             |el, (pending_n, active_n)| {
@@ -23350,6 +23807,108 @@ impl JetDiffApp {
             body = body.child(fb);
         }
         body.child(tree_area).into_any_element()
+    }
+
+    fn handle_sidebar_file_left_click(
+        &mut self,
+        file_key: String,
+        visible_keys: &[String],
+        cmd_held: bool,
+        shift_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.worktree_menu_open = false;
+        let prev_selected = self.selected_file_path.clone();
+        if cmd_held {
+            if self.selected_file_keys.is_empty()
+                && let Some(cur) = &self.selected_file_path
+            {
+                self.selected_file_keys.insert(cur.clone());
+            }
+            if self.selected_file_keys.contains(&file_key) {
+                if self.selected_file_keys.len() > 1 {
+                    self.selected_file_keys.remove(&file_key);
+                    if self.selected_file_path.as_deref() == Some(file_key.as_str())
+                        && let Some(nk) = visible_keys
+                            .iter()
+                            .find(|k| self.selected_file_keys.contains(*k))
+                            .cloned()
+                    {
+                        self.save_inline_edits(cx);
+                        self.selected_file_path = Some(nk);
+                        self.expanded_folds.clear();
+                        self.load_selected_commit_diff_async(cx);
+                    }
+                }
+            } else {
+                self.selected_file_keys.insert(file_key.clone());
+                if prev_selected.as_deref() != Some(file_key.as_str()) {
+                    self.save_inline_edits(cx);
+                    self.selected_file_path = Some(file_key);
+                    self.expanded_folds.clear();
+                    self.load_selected_commit_diff_async(cx);
+                }
+            }
+        } else if shift_held
+            && let Some(anchor) = &self.selected_file_path
+            && let (Some(a), Some(b)) = (
+                visible_keys.iter().position(|k| k == anchor),
+                visible_keys.iter().position(|k| k == &file_key),
+            )
+        {
+            let lo = a.min(b);
+            let hi = a.max(b);
+            self.selected_file_keys.clear();
+            for k in &visible_keys[lo..=hi] {
+                self.selected_file_keys.insert(k.clone());
+            }
+            if prev_selected.as_deref() != Some(file_key.as_str()) {
+                self.save_inline_edits(cx);
+                self.selected_file_path = Some(file_key);
+                self.expanded_folds.clear();
+                self.load_selected_commit_diff_async(cx);
+            }
+        } else {
+            self.selected_file_keys.clear();
+            self.selected_file_keys.insert(file_key.clone());
+            if prev_selected.as_deref() != Some(file_key.as_str()) {
+                self.save_inline_edits(cx);
+                self.selected_file_path = Some(file_key);
+                self.expanded_folds.clear();
+                self.load_selected_commit_diff_async(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_file_context_menu(
+        &mut self,
+        repo_rel: String,
+        file_key: String,
+        file: ChangedFile,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selected_file_keys.contains(&file_key) {
+            self.selected_file_keys.clear();
+            self.selected_file_keys.insert(file_key.clone());
+            if self.selected_file_path.as_deref() != Some(file_key.as_str()) {
+                self.save_inline_edits(cx);
+                self.selected_file_path = Some(file_key);
+                self.expanded_folds.clear();
+                self.load_selected_commit_diff_async(cx);
+            }
+        }
+        if let Some(root) = self.repo_root_for_rel(&repo_rel) {
+            self.context_menu = Some(ContextMenuState {
+                repo_rel,
+                repo_root: root,
+                file,
+                position,
+            });
+        }
+        cx.notify();
     }
 
     fn open_worktree_merge_modal(
@@ -24245,6 +24804,11 @@ impl JetDiffApp {
             }
         }
         self.review_comments = load_reviews(&root, &branch);
+        self.file_review_marks = if self.persist_window_geometry {
+            load_file_review_marks(&root, &branch)
+        } else {
+            HashMap::new()
+        };
         self.review_loaded_branch = Some(key);
         self.review_draft = None;
     }
@@ -24254,6 +24818,522 @@ impl JetDiffApp {
             let branch = self.current_review_branch();
             save_reviews(root, &branch, &self.review_comments);
         }
+    }
+
+    fn persist_file_review_marks(&self) {
+        if !self.persist_window_geometry {
+            return;
+        }
+        if let Some(root) = &self.repo_root {
+            let branch = self.current_review_branch();
+            save_file_review_marks(root, &branch, &self.file_review_marks);
+        }
+    }
+
+    fn file_is_reviewed(&self, file_key: &str) -> bool {
+        self.file_review_marks.contains_key(file_key)
+    }
+
+    /// True if the file has any open (`Pending` or `Copied`) AI review notes — i.e., reviewed with
+    /// issues waiting for AI fixes.
+    fn file_has_open_ai_notes(&self, file_key: &str) -> bool {
+        self.review_comments.iter().any(|c| {
+            c.file_path == file_key
+                && matches!(c.status, ReviewStatus::Pending | ReviewStatus::Copied)
+        })
+    }
+
+    fn abs_path_for_file_key(&self, file_key: &str) -> Option<PathBuf> {
+        let (repo_rel, rel_path) = split_file_key(file_key);
+        let root = self.repo_root_for_rel(repo_rel)?;
+        Some(root.join(rel_path))
+    }
+
+    fn collect_marked_file_paths(&self) -> Vec<(String, PathBuf)> {
+        self.file_review_marks
+            .keys()
+            .filter_map(|k| self.abs_path_for_file_key(k).map(|p| (k.clone(), p)))
+            .collect()
+    }
+
+    fn apply_refreshed_review_fingerprints(&mut self, latest_fps: &HashMap<String, (u64, u64)>) {
+        if !self.file_review_marks.is_empty()
+            && !latest_fps.is_empty()
+            && invalidate_changed_file_marks(&mut self.file_review_marks, latest_fps)
+        {
+            self.persist_file_review_marks();
+        }
+    }
+
+    fn invalidate_review_mark_if_changed_for_key(&mut self, file_key: &str) {
+        let Some(mark) = self.file_review_marks.get(file_key) else {
+            return;
+        };
+        let Some(abs) = self.abs_path_for_file_key(file_key) else {
+            return;
+        };
+        if file_disk_fingerprint(&abs) != mark.fingerprint {
+            self.file_review_marks.remove(file_key);
+            self.persist_file_review_marks();
+        }
+    }
+
+    fn next_unreviewed_file_key(&self, current_key: &str) -> Option<String> {
+        let ordered = self.ordered_commit_file_keys();
+        if ordered.is_empty() {
+            return None;
+        }
+        let start_idx = ordered
+            .iter()
+            .position(|k| k == current_key)
+            .map(|i| (i + 1) % ordered.len())
+            .unwrap_or(0);
+        for offset in 0..ordered.len() {
+            let cand = &ordered[(start_idx + offset) % ordered.len()];
+            if cand != current_key
+                && !self.file_is_reviewed(cand)
+                && !self.file_has_open_ai_notes(cand)
+            {
+                return Some(cand.clone());
+            }
+        }
+        None
+    }
+
+    fn toggle_file_reviewed(
+        &mut self,
+        file_key: &str,
+        auto_advance: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_is_reviewed(file_key) {
+            self.file_review_marks.remove(file_key);
+            self.persist_file_review_marks();
+            cx.notify();
+            return;
+        }
+
+        let fp = self
+            .abs_path_for_file_key(file_key)
+            .map(|p| file_disk_fingerprint(&p))
+            .unwrap_or((0, 0));
+        self.file_review_marks
+            .insert(file_key.to_string(), FileReviewMark { fingerprint: fp });
+        self.persist_file_review_marks();
+
+        if auto_advance {
+            if let Some(next_key) = self.next_unreviewed_file_key(file_key) {
+                self.select_commit_file_key(next_key, cx);
+                return;
+            }
+            let scope_keys = self.ordered_commit_file_keys();
+            let with_notes = scope_keys
+                .iter()
+                .filter(|k| self.file_has_open_ai_notes(k))
+                .count();
+            let msg = if with_notes > 0 {
+                format!("All remaining files reviewed ({with_notes} with AI notes)")
+            } else {
+                "All files reviewed!".to_string()
+            };
+            self.status_banner = Some(StatusBanner {
+                is_error: false,
+                message: msg,
+            });
+        }
+        cx.notify();
+    }
+
+    fn set_files_reviewed_batch(
+        &mut self,
+        keys: &[String],
+        reviewed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        for k in keys {
+            if reviewed {
+                let fp = self
+                    .abs_path_for_file_key(k)
+                    .map(|p| file_disk_fingerprint(&p))
+                    .unwrap_or((0, 0));
+                self.file_review_marks
+                    .insert(k.clone(), FileReviewMark { fingerprint: fp });
+            } else {
+                self.file_review_marks.remove(k);
+            }
+        }
+        self.persist_file_review_marks();
+        let n = keys.len();
+        let msg = if reviewed {
+            format!("Marked {n} files as Reviewed")
+        } else {
+            format!("Unmarked Reviewed on {n} files")
+        };
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: msg,
+        });
+        // If current active file was just marked and we're filtering Unreviewed, advance cleanly
+        if reviewed
+            && self.review_filter_mode == ReviewFilterMode::Unreviewed
+            && let Some(cur) = self.selected_file_path.clone()
+            && self.file_is_reviewed(&cur)
+            && let Some(next_key) = self.next_unreviewed_file_key(&cur)
+        {
+            self.select_commit_file_key(next_key, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    fn reset_all_file_review_marks(&mut self, cx: &mut Context<Self>) {
+        if self.file_review_marks.is_empty() {
+            return;
+        }
+        self.file_review_marks.clear();
+        self.persist_file_review_marks();
+        self.status_banner = Some(StatusBanner {
+            is_error: false,
+            message: "Cleared all Reviewed marks".to_string(),
+        });
+        cx.notify();
+    }
+
+    /// Returns `(unreviewed, with_open_notes, reviewed)` counts for the given scope keys.
+    fn review_counts_for_keys(&self, keys: &[String]) -> (usize, usize, usize) {
+        let mut unreviewed = 0usize;
+        let mut with_notes = 0usize;
+        let mut reviewed = 0usize;
+        for k in keys {
+            let is_rev = self.file_is_reviewed(k);
+            let has_notes = self.file_has_open_ai_notes(k);
+            if is_rev {
+                reviewed += 1;
+            }
+            if has_notes {
+                with_notes += 1;
+            }
+            if !is_rev && !has_notes {
+                unreviewed += 1;
+            }
+        }
+        (unreviewed, with_notes, reviewed)
+    }
+
+    fn render_review_filter_button(
+        &self,
+        id: &'static str,
+        scope_keys: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let (unreviewed, with_notes, reviewed) = self.review_counts_for_keys(scope_keys);
+        let menu_open = self.review_filter_menu_anchor.is_some();
+        let filtered = self.review_filter_mode != ReviewFilterMode::All;
+        let active = menu_open || filtered;
+        let accent = match self.review_filter_mode {
+            ReviewFilterMode::Reviewed => theme.git_added,
+            ReviewFilterMode::Unreviewed | ReviewFilterMode::WithNotes | ReviewFilterMode::All => {
+                theme.border_focus
+            }
+        };
+        let tooltip_str = if filtered {
+            format!(
+                "Filter: {} ({unreviewed} unreviewed · {with_notes} AI notes · {reviewed} reviewed)",
+                self.review_filter_mode.label()
+            )
+        } else if reviewed + with_notes > 0 {
+            format!(
+                "Filter Files ({unreviewed} unreviewed · {with_notes} AI notes · {reviewed} reviewed)"
+            )
+        } else {
+            "Filter Files by Review Status".to_string()
+        };
+        let has_progress_dot = !active && (reviewed > 0 || with_notes > 0);
+
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(id)
+                    .w(px(26.0))
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(if filtered {
+                        accent.opacity(0.18)
+                    } else if menu_open {
+                        theme.list_selected
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if filtered {
+                        accent.opacity(0.55)
+                    } else if menu_open {
+                        theme.border_focus
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        s.bg(if filtered {
+                            accent.opacity(0.24)
+                        } else if menu_open {
+                            theme.list_selected
+                        } else {
+                            theme.list_hover
+                        })
+                    })
+                    .tooltip(move |_, cx| {
+                        let tip = tooltip_str.clone();
+                        cx.new(move |_| crate::ui_helpers::GittyTooltip::new(tip, None))
+                            .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            if this.review_filter_menu_anchor.is_some() {
+                                this.review_filter_menu_anchor = None;
+                            } else {
+                                this.review_filter_menu_anchor = Some(ev.position);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(svg().data(icons::FILTER).size(px(14.0)).text_color(if filtered {
+                        accent
+                    } else if menu_open {
+                        theme.text_bright
+                    } else {
+                        theme.text_secondary
+                    })),
+            )
+            .when(has_progress_dot, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(3.0))
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(if with_notes > 0 {
+                            theme.border_focus
+                        } else {
+                            theme.git_added
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_review_filter_popover(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let anchor = self.review_filter_menu_anchor?;
+        let theme = self.theme;
+        let scope_keys = self.ordered_commit_file_keys();
+        let total = scope_keys.len();
+        let (unreviewed, with_notes, reviewed) = self.review_counts_for_keys(&scope_keys);
+
+        let menu_w = 204.0_f32;
+        let win_w: f32 = window.viewport_size().width.into();
+        let anchor_x: f32 = anchor.x.into();
+        let anchor_y: f32 = anchor.y.into();
+        let left_x = (anchor_x - menu_w + 18.0).clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+        let top_y = (anchor_y + 14.0).max(metrics::TOP_BAR_HEIGHT + 8.0);
+
+        let option_row = |id: &'static str,
+                          mode: ReviewFilterMode,
+                          count: usize,
+                          accent: gpui::Hsla,
+                          cx: &mut Context<Self>| {
+            let selected = self.review_filter_mode == mode;
+            div()
+                .id(id)
+                .h(px(28.0))
+                .mx(px(4.0))
+                .px(px(8.0))
+                .rounded(px(4.5))
+                .hover(|s| s.bg(theme.list_selected))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.review_filter_mode = mode;
+                        this.review_filter_menu_anchor = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| {
+                            d.child(svg().data(icons::CHECK).size(px(12.5)).text_color(accent))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .text_color(if selected {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child(mode.label()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if selected { accent } else { theme.text_muted })
+                        .flex_shrink_0()
+                        .child(count.to_string()),
+                )
+        };
+
+        let mut panel = div()
+            .id("review-filter-popover-panel")
+            .absolute()
+            .top(px(top_y))
+            .left(px(left_x))
+            .w(px(menu_w))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("FILTER FILES"),
+            )
+            .child(option_row(
+                "rf-opt-all",
+                ReviewFilterMode::All,
+                total,
+                theme.text_bright,
+                cx,
+            ))
+            .child(option_row(
+                "rf-opt-unreviewed",
+                ReviewFilterMode::Unreviewed,
+                unreviewed,
+                theme.border_focus,
+                cx,
+            ))
+            .child(option_row(
+                "rf-opt-notes",
+                ReviewFilterMode::WithNotes,
+                with_notes,
+                theme.border_focus,
+                cx,
+            ))
+            .child(option_row(
+                "rf-opt-reviewed",
+                ReviewFilterMode::Reviewed,
+                reviewed,
+                theme.git_added,
+                cx,
+            ));
+
+        if !self.file_review_marks.is_empty() {
+            panel = panel
+                .child(div().h(px(1.0)).my(px(4.0)).mx(px(8.0)).bg(theme.border))
+                .child(
+                    div()
+                        .id("rf-opt-reset")
+                        .h(px(28.0))
+                        .mx(px(4.0))
+                        .px(px(8.0))
+                        .rounded(px(4.5))
+                        .hover(move |s| s.bg(theme.error_fg.opacity(0.16)))
+                        .active(move |s| s.bg(theme.error_fg.opacity(0.24)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.review_filter_menu_anchor = None;
+                                this.reset_all_file_review_marks(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .data(icons::CLOSE)
+                                        .size(px(11.5))
+                                        .text_color(theme.error_fg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(theme.error_fg)
+                                .child("Reset Reviewed Marks"),
+                        ),
+                );
+        }
+
+        Some(
+            div()
+                .id("review-filter-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.review_filter_menu_anchor = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.review_filter_menu_anchor = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn current_working_tree_lines(&self) -> Vec<String> {
@@ -24384,6 +25464,7 @@ impl JetDiffApp {
             cx.notify();
             return;
         }
+        let note_file_path = draft.file_path.clone();
         if let Some(edit_id) = draft.editing_id {
             if let Some(c) = self.review_comments.iter_mut().find(|c| c.id == edit_id) {
                 c.body = body;
@@ -24396,6 +25477,10 @@ impl JetDiffApp {
                 draft.code_snippet,
                 body,
             ));
+        }
+        // Adding/re-opening an AI review note means this file has issues, so clear any Reviewed OK mark.
+        if self.file_review_marks.remove(&note_file_path).is_some() {
+            self.persist_file_review_marks();
         }
         self.review_input.update(cx, |i, cx| i.clear(cx));
         self.persist_reviews();
@@ -25499,14 +26584,57 @@ fn styled_filtered_filename(
         .into_any_element()
 }
 
+fn render_file_review_badge_el(
+    file_key: String,
+    theme: &JetBrainsDarkTheme,
+    entity: Entity<JetDiffApp>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("rev-badge-{file_key}")))
+        .flex_shrink_0()
+        .w(px(16.0))
+        .h(px(16.0))
+        .rounded(px(4.0))
+        .bg(theme.git_added.opacity(0.14))
+        .hover(|s| s.opacity(0.8))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(|_, cx| {
+            cx.new(|_| crate::ui_helpers::GittyTooltip::new("Reviewed (click to unmark)", None))
+                .into()
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let fk = file_key.clone();
+            entity.update(cx, |this, cx| {
+                this.toggle_file_reviewed(&fk, false, cx);
+            });
+            cx.stop_propagation();
+        })
+        .child(svg().data(icons::CHECK).size(px(10.5)).text_color(theme.git_added))
+        .into_any_element()
+}
+
+#[cfg(test)]
 fn filter_file_tree_nodes(
     nodes: &[FileTreeNode],
     repo_rel: &str,
     query: &str,
 ) -> Vec<FileTreeNode> {
-    if query.trim().is_empty() {
-        return nodes.to_vec();
-    }
+    filter_file_tree_nodes_with(nodes, repo_rel, query, &|_| true)
+}
+
+fn filter_file_tree_nodes_with<F>(
+    nodes: &[FileTreeNode],
+    repo_rel: &str,
+    query: &str,
+    predicate: &F,
+) -> Vec<FileTreeNode>
+where
+    F: Fn(&str) -> bool,
+{
+    let has_query = !query.trim().is_empty();
     let mut out = Vec::new();
     for node in nodes {
         match node {
@@ -25516,7 +26644,8 @@ fn filter_file_tree_nodes(
                 children,
                 ..
             } => {
-                let filtered_children = filter_file_tree_nodes(children, repo_rel, query);
+                let filtered_children =
+                    filter_file_tree_nodes_with(children, repo_rel, query, predicate);
                 if !filtered_children.is_empty() {
                     let count: usize = filtered_children
                         .iter()
@@ -25535,7 +26664,7 @@ fn filter_file_tree_nodes(
             }
             FileTreeNode::File { name, file } => {
                 let key = make_file_key(repo_rel, &file.path);
-                if fuzzy_match_file_path(&key, query) {
+                if predicate(&key) && (!has_query || fuzzy_match_file_path(&key, query)) {
                     out.push(FileTreeNode::File {
                         name: name.clone(),
                         file: file.clone(),
